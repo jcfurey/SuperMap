@@ -24,6 +24,7 @@ from semantic_mapping.geometry_utils import (
     back_project_depth,
     bbox3d_from_points,
     clip_bbox_to_image,
+    dominant_spatial_component,
     exceeds_size_limit,
     fill_sparse_depth,
     fit_ground_plane,
@@ -59,6 +60,11 @@ class PipelineConfig:
     """Usable optical depth interval for geometry and evidence; max 0 disables the upper bound."""
     bbox_trim_percentile: float = 0.0
     """Optional per-axis percentile trimming for object bounds; 0 retains full extents."""
+    geometry_cluster_voxel_m: float = 0.0
+    """Connectivity grid width for keeping the dominant spatial component before
+    fusion and bounding boxes; 0 disables. Tune above the gaps between valid
+    sensor returns on an object. Structural classes keep their full extent."""
+    geometry_cluster_exempt_labels: list[str] = field(default_factory=lambda: [*GROUND_SURFACE_LABELS, "wall", "ceiling"])
     mask_depth_mad_factor: float = 0.0
     """Optional robust depth gate inside instance masks; 0 disables it for full-depth objects."""
     mask_depth_min_tolerance_m: float = 0.15
@@ -281,6 +287,8 @@ class PipelineConfig:
             raise ValueError("max_depth_m must exceed min_depth_m (or be zero to disable)")
         if not 0 <= self.bbox_trim_percentile < 50:
             raise ValueError("bbox_trim_percentile must be in [0, 50)")
+        if not np.isfinite(self.geometry_cluster_voxel_m) or self.geometry_cluster_voxel_m < 0:
+            raise ValueError("geometry_cluster_voxel_m must be finite and nonnegative")
         if not np.isfinite(self.mask_depth_mad_factor) or self.mask_depth_mad_factor < 0:
             raise ValueError("mask_depth_mad_factor must be finite and nonnegative")
         if not np.isfinite(self.mask_depth_min_tolerance_m) or self.mask_depth_min_tolerance_m <= 0:
@@ -296,7 +304,7 @@ class PipelineConfig:
                 raise ValueError(f"{name} must be in [0, 1]")
         if not np.isfinite(self.foreground_depth_max_extent_m) or self.foreground_depth_max_extent_m < 0:
             raise ValueError("foreground_depth_max_extent_m must be finite and nonnegative")
-        for name in ('foreground_depth_largest_labels', 'ground_removal_labels', 'class_size_limits',
+        for name in ('geometry_cluster_exempt_labels', 'foreground_depth_largest_labels', 'ground_removal_labels', 'class_size_limits',
                      'mask_completion_labels', 'ground_contact_depth_labels', 'ground_surface_labels'):
             if isinstance(getattr(self, name), str) or not all(isinstance(v, str) for v in getattr(self, name)):
                 raise ValueError(f"{name} must be a list of strings")
@@ -394,6 +402,8 @@ class SemanticMappingPipeline:
             tentative_max_age=self.config.tentative_max_age,
             cull_out_of_view=self.config.cull_out_of_view,
             bbox_trim_percentile=self.config.bbox_trim_percentile,
+            geometry_cluster_voxel_m=self.config.geometry_cluster_voxel_m,
+            geometry_cluster_exempt_labels=self.config.geometry_cluster_exempt_labels,
             dynamic_geometry_labels=self.config.dynamic_geometry_labels if self.config.dynamic_geometry_enabled else (),
             dynamic_geometry_min_extent_fraction=self.config.dynamic_geometry_min_extent_fraction,
             label_min_mass=self.config.label_compatibility_min_mass,
@@ -447,6 +457,10 @@ class SemanticMappingPipeline:
         reconciliation gaps never see negative or mixed-epoch intervals.
         """
         header = persistence.load_map(path, self.object_map, resume=resume)
+        if resume and self.config.geometry_cluster_voxel_m > 0:
+            for obj in self.object_map.objects.values():
+                if len(obj.points_world):
+                    obj.bbox3d = self.object_map._instance_bbox(obj)
         self._frame_index = int(header.get("metadata", {}).get("frame_index", 0))
         self.begin_new_epoch()
         return header
@@ -647,6 +661,18 @@ class SemanticMappingPipeline:
             depth, plane = self._remove_ground(
                 depth, mask, K, T_world_from_cam, remove=remove or exclude,
                 min_off_ground=cfg.ground_exclusion_min_returns if exclude else 0, origin=origin)
+        if cfg.geometry_cluster_voxel_m > 0 and detection.label not in cfg.geometry_cluster_exempt_labels:
+            # Select from real readings before nearest-depth selection or
+            # filling can promote a small incidental near-sensor cluster.
+            raw_points = back_project_depth(K, depth, mask=mask, pixel_origin=origin)
+            if len(raw_points):
+                keep = dominant_spatial_component(transform_points(T_world_from_cam, raw_points), cfg.geometry_cluster_voxel_m)
+                if not keep.all():
+                    valid = mask & np.isfinite(depth) & (depth > 0)
+                    filtered = np.zeros_like(depth)
+                    filtered[valid] = np.where(keep, depth[valid], 0.0)
+                    self.object_map.stats["cluster_rejected_points"] += int(np.count_nonzero(~keep))
+                    depth = filtered
         if cfg.foreground_depth_gap_m > 0 and detection.label in cfg.foreground_depth_labels:
             # Count real returns, not pixels synthesized by sparse filling.
             pixels = min_span = None

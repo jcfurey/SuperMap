@@ -605,6 +605,45 @@ def bbox3d_from_points(points: Array, trim_percentile: float = 0.0) -> Array:
     return np.concatenate([mins, maxs])
 
 
+def dominant_spatial_component(points: Array, voxel_size: float) -> Array:
+    """Mask of the largest 26-connected component on a sparse voxel grid.
+
+    ``voxel_size`` is the connectivity grid's cell width in metres, separate
+    from the map's storage resolution. Empty cells separate distant returns
+    even when they share a depth layer. Count original points, not occupied
+    cells, so a sparse outlier chain cannot outweigh the observed body.
+    Ties follow lexicographic cell order, independent of input point order.
+
+    The sparse graph has at most 26 neighbors per occupied cell, avoiding
+    the quadratic edge count of a radius graph on dense camera returns.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
+    if not np.isfinite(voxel_size) or voxel_size <= 0:
+        raise ValueError("component voxel_size must be finite and positive")
+    if not len(points):
+        return np.zeros(0, dtype=bool)
+    if np.all(np.ptp(points, axis=0) <= voxel_size):
+        return np.ones(len(points), dtype=bool)
+    cells = np.floor(points / voxel_size).astype(np.int64)
+    keys = pack_voxel_keys(cells)
+    if keys is not None:
+        keys, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+        # Decode cell coordinates from sorted keys. Requesting return_index
+        # forces np.unique onto a much slower stable sort on dense returns.
+        mask = (1 << VOXEL_KEY_BITS) - 1
+        cells = np.column_stack((keys >> (2 * VOXEL_KEY_BITS), (keys >> VOXEL_KEY_BITS) & mask, keys & mask))
+    else:
+        cells, inverse, counts = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+    pairs = cKDTree(cells).query_pairs(1.0, p=np.inf, output_type="ndarray")
+    graph = coo_matrix((np.ones(len(pairs), dtype=bool), (pairs[:, 0], pairs[:, 1])), shape=(len(cells), len(cells)))
+    _, component = connected_components(graph, directed=False)
+    sizes = np.bincount(component, weights=counts)
+    return component[inverse] == int(np.argmax(sizes))
+
+
 def iou_xy(bbox3d_a: Array, bbox3d_b: Array) -> float:
     """IoU of the XY footprints of two axis-aligned 3D boxes (Sec. IV-C ``On`` predicate)."""
     box_a_xy = np.array([bbox3d_a[0], bbox3d_a[1], bbox3d_a[3], bbox3d_a[4]])

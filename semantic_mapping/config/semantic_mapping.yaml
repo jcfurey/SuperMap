@@ -128,6 +128,11 @@
     min_depth_m: 0.0                      # optical depth limits; rejected readings carry no evidence
     max_depth_m: 0.0                      # 0 disables the upper limit (set for the sensor/deployment)
     bbox_trim_percentile: 0.0             # 0: full bounds; e.g. 2: per-axis 2nd–98th percentile bounds
+    # Separate object returns across empty space, including groups at the same depth.
+    # Cell width for 26-neighbor connectivity: use a larger value for sparse/distant scans;
+    # 0 disables. Filtering applies before fusion and to accumulated instance bounds.
+    geometry_cluster_voxel_m: 0.5
+    geometry_cluster_exempt_labels: [floor, ground, road, sidewalk, pavement, grass, terrain, carpet, rug, mat, wall, ceiling]
     mask_depth_mad_factor: 0.0            # optional depth outlier rejection inside masks; 0 disables
     mask_depth_min_tolerance_m: 0.15      # minimum median-depth tolerance when the mask gate is enabled
     foreground_depth_gap_m: 0.0          # 0 disables; split raw masked depths at larger gaps and keep nearest supported layer
@@ -144,7 +149,7 @@
     ground_exclusion: true
     ground_exclusion_min_returns: 3
     ground_surface_labels: [floor, ground, road, sidewalk, pavement, grass, terrain, carpet, rug, mat]
-    # Outdoor sparse-LiDAR options (README "Outdoor objects on sparse LiDAR"). All off by default.
+    # Additional outdoor sparse-LiDAR options (README "Outdoor objects on sparse LiDAR").
     # foreground_depth_largest_labels: []  # of foreground_depth_labels: keep the supported layer with the most
     #                                      # real returns, not the nearest (often the ground strip in front)
     # ground_removal_labels: []            # always drop masked returns on the local ground (plane fitted in world
@@ -168,7 +173,7 @@
     bbox_support_miss: 0.0               # >0: points a matched frame looked at (in image, not occluded) but did not re-hit lose this support
     bbox_support_cull_at: 0.0            # with bbox_support_miss: points whose support falls to this are removed
     bbox_support_max: 0.0                # cap per-point support so old regions can still decay; 0 = uncapped
-    existence_hit_gain: 0.0              # >0: instance existence log-odds += gain * score per matched detection
+    existence_hit_gain: 1.0              # retire repeatedly visible detector misses; 0 disables
     existence_miss_penalty: 1.0          # ... -= this per frame the detector could have seen it and did not
     existence_cull_log_odds: -3.0        # ... below this the instance is culled (disappeared), even when confirmed
     existence_max_log_odds: 6.0          # ... capped here so long-lived instances can still be culled
@@ -260,7 +265,7 @@
     cull_out_of_view: true                 # skip per-point evidence for instances entirely outside the view
 
     publish_rate_hz: 5.0                   # 4D scene graph update rate (Sec. V-H); runtime-tunable
-    publish_disappeared_objects: true      # false hides retired geometry in RViz; history/query data remain intact; runtime-tunable
+    publish_disappeared_objects: false     # retired boxes leave RViz; history/query data remain intact; runtime-tunable
     stats_log_period_sec: 10.0             # log module rates (detector / 3D mapping / scene graph) every N s; 0 = off
 
     # --- Language grounding (Sec. IV-D) ----------------------------------

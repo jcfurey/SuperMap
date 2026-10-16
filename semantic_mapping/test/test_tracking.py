@@ -60,6 +60,21 @@ def test_mahalanobis_gate_accepts_close_and_rejects_far():
     assert tracking.mahalanobis_gate(track, far_measurement) is False
 
 
+def test_batched_mahalanobis_gates_match_the_quadratic_form_for_correlated_uncertainty():
+    rng = np.random.default_rng(43)
+    track = tracking.init_track(np.array([0., 0., 100., 100.]))
+    factor = rng.normal(size=(6, 6)) * 4
+    track.covariance = factor @ factor.T
+    boxes = np.tile([0., 0., 100., 100.], (100, 1)) + rng.normal(size=(100, 4)) * 20
+    covariance = tracking.H @ track.covariance @ tracking.H.T + tracking.measurement_noise()
+    expected = []
+    for box in boxes:
+        innovation = tracking.bbox_to_measurement(box) - tracking.H @ track.state
+        expected.append(innovation @ np.linalg.inv(covariance) @ innovation <= 9.4877)
+    np.testing.assert_array_equal(tracking.mahalanobis_gates(track, boxes), expected)
+    assert tracking.mahalanobis_gates(track, []).shape == (0,)
+
+
 def test_predict_centers_on_visible_part_of_object_cut_by_image_border():
     K = np.array([[100.0, 0.0, 50.0], [0.0, 100.0, 40.0], [0.0, 0.0, 1.0]])
     # A 1 m wide box centred 0.6 m left of the optical axis at 2 m depth: its

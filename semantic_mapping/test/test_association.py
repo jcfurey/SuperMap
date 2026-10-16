@@ -40,6 +40,20 @@ def test_associate_empty_inputs():
     assert result2.unmatched_tracks == [0]
 
 
+def test_mahalanobis_gate_runs_before_assignment_so_a_valid_alternative_is_matched():
+    box = np.array([0., 0., 100., 100.])
+    track = init_track(box)
+    track.covariance = np.diag([0., 1000., 0., 0., 0., 0.])
+    detections = [np.array([20., 0., 120., 100.]), np.array([0., 25., 100., 125.])]
+    # Better IoU cannot override the tight horizontal uncertainty. The second
+    # detection is a valid vertical motion and must remain available.
+    result = association.associate([track], [box], detections, iou_threshold=0.5)
+    assert result.matches == [(0, 1)]
+    assert result.unmatched_detections == [0]
+    ungated = association.associate([track], [box], detections, iou_threshold=0.5, use_mahalanobis_gate=False)
+    assert ungated.matches == [(0, 0)]
+
+
 def test_should_reactivate_window():
     assert association.should_reactivate(frames_since_seen=5, max_occlusion_frames=10) is True
     assert association.should_reactivate(frames_since_seen=11, max_occlusion_frames=10) is False

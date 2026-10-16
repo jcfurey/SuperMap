@@ -69,6 +69,64 @@ def test_pointcloud_to_xyz_drops_nans():
     assert xyz.shape == (2, 3) and np.allclose(xyz, [[1, 2, 3], [4, 5, 6]])
 
 
+@pytest.mark.parametrize("bigendian", [False, True])
+@pytest.mark.parametrize("dense", [False, True])
+def test_pointcloud_rows_offsets_and_endianness_are_honored_without_mutation(bigendian, dense):
+    fields = [sensor_msgs.PointField(name=name, offset=offset, datatype=datatype, count=1)
+              for name, offset, datatype in [("z", 0, sensor_msgs.PointField.FLOAT32),
+                                            ("x", 8, sensor_msgs.PointField.FLOAT64),
+                                            ("y", 24, sensor_msgs.PointField.FLOAT32)]]
+    endian = ">" if bigendian else "<"
+    dtype = np.dtype(dict(names=["z", "x", "y"], formats=[endian + "f4", endian + "f8", endian + "f4"],
+                         offsets=[0, 8, 24], itemsize=32))
+    row_step = 3 * 32 + 7
+    data = bytearray(2 * row_step)
+    view = np.ndarray((2, 3), dtype=dtype, buffer=data, strides=(row_step, 32))
+    view["x"] = [[1., np.nan, 4.], [7., np.inf, 10.]]
+    view["y"] = [[2., 0., 5.], [8., 0., 11.]]
+    view["z"] = [[3., 0., 6.], [9., 0., 12.]]
+    msg = sensor_msgs.PointCloud2(height=2, width=3, fields=fields, is_bigendian=bigendian,
+                                 point_step=32, row_step=row_step, data=bytes(data), is_dense=dense)
+    original = bytes(msg.data)
+    for _ in range(2):
+        xyz = ros_msgs.pointcloud_to_xyz(msg)
+        np.testing.assert_array_equal(xyz, [[1., 2., 3.], [4., 5., 6.], [7., 8., 9.], [10., 11., 12.]])
+        assert xyz.dtype == np.float64 and xyz.flags.c_contiguous
+        assert bytes(msg.data) == original
+
+
+@pytest.mark.parametrize("encoding,dtype", [("16UC1", "u2"), ("32FC1", "f4")])
+@pytest.mark.parametrize("bigendian", [False, True])
+def test_multibyte_image_rows_can_have_odd_byte_padding(encoding, dtype, bigendian):
+    wire_dtype = np.dtype((">" if bigendian else "<") + dtype)
+    expected = np.arange(6, dtype=wire_dtype).reshape(2, 3)
+    step = 3 * wire_dtype.itemsize + 1
+    data = bytearray(2 * step)
+    np.ndarray((2, 3), dtype=wire_dtype, buffer=data, strides=(step, wire_dtype.itemsize))[:] = expected
+    msg = sensor_msgs.Image(height=2, width=3, encoding=encoding, is_bigendian=bigendian, step=step, data=bytes(data))
+    original = bytes(msg.data)
+    actual = ros_msgs.image_to_numpy(msg)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype.isnative and actual.flags.c_contiguous and actual.flags.owndata
+    assert bytes(msg.data) == original
+
+
+def test_numpy_image_writer_validates_layout_and_encodes_non_native_byte_order():
+    depth = np.array([[1, 256, 65535]], dtype=">u2")
+    msg = ros_msgs.numpy_to_image(depth, "16UC1")
+    assert not msg.is_bigendian and msg.step == 6
+    np.testing.assert_array_equal(ros_msgs.image_to_numpy(msg), depth)
+    with pytest.raises(ValueError, match="shape"):
+        ros_msgs.numpy_to_image(np.zeros((2, 3), np.uint8), "rgb8")
+
+
+@pytest.mark.parametrize("scale", [0., -1., np.nan, np.inf])
+def test_invalid_depth_scale_is_rejected(scale):
+    msg = ros_msgs.numpy_to_image(np.ones((2, 3), np.uint16), "16UC1")
+    with pytest.raises(ValueError, match="depth_scale"):
+        ros_msgs.depth_image_to_meters(msg, scale)
+
+
 @pytest.mark.parametrize('binning', [(0, 0), (2, 3)])
 def test_cropped_camera_info_preserves_full_sensor_rays(binning):
     import copy

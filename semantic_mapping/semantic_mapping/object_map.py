@@ -15,7 +15,7 @@ from semantic_mapping.association import DEFAULT_LABEL_MIN_MASS, beliefs_compati
 from semantic_mapping import semantic_fusion as sf
 from semantic_mapping.appearance import cosine_similarity, update_running_embedding
 from semantic_mapping.geometry_utils import (
-    bbox3d_from_points, exceeds_size_limit, invert_se3, iou_3d, overlap_3d, pack_voxel_keys, project_points,
+    bbox3d_from_points, dominant_spatial_component, exceeds_size_limit, invert_se3, iou_3d, overlap_3d, pack_voxel_keys, project_points,
 )
 from semantic_mapping.tracking import TrackKalmanState, init_track
 from semantic_mapping.types import Detection2D, ObjectInstance, ObjectStatus
@@ -144,6 +144,8 @@ class ObjectMap:
         existence_max_log_odds: float = 6.0,
         geometric_consistency: bool = True,
         semantic_fusion: bool = True,
+        geometry_cluster_voxel_m: float = 0.0,
+        geometry_cluster_exempt_labels: tuple[str, ...] | list[str] = (),
     ) -> None:
         self.voxel_size = voxel_size
         self.tau_eps = tau_eps
@@ -162,6 +164,8 @@ class ObjectMap:
         self.tentative_max_age = tentative_max_age
         self.cull_out_of_view = cull_out_of_view
         self.bbox_trim_percentile = bbox_trim_percentile
+        self.geometry_cluster_voxel_m = geometry_cluster_voxel_m
+        self.geometry_cluster_exempt_labels = frozenset(geometry_cluster_exempt_labels)
         self.dynamic_geometry_labels = frozenset(dynamic_geometry_labels)
         self.dynamic_geometry_min_extent_fraction = dynamic_geometry_min_extent_fraction
         self.label_min_mass = label_min_mass
@@ -198,7 +202,7 @@ class ObjectMap:
                       "mask_completions": 0, "ground_contact_completions": 0,
                       "support_culled_points": 0, "existence_culled": 0,
                       "depth_split_matches": 0, "relabel_matches": 0, "unlifted_matches": 0,
-                      "alternating_merges": 0}
+                      "alternating_merges": 0, "cluster_rejected_points": 0}
         """Cumulative counts of size-limit, mask-completion and association decisions (the pipeline counts all
         but merges)."""
 
@@ -238,12 +242,15 @@ class ObjectMap:
         caught in one mask) stop inflating it and the box shrinks once they are
         not re-supported. Young instances, moving classes, and instances with
         too few supported points use all points."""
+        points = instance.points_world
         if (self.tracks_support and instance.hits >= self.bbox_min_support
                 and instance.label not in self.dynamic_geometry_labels):
             supported = self._support(instance) >= self.bbox_min_support
             if np.count_nonzero(supported) >= _MIN_SUPPORTED_POINTS:
-                return self._bbox(instance.points_world[supported])
-        return self._bbox(instance.points_world)
+                points = points[supported]
+        if self.geometry_cluster_voxel_m > 0 and instance.label not in self.geometry_cluster_exempt_labels:
+            points = points[dominant_spatial_component(points, self.geometry_cluster_voxel_m)]
+        return self._bbox(points)
 
     def _reinforce_support(
         self,
@@ -574,7 +581,7 @@ class ObjectMap:
             point_log_odds=np.zeros(n, dtype=np.float64),
             point_membership=np.zeros(n, dtype=np.float64),
             point_support=np.ones(n) if self.tracks_support else np.zeros(0),
-            bbox3d=self._bbox(fused_points) if n else np.zeros(6),
+            bbox3d=np.zeros(6),
             status=ObjectStatus.TENTATIVE,
             track=init_track(bbox_2d),
             first_seen_stamp=stamp,
@@ -586,6 +593,8 @@ class ObjectMap:
         )
         if embedding is not None:
             instance.embedding, instance.embedding_count = update_running_embedding(None, 0, embedding)
+        if n:
+            instance.bbox3d = self._instance_bbox(instance)
         self._raise_existence(instance, score)
         self.objects[instance_id] = instance
         return instance

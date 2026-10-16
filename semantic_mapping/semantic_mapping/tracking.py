@@ -162,9 +162,19 @@ def current_velocity(track: TrackKalmanState) -> np.ndarray:
 
 def mahalanobis_gate(track: TrackKalmanState, measurement_bbox: np.ndarray, gate_threshold: float = 9.4877) -> bool:
     """Chi-square gate (4 DoF, ~95%) on the innovation to reject implausible matches."""
+    return bool(mahalanobis_gates(track, [measurement_bbox], gate_threshold)[0])
+
+
+def mahalanobis_gates(track: TrackKalmanState, measurement_bboxes, gate_threshold: float = 9.4877) -> np.ndarray:
+    """Gate many detections against one track, solving its covariance only once."""
+    boxes = np.asarray(measurement_bboxes, dtype=np.float64).reshape(-1, 4)
+    if not len(boxes):
+        return np.zeros(0, dtype=bool)
     R = measurement_noise()
-    z = bbox_to_measurement(measurement_bbox)
+    z = np.column_stack(((boxes[:, 0] + boxes[:, 2]) / 2.0, (boxes[:, 1] + boxes[:, 3]) / 2.0,
+                         boxes[:, 2] - boxes[:, 0], boxes[:, 3] - boxes[:, 1]))
     innovation = z - H @ track.state
     innovation_covariance = H @ track.covariance @ H.T + R
-    distance = float(innovation.T @ np.linalg.inv(innovation_covariance) @ innovation)
+    solved = np.linalg.solve(innovation_covariance, innovation.T).T
+    distance = np.einsum("ij,ij->i", innovation, solved)
     return distance <= gate_threshold

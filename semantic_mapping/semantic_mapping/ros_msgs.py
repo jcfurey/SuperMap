@@ -121,17 +121,34 @@ def pose_to_se3(pose) -> np.ndarray:
 
 
 def pointcloud_to_xyz(msg) -> np.ndarray:
-    """(N, 3) float64 xyz from a sensor_msgs/PointCloud2, NaNs dropped.
+    """Owned (N, 3) float64 xyz from PointCloud2, non-finite points dropped.
 
-    Stays vectorized: a LiDAR scan carries tens of thousands of points and
-    this runs on every synchronized frame.
+    Honor field offsets, point/row padding and wire byte order without
+    modifying the message. Do not trust ``is_dense`` to exclude bad returns.
     """
     from sensor_msgs_py import point_cloud2 as pc2
 
-    cloud = pc2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True)
-    if cloud.size == 0:
+    height, width = int(msg.height), int(msg.width)
+    if height == 0 or width == 0:
         return np.zeros((0, 3), dtype=np.float64)
-    return np.stack([cloud["x"], cloud["y"], cloud["z"]], axis=-1).astype(np.float64)
+    selected = [field for field in msg.fields if field.name in ("x", "y", "z")]
+    fields = {field.name: field for field in selected}
+    if len(selected) != 3 or set(fields) != {"x", "y", "z"} or any(field.count != 1 for field in selected):
+        raise ValueError("PointCloud2 requires scalar x, y and z fields")
+    point_step, row_step = int(msg.point_step), int(msg.row_step)
+    if point_step <= 0 or row_step < width * point_step or len(msg.data) < height * row_step:
+        raise ValueError("PointCloud2 point_step/row_step/data too small for its dimensions")
+    dtype = pc2.dtype_from_fields(selected, point_step=point_step)
+    dtype = dtype.newbyteorder(">" if msg.is_bigendian else "<")
+    cloud = np.ndarray((height, width), dtype=dtype, buffer=msg.data, strides=(row_step, point_step))
+    xyz = np.empty((height, width, 3), dtype=np.float64)
+    valid = np.ones((height, width), dtype=bool)
+    for axis, name in enumerate(("x", "y", "z")):
+        xyz[:, :, axis] = cloud[name]
+        valid &= np.isfinite(cloud[name])
+    xyz = xyz.reshape(-1, 3)
+    valid = valid.reshape(-1)
+    return xyz if valid.all() else xyz[valid]
 
 
 def image_to_numpy(msg) -> np.ndarray:
@@ -157,13 +174,14 @@ def image_to_numpy(msg) -> np.ndarray:
         raise ValueError(f"unsupported image encoding {msg.encoding!r}") from exc
     dtype = np.dtype(dtype).newbyteorder(">" if msg.is_bigendian else "<")
     height, width = int(msg.height), int(msg.width)
-    row_values = int(msg.step) // dtype.itemsize
-    if row_values < width * channels or len(msg.data) < height * int(msg.step):
+    step = int(msg.step)
+    pixel_bytes = channels * dtype.itemsize
+    if step < width * pixel_bytes or len(msg.data) < height * step:
         raise ValueError("image step/data too small for its width, height and encoding")
-    # A view of the message buffer: no bytes() copy, and padding is sliced away lazily.
-    data = np.frombuffer(msg.data, dtype=dtype, count=height * row_values).reshape(height, row_values)
-    data = data[:, : width * channels]
-    image = data.reshape(height, width, channels) if channels > 1 else data.reshape(height, width)
+    # ``step`` is bytes, including padding that need not align to a sample.
+    shape = (height, width, channels) if channels > 1 else (height, width)
+    strides = (step, pixel_bytes, dtype.itemsize) if channels > 1 else (step, pixel_bytes)
+    image = np.ndarray(shape, dtype=dtype, buffer=msg.data, strides=strides)
     if msg.encoding in _BAYER_ENCODINGS:
         import cv2
 
@@ -173,15 +191,16 @@ def image_to_numpy(msg) -> np.ndarray:
         image = image[:, :, :3][:, :, ::-1]
     elif msg.encoding == "rgba8":
         image = image[:, :, :3]
-    if dtype.byteorder not in ("=", "|") and dtype.byteorder != np.dtype(dtype.type).byteorder:
-        # Byte-swapped wire data: one converting copy, already C-contiguous.
-        return np.ascontiguousarray(image.astype(dtype.newbyteorder("=")))
     # Exactly one copy: the result owns its memory and never aliases the message.
     return np.array(image, dtype=image.dtype.newbyteorder("="), order="C", copy=True)
 
 
 def depth_image_to_meters(msg, depth_scale: float = 1000.0) -> np.ndarray:
     """Depth image (16UC1 / mono16 in ``1/depth_scale`` m, or 32FC1 in m) as float32 meters, invalid = 0."""
+    if not np.isfinite(depth_scale) or depth_scale <= 0:
+        raise ValueError("depth_scale must be finite and positive")
+    if msg.encoding not in ("16UC1", "mono16", "32FC1"):
+        raise ValueError(f"unsupported depth image encoding {msg.encoding!r}")
     depth = image_to_numpy(msg)
     if depth.ndim != 2:
         raise ValueError(f"depth image must be single-channel, got encoding {msg.encoding!r}")
@@ -189,7 +208,7 @@ def depth_image_to_meters(msg, depth_scale: float = 1000.0) -> np.ndarray:
         depth = depth.astype(np.float32) / float(depth_scale)
     else:
         depth = depth.astype(np.float32)
-    depth[~np.isfinite(depth)] = 0.0
+    depth[~np.isfinite(depth) | (depth < 0)] = 0.0
     return depth
 
 
@@ -197,10 +216,13 @@ def numpy_to_image(array: np.ndarray, encoding: str, header=None):
     """Build a sensor_msgs/Image from an array whose layout matches ``encoding``."""
     from sensor_msgs.msg import Image
 
-    array = np.ascontiguousarray(array)
+    array = np.asarray(array)
     dtype, channels = _IMAGE_ENCODINGS[encoding]
-    if array.dtype != dtype:
+    if array.dtype.newbyteorder("=") != np.dtype(dtype):
         raise ValueError(f"array dtype {array.dtype} does not match encoding {encoding!r}")
+    if (channels == 1 and array.ndim != 2) or (channels > 1 and (array.ndim != 3 or array.shape[2] != channels)):
+        raise ValueError(f"array shape {array.shape} does not match encoding {encoding!r}")
+    array = np.ascontiguousarray(array, dtype=np.dtype(dtype).newbyteorder("<"))
     msg = Image()
     if header is not None:
         msg.header = header

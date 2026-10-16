@@ -41,7 +41,7 @@ from semantic_mapping.appearance import cosine_similarity
 from semantic_mapping.geometry_utils import (
     bbox3d_gap, centroid, iou_3d, iou_3d_matrix, iou_xyxy, iou_xyxy_matrix, overlap_3d,
 )
-from semantic_mapping.tracking import TrackKalmanState, mahalanobis_gate
+from semantic_mapping.tracking import TrackKalmanState, mahalanobis_gate, mahalanobis_gates
 from semantic_mapping.types import ObjectInstance
 
 INVALID_COST = 1e6
@@ -131,12 +131,16 @@ def associate(
                 mass = np.array([0.0 if m is None else float(m) for m in masses])
                 admissible[:, columns] &= compatible[:, None]
                 label_cost[:, columns] = (label_cost_weight * (1.0 - mass))[:, None]
+        if use_mahalanobis_gate:
+            # Reject impossible pairs before assignment: rejecting a chosen
+            # pair afterwards can strand both tracks despite a valid swap.
+            for r, i in enumerate(rows):
+                candidates = np.flatnonzero(admissible[r])
+                admissible[r, candidates] &= mahalanobis_gates(
+                    tracks[i], [detection_bboxes[cols[c]] for c in candidates])
         cost[admissible] = 1.0 - iou[admissible] + label_cost[admissible]
 
-    def accept(i: int, j: int) -> bool:
-        return not use_mahalanobis_gate or mahalanobis_gate(tracks[i], detection_bboxes[j])
-
-    return _solve(cost, rows, cols, accept)
+    return _solve(cost, rows, cols, lambda i, j: True)
 
 
 def label_mass(label: str, belief: dict[str, float]) -> float:

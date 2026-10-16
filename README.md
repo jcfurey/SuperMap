@@ -242,6 +242,19 @@ and percentile bounds can trim thin extremities. The stationary D435i demo
 uses 0.15–6 m, a factor of 3, and 2nd–98th percentile bounds; see the
 [live validation report](doc/live-d435i-2026-09-24.md).
 
+The standard live config also sets `geometry_cluster_voxel_m: 0.5`. Before
+depth-layer selection or sparse filling, it keeps the component with the
+most real returns on a 26-neighbor voxel grid. A small near-sensor return
+group therefore cannot take the object's depth just because it is nearer,
+and separated groups at the same range do not stretch its box across empty
+space. Accumulated boxes use the same component rule after support filtering;
+resuming an older map recomputes its boxes immediately. Ground, wall and
+ceiling classes are exempt through `geometry_cluster_exempt_labels`.
+The cell width controls connectivity, not a maximum object size: connected
+objects can span many cells. Increase it when valid returns are widely
+spaced, or set it to zero to keep all components. The Python library default
+is zero so offline callers choose the spacing for their sensor explicitly.
+
 A camera on a vehicle sees the vehicle itself: hood, blade, cab, sensor
 mounts. The detector labels them ("bulldozer", "truck"), and LiDAR depth lifts
 those masks onto the ground behind the body, so an object travels with the
@@ -279,8 +292,13 @@ fails `configure` instead of running with no prompts.
 Set `detector_rate_hz` and `publish_rate_hz` to suit the input and hardware.
 Runtime logs include actual rates, inference time, and map-publication time.
 Geometry-only frames still update evidence, but do not count as failed
-detections when expiring tentative tracks. `publish_disappeared_objects: false`
-hides retired geometry and labels while retaining map memory and query data.
+detections when expiring tentative tracks. The standard live config enables
+existence scoring (`existence_hit_gain: 1.0`): repeated detector misses retire
+an instance only when its geometry is visible, with no penalty for an
+occluded instance or a frame without completed inference. It also sets
+`publish_disappeared_objects: false`, so retired geometry and labels leave
+RViz while map memory and query data remain available. Enable that parameter
+to display history.
 
 ## Docker
 
@@ -399,7 +417,7 @@ mounted apart from the camera ([analysis](doc/lidar-camera-range-2026-09-25.md))
 
 ### Outdoor objects on sparse LiDAR
 
-With a LiDAR projected into a camera, instance masks of compact outdoor objects (barriers, bulk bags, containers) contain the ground strip in front of the object and background behind it, and most mask pixels never get a return, so the evidence-based pruning rarely removes either. Occlusion-aware rasterization and ground exclusion (above, on by default) remove most of both. Six opt-in settings (all off by default) keep such boxes object-sized:
+With a LiDAR projected into a camera, instance masks of compact outdoor objects (barriers, bulk bags, containers) contain the ground strip in front of the object and background behind it, and most mask pixels never get a return, so the evidence-based pruning rarely removes either. Occlusion-aware rasterization, ground exclusion and spatial component selection (above) remove most of both. Additional controls keep such boxes object-sized; existence scoring is enabled in the standard live config, while the other controls below are opt-in:
 
 - `ground_removal_labels`: for these classes, the local ground is fitted as a plane in the world frame (z up; the lowest return per 0.5 m cell in and `ground_context_px` around the mask, anchored low and limited to `ground_max_slope`), and masked returns less than `ground_clearance_m` above it are dropped before layer selection, even when nothing is left (unlike `ground_exclusion`), so `ground_contact_depth_labels` can take over. An object standing on the ground loses only that thin band.
 - `foreground_depth_largest_labels`: of `foreground_depth_labels`, the classes that keep the supported depth layer with the most real returns rather than the nearest one (the nearest is often a ground ring). `person` tuning keeps the nearest layer.
