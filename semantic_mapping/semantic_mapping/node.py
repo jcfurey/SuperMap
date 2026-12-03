@@ -401,6 +401,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         d("obj_boxes_topic", "obj_boxes", "RViz MarkerArray of object boxes and labels (latched).")
         d("objects_topic", "objects", "vision_msgs/Detection3DArray of mapped objects (latched).")
         d("annotated_image_topic", "semantic_mapping/annotated_image", "Detections drawn on the RGB image.")
+        d("semantic_image_topic", "", "PNG of mapped instance masks in camera coordinates. Empty disables it.")
         d("publish_dense_camera_annotations", False, "Publish YOLOE masks as supermap_msgs/CameraAnnotations.")
         d("dense_camera_images_rectified", False, "Deprecated alias of camera_images_rectified.")
         d("dense_camera_annotations_topic", "supermap/camera_annotations", "CameraAnnotations output topic.")
@@ -903,6 +904,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self.obj_boxes_pub = self._publisher(MarkerArray, "obj_boxes_topic", _MAP_QOS)
         self.objects_pub = self._publisher(Detection3DArray, "objects_topic", _MAP_QOS)
         self.annotated_image_pub = self._publisher(Image, "annotated_image_topic", _IMAGE_QOS)
+        self.semantic_image_pub = (
+            self._publisher(CompressedImage, "semantic_image_topic", _IMAGE_QOS)
+            if self._param_str("semantic_image_topic") else None
+        )
         self.dense_annotations_pub = (
             self._publisher(CameraAnnotations, "dense_camera_annotations_topic", 8)
             if self._dense_annotation_model is not None else None)
@@ -1671,6 +1676,11 @@ class SemanticMappingNode(AutostartLifecycleNode):
                     self._publish_annotated_image(pending.observation, result, pending.header, pending.platform_mask)
                 except Exception as exc:  # noqa: BLE001
                     self._count_failure("annotated image", exc)
+                if pending.observation.detections_evaluated:
+                    try:
+                        self._publish_semantic_image(pending.observation, result, pending.header)
+                    except Exception as exc:  # noqa: BLE001
+                        self._count_failure("semantic image", exc)
 
     def _process_and_publish(self, observation: Observation, header: Header) -> FrameResult:
         result = self.pipeline.process_frame(observation)
@@ -1761,6 +1771,24 @@ class SemanticMappingNode(AutostartLifecycleNode):
             cv2.putText(image, tag, (x1, max(y1 - 4, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (r, g, b), 1, cv2.LINE_AA)
 
         self.annotated_image_pub.publish(numpy_to_image(image, "rgb8", header))
+
+    def _publish_semantic_image(self, observation: Observation, result: FrameResult, header: Header) -> None:
+        pub = self.semantic_image_pub
+        if pub is None or pub.get_subscription_count() == 0:
+            return
+
+        import cv2
+
+        image = np.zeros((observation.intrinsics.height, observation.intrinsics.width, 3), dtype=np.uint8)
+        instances = zip(observation.detections, result.detection_instance_ids, strict=True)
+        for detection, instance_id in sorted(instances, key=lambda pair: pair[0].score):
+            if instance_id >= 0 and detection.mask is not None:
+                # OpenCV encodes a BGR array. The highest score wins at each pixel.
+                image[detection.mask] = [int(255 * component) for component in reversed(_label_color(detection.label))]
+        ok, png = cv2.imencode(".png", image)
+        if not ok:
+            raise RuntimeError("could not encode the semantic image")
+        pub.publish(CompressedImage(header=header, format="rgb8; png compressed bgr8", data=png.tobytes()))
 
     def _displayed_objects(self, result: FrameResult) -> list:
         """Scene-graph nodes that exist in the map, minus retired ones unless history is shown."""

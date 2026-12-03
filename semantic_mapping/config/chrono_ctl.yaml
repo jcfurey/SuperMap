@@ -1,0 +1,26 @@
+/**:
+  ros__parameters:
+    rgb_topic: /sensor/camera/camera0/image_raw/compressed
+    rgb_compressed: true
+    camera_info_topic: /sensor/camera/camera0/camera_info
+    pointcloud_topic: /sensor/lidar/lidar0/points_filtered
+    depth_source: pointcloud
+    world_frame: odom
+    camera_frame: camera0/optical_frame
+    robot_frame: base_link
+    sync_odometry: false  # Chrono already publishes odom -> base_link -> camera TF.
+    sync_slop_sec: 0.08
+    tf_wait_sec: 0.35
+    detector: offline
+    detector_rate_hz: 2.0
+    prompts_file: config/chrono_ctl_prompts.yaml
+    offline:
+      detections_dir: /assets
+    yoloe:
+      checkpoint: /assets/yoloe-v8l-seg.pt
+      text_encoder_path: /assets/mobileclip_blt.ts
+    obj_points_topic: /supermap/obj_points
+    obj_boxes_topic: /supermap/obj_boxes
+    objects_topic: /supermap/objects
+    annotated_image_topic: /supermap/annotated_image
+    semantic_image_topic: /supermap/semantic_image/compressed

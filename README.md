@@ -187,6 +187,7 @@ have separate callback groups, and one lock guards the map.
 | `obj_boxes` | `visualization_msgs/MarkerArray` | boxes + labels; latched; `DELETEALL` on start and on map load |
 | `objects` | `vision_msgs/Detection3DArray` | per object: `id` = instance ID, map-frame box, label hypotheses with belief scores; latched |
 | `semantic_mapping/annotated_image` | `sensor_msgs/Image` | detections on the detector frame (depth-2 reliable) |
+| `semantic_image_topic` (optional) | `sensor_msgs/CompressedImage` | PNG of mapped instance masks, with the RGB capture header |
 | `supermap/camera_annotations` | `supermap_msgs/CameraAnnotations` | YOLOE masks for dense-cloud labelling (`publish_dense_camera_annotations`) |
 | `~/ground_instruction` | `supermap_msgs/action/GroundInstruction` | language grounding (primary interface), see below |
 | `semantic_mapping/query` -> `semantic_mapping/answer` | `std_msgs/String` | legacy grounding (JSON answer with `request_id`) |
@@ -206,6 +207,8 @@ In live mode, the system subscribes to RGB, CameraInfo, PointCloud2, and Odometr
 Topic and detector settings are configured in `config/semantic_mapping.yaml`, and the detection vocabulary is defined in `config/prompts.yaml`. The world-from-camera pose (Eq. 3) is resolved through TF2 at the RGB timestamp; each point cloud is first transformed into the world at its own timestamp, then projected into that RGB-time camera. A `sensor_frame -> camera_frame` extrinsic must be in the TF tree, normally from a URDF/`robot_state_publisher` or the camera driver. The launch file can publish it with `static_transform_publisher`, but only on request: `publish_static_camera_tf:=true` requires `sensor_frame`, `camera_frame` and the calibrated `camera_x ... camera_qw` (there is no placeholder default, which would silently mis-calibrate the camera or fight the URDF). Detector masks must be boolean arrays at camera resolution; the YOLOE adapter requests original-resolution masks and converts RGB to the backend's BGR input convention.
 
 Sensor inputs subscribe best-effort by default (`sensor_qos`), which matches both best-effort and reliable drivers; RGB can arrive as `CompressedImage` (`rgb_compressed: true`), and RGB-D cameras can feed their color-aligned depth stream directly (`depth_source: depth_image`, `depth_topic`, `depth_scale`) instead of a point cloud. Images are decoded with plain numpy, so the node does not depend on cv_bridge.
+
+Set `semantic_image_topic` to publish a semantic camera observation after an evaluated detection frame is fused. Each mapped instance with a mask uses its label's stable colour. Black pixels represent unknown space, including box-only detections. The highest detection score selects the colour where masks overlap. The `config/chrono_ctl.yaml` profile connects these outputs to the Gazebo–Chrono CTL yard's camera, filtered lidar and `odom` TF tree.
 
 CameraInfo calibration is adjusted for `roi` and `binning_x/y`: crop offsets
 are subtracted from the principal point before scaling by binning. An all-zero

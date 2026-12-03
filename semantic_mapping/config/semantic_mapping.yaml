@@ -19,6 +19,7 @@
     obj_boxes_topic: obj_boxes            # visualization_msgs/MarkerArray (DELETEALL on start and map load)
     objects_topic: objects                # vision_msgs/Detection3DArray: box, id, label hypotheses
     annotated_image_topic: semantic_mapping/annotated_image
+    semantic_image_topic: ""              # optional sensor_msgs/CompressedImage of mapped masks
     # Share the existing YOLOE inference with full-cloud fusion, preserving
     # tracking/boxes: supermap_msgs/CameraAnnotations. Requires rectified images.
     publish_dense_camera_annotations: false
