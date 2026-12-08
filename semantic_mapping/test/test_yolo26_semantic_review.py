@@ -55,3 +55,17 @@ def test_independent_config(tmp_path, monkeypatch):
     _stub(monkeypatch, np.zeros((2, 2), np.uint8))
     result = YOLO26SemanticReview.from_config(config).render(np.zeros((2, 2, 3), np.uint8))
     assert result.overlay.shape == (2, 2, 3)
+
+
+def test_compact_group_mask_matches_full_render_and_unknown_classes(tmp_path, monkeypatch):
+    checkpoint = tmp_path / 'model.pt'
+    checkpoint.touch()
+    ids = np.array([[0, 1, 255], [2, 3, 4]], dtype=np.uint8)
+    _stub(monkeypatch, ids)
+    model = YOLO26SemanticReview(checkpoint, device='cpu')
+    image = np.zeros((4, 6, 3), np.uint8)
+    groups = model.group_mask(image)
+    expected = np.repeat(np.repeat(np.array([[1, 2, 0], [3, 4, 0]], np.uint8), 2, 0), 2, 1)
+    np.testing.assert_array_equal(groups, expected)
+    assert groups.dtype == np.uint8
+    np.testing.assert_array_equal(model.render(image).colors[0, -1], [32, 32, 32])

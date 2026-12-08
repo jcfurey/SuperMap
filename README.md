@@ -552,3 +552,28 @@ Special thanks to Professor Wenshan and Ji Zhang for suggestions and extensively
 Built on [SAM2](https://github.com/facebookresearch/sam2), [Grounding DINO](https://github.com/IDEA-Research/GroundingDINO), [YOLOE](https://docs.ultralytics.com/models/yoloe/), and [ByteTrack](https://github.com/ifzhang/ByteTrack).
 
 Questions? Join our [Discord](https://discord.gg/Huf2GJx32y), open an issue, or contact **guofei@cmu.edu** / **shiboz@andrew.cmu.edu**.
+
+
+### Temporal mask stabilization and registered snapshots
+
+The local YOLOE dense-cloud path can opt into a bounded motion-aware camera
+tracker via the `temporal.enabled`, `temporal.retain_score`, and
+`temporal.max_hold_s` parameters in `semantic_mapping/config/dense_yoloe.yaml`.
+A new mask must meet the configured confidence threshold. An established
+track may survive a weaker associated observation, or a short missing
+observation supported by backward optical flow and image consistency.
+Held masks expire after the configured interval and are not independent
+detector observations. The optional `temporal.resolve_overlaps` policy
+prioritizes accepted object masks over broad scene masks rather than
+discarding all overlapping camera evidence. Track IDs are local to a
+camera stream, not persistent 3D map IDs.
+
+The reusable `semantic_mapping.registered_snapshot.RegisteredSnapshot`
+helper supports parallel native geometry and annotation on individual scans,
+followed by ordered reconciliation in a common odometry or SLAM frame.
+Only surviving, identical registered voxels may inherit prior camera labels
+for the configured short TTL; fresh camera evidence wins, the current
+scan's geometry is authoritative, and pose/time discontinuities reset history.
+No past XYZ geometry is appended. A continuous, calibrated pose source
+(e.g. DELIRIOM odometry) is required for retention; without registration the
+helper falls back to an independent snapshot.

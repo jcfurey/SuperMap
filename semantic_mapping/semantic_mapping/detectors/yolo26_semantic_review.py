@@ -77,8 +77,12 @@ class YOLO26SemanticReview:
             model = path.parent / model
         return cls(model, device=settings.get('device', 'cuda'), alpha=float(settings.get('alpha', 0.45)))
 
-    def render(self, bgr_image: np.ndarray) -> SceneReview:
-        """Render broad-scene overlay and colors for one previously recorded image."""
+    def group_mask(self, bgr_image: np.ndarray) -> np.ndarray:
+        """Infer compact scene-group IDs at the original calibrated resolution.
+
+        Keep the same model logits and class mapping without materializing two
+        full-size BGR diagnostic images when only labels are needed.
+        """
         if bgr_image.dtype != np.uint8 or bgr_image.ndim != 3 or bgr_image.shape[2] != 3 or not bgr_image.size:
             raise ValueError('Expected a nonempty uint8 BGR image')
         results = self._model.predict(source=bgr_image, device=self._device, verbose=False, save=False)
@@ -95,12 +99,23 @@ class YOLO26SemanticReview:
         ids = np.asarray(ids)
         if ids.ndim != 2 or not ids.size:
             raise RuntimeError('Expected a 2D dense semantic class image')
-        groups = np.zeros(ids.shape, np.uint8)
-        for index, group in self._groups.items():
-            groups[ids == index] = group
+        if ids.dtype == np.uint8 and all(0 <= index < 256 for index in self._groups):
+            lut = np.zeros(256, np.uint8)
+            for index, group in self._groups.items():
+                lut[index] = group
+            groups = cv2.LUT(ids, lut)
+        else:
+            groups = np.zeros(ids.shape, np.uint8)
+            for index, group in self._groups.items():
+                groups[ids == index] = group
         h, w = bgr_image.shape[:2]
         if groups.shape != (h, w):
             groups = cv2.resize(groups, (w, h), interpolation=cv2.INTER_NEAREST)
+        return groups
+
+    def render(self, bgr_image: np.ndarray) -> SceneReview:
+        """Render broad-scene overlay and colors for one previously recorded image."""
+        groups = self.group_mask(bgr_image)
         colors = _PALETTE[groups]
         overlay = bgr_image.copy()
         blended = cv2.addWeighted(bgr_image, 1.0 - self._alpha, colors, self._alpha, 0)

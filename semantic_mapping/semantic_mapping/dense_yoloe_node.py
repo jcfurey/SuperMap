@@ -26,6 +26,7 @@ from sensor_msgs.msg import CameraInfo, Image
 from supermap_msgs.msg import CameraAnnotations
 
 from semantic_mapping.dense_cloud_io import annotations_payload, annotations_to_msg, mask_runs, sha256_file  # noqa: F401
+from semantic_mapping.temporal_masks import TemporalMaskConfig, TemporalMaskStabilizer
 from semantic_mapping.ros_msgs import (
     camera_info_has_distortion, camera_info_to_intrinsics, image_to_numpy, numpy_to_image, rectified_camera_info,
     stamp_to_seconds,
@@ -82,6 +83,10 @@ class DenseYOLOELabelsNode(AutostartLifecycleNode):
         declare(self, "device", "cuda", "Torch device")
         declare(self, "half", True, "FP16 inference on CUDA")
         declare(self, "confidence_threshold", 0.35, "Minimum detection score", read_only=False, range=(0.0, 1.0))
+        declare(self, "temporal.enabled", False, "Motion-aware temporal tracking of YOLOE masks")
+        declare(self, "temporal.retain_score", 0.15, "Lower confidence threshold for existing tracks")
+        declare(self, "temporal.max_hold_s", 0.20, "Maximum motion-supported mask continuation")
+        declare(self, "temporal.resolve_overlaps", False, "Resolve overlapping masks by instance priority and confidence")
         declare(self, "prompts", ["person", "pipe", "cable", "door", "box"], "Fixed open vocabulary")
         declare(self, "rgb_topic", "camera/image_rect_color", "Rectified RGB image")
         declare(self, "camera_info_topic", "camera/camera_info", "CameraInfo of rgb_topic")
@@ -92,6 +97,7 @@ class DenseYOLOELabelsNode(AutostartLifecycleNode):
         declare(self, "sync_queue_size", 10, "Image/CameraInfo synchronizer queue", range=(1, 1000))
         declare(self, "sync_slop_s", 0.05, "Image/CameraInfo synchronizer slop (s)", range=(0.0, 1.0))
         self.detector = None
+        self.temporal = None
         self.model_metadata = None
         self._active = False
         self.annotation_pub = self.image_pub = None
@@ -117,7 +123,16 @@ class DenseYOLOELabelsNode(AutostartLifecycleNode):
     def _on_set_parameters(self, params) -> SetParametersResult:
         for param in params:
             if param.name == "confidence_threshold" and self.detector is not None:
-                self.detector.confidence_threshold = float(param.value)
+                if self.temporal is not None:
+                    threshold = float(param.value)
+                    if threshold < self.temporal.config.retain_score:
+                        return SetParametersResult(successful=False, reason="confidence below temporal retain threshold")
+                    from dataclasses import replace
+                    self.temporal = TemporalMaskStabilizer(replace(self.temporal.config,
+                        enter_score=threshold, scene_enter_score=threshold))
+                    self.detector.confidence_threshold = self.temporal.config.retain_score
+                else:
+                    self.detector.confidence_threshold = float(param.value)
             elif param.name == "max_rate_hz":
                 self.max_rate = float(param.value)
         return SetParametersResult(successful=True)
@@ -147,8 +162,20 @@ class DenseYOLOELabelsNode(AutostartLifecycleNode):
         if not self.prompts or any(not isinstance(s, str) or not s.strip() for s in self.prompts):
             raise ValueError("prompts must contain nonempty class names")
         self.use_projection = bool(self._param("use_projection_matrix"))
+        self.temporal = None
+        inference_threshold = confidence
+        if self._param("temporal.enabled"):
+            config = TemporalMaskConfig(enter_score=confidence, scene_enter_score=confidence,
+                retain_score=float(self._param("temporal.retain_score")),
+                max_hold_s=float(self._param("temporal.max_hold_s")),
+                resolve_overlaps=bool(self._param("temporal.resolve_overlaps")))
+            self.temporal = TemporalMaskStabilizer(config)
+            inference_threshold = config.retain_score
         self.detector, self.model_metadata = self._load_detector(
-            self._param("checkpoint"), self._param("text_encoder_path"), self._param("device"), confidence)
+            self._param("checkpoint"), self._param("text_encoder_path"), self._param("device"), inference_threshold)
+        if self.temporal is not None:
+            from dataclasses import asdict
+            self.model_metadata["temporal"] = asdict(self.temporal.config)
         self._model_text = json.dumps(self.model_metadata, sort_keys=True)
         self.annotation_pub = self.create_lifecycle_publisher(CameraAnnotations, self._param("annotations_topic"), 8)
         self.image_pub = self.create_lifecycle_publisher(Image, self._param("annotated_image_topic"), 2)
@@ -191,6 +218,7 @@ class DenseYOLOELabelsNode(AutostartLifecycleNode):
             if pub is not None:
                 self.destroy_lifecycle_publisher(pub)
                 setattr(self, name, None)
+        self.temporal = None
         self.detector = None  # releases the model (and its GPU memory) with the last reference
 
     def destroy_node(self):
@@ -230,6 +258,8 @@ class DenseYOLOELabelsNode(AutostartLifecycleNode):
             self.last_capture = stamp
             started = time.perf_counter()
             detections = self.detector.detect(rgb, self.prompts)
+            if self.temporal is not None:
+                detections = self.temporal.update(rgb[:, :, ::-1], stamp, detections)
             self._last_inference_s = time.perf_counter()-started
             message = annotations_to_msg(image.header, rectified_info, detections, self._model_text, source="yoloe")
             self.annotation_pub.publish(message)
@@ -257,7 +287,9 @@ class DenseYOLOELabelsNode(AutostartLifecycleNode):
                 image[detection.mask] = (0.6*pixels+0.4*np.asarray(tint)).astype(np.uint8)
             x1, y1, x2, y2 = map(int, detection.bbox)
             cv2.rectangle(image, (x1, y1), (x2, y2), tint, 2)
-            cv2.putText(image, f"{detection.label} {detection.score:.2f}", (x1, max(16, y1-5)),
+            prefix = f"{detection.track_id}:" if detection.track_id is not None else ""
+            status = "" if detection.observed else " held"
+            cv2.putText(image, f"{prefix}{detection.label} {detection.score:.2f}{status}", (x1, max(16, y1-5)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, tint, 1, cv2.LINE_AA)
         self.image_pub.publish(numpy_to_image(image, "rgb8", header))
 

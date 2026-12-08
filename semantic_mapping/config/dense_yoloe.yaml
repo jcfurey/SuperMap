@@ -10,6 +10,11 @@
     device: cuda
     half: true  # FP16 on CUDA only
     confidence_threshold: 0.35  # runtime-settable
+    temporal:
+      enabled: false  # enable short-lived motion-aware mask tracking
+      retain_score: 0.15
+      max_hold_s: 0.20
+      resolve_overlaps: false
     prompts: [person, pipe, cable, door, box]
     rgb_topic: camera/image_rect_color
     camera_info_topic: camera/camera_info

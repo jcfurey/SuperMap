@@ -1,0 +1,60 @@
+"""Cross-view semantic voting and map-coordinate object tracking."""
+import numpy as np
+
+from semantic_mapping.geometry_utils import bbox3d_from_points
+from semantic_mapping.map_boxes import MapBox, MapBoxTracker, merge_camera_boxes
+from semantic_mapping.multi_camera import vote_labels
+
+
+def test_camera_vote_has_consensus_and_ignores_unknown():
+    labels = np.array([[4, 0, 1, 0], [4, 3, 2, 0], [2, 3, 0, 0]])
+    weights = np.array([[.6, 1., .9, 1.], [.6, .8, .5, 1.], [.9, .3, 1., 1.]])
+    chosen, scores, sources = vote_labels(labels, weights)
+    np.testing.assert_array_equal(chosen, [4, 3, 1, 0])
+    np.testing.assert_allclose(scores, [1.2, 1.1, .9, 0.])
+    np.testing.assert_array_equal(sources, [3, 6, 1, 0])
+
+
+def test_thermal_vote_does_not_override_two_rgb_views():
+    ids = np.array([[0, 2], [1, -1], [1, 3]])
+    weights = np.array([[1., .8], [1., 0.], [.25, .25]])
+    result, _, _ = vote_labels(ids, weights, unknown=-1)
+    np.testing.assert_array_equal(result, [1, 2])
+
+
+def make_box(bounds, camera="left", track=1):
+    return MapBox("car", .8, np.asarray(bounds, dtype=float), 20,
+                  frozenset([(camera, track)]))
+
+
+def test_map_box_is_independent_of_robot_heading():
+    physical = np.array([[x, y, z] for x in [2., 5.] for y in [1., 2.] for z in [.2, 1.4]])
+    pose = np.eye(4)
+    angle = .8
+    pose[:3, :3] = [[np.cos(angle), -np.sin(angle), 0.],
+                    [np.sin(angle), np.cos(angle), 0.], [0., 0., 1.]]
+    pose[:3, 3] = [1., 3., 0.]
+    sensor = (physical - pose[:3, 3]) @ pose[:3, :3]
+    corrected = sensor @ pose[:3, :3].T + pose[:3, 3]
+    np.testing.assert_allclose(bbox3d_from_points(corrected), bbox3d_from_points(physical))
+    tracker = MapBoxTracker()
+    before = tracker.update(1., [make_box(bbox3d_from_points(physical))])[0]
+    after = tracker.update(1.1, [make_box(bbox3d_from_points(corrected))])[0]
+    assert before.track_id == after.track_id
+    np.testing.assert_allclose(before.bounds, after.bounds)
+
+
+def test_cross_camera_boxes_merge_but_not_two_objects_in_one_camera():
+    a = make_box([0, 0, 0, 2, 1, 1])
+    b = make_box([.1, 0, 0, 2.1, 1, 1], "right")
+    c = make_box([.1, 0, 0, 2.1, 1, 1], "left", 2)
+    merged = merge_camera_boxes([a,b,c])
+    assert len(merged) == 2
+    assert len(merged[0].camera_tracks) == 2
+    assert len(merged[1].camera_tracks) == 1
+
+
+def test_unsupported_boxes_are_removed():
+    tracker = MapBoxTracker()
+    assert tracker.update(1.,[make_box([0,0,0,1,1,1])])
+    assert tracker.update(1.1,[]) == []

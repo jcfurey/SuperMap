@@ -57,6 +57,13 @@ class Detection2D:
     embedding: np.ndarray | None = None
     """Optional open-vocabulary embedding (e.g. CLIP) for label-free matching."""
 
+    track_id: int | None = None
+    """Optional stable image-stream track identifier (not a global map ID)."""
+    observed: bool = True
+    """False when the mask is a short, motion-supported temporal continuation."""
+    temporal_age: float = 0.0
+    """Seconds since the detector last directly observed this track."""
+
     def mask_bounds(self) -> tuple[int, int, int, int] | None:
         """Rows ``[y1, y2)`` and columns ``[x1, x2)`` holding the mask's pixels (None for
         an empty mask; the mask must be set), computed once per mask array.

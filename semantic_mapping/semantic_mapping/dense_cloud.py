@@ -436,7 +436,7 @@ def foreground_layer(depths: np.ndarray, config: DenseCloudConfig) -> np.ndarray
 
 
 def ground_points(world: np.ndarray, u: np.ndarray, v: np.ndarray, mask: np.ndarray, camera_center: np.ndarray,
-                  config: DenseCloudConfig) -> np.ndarray | None:
+                  config: DenseCloudConfig, bounds=None) -> np.ndarray | None:
     """Which of the points inside ``mask`` lie on the local ground, or None without one.
 
     ``world``/``u``/``v`` are the camera-visible points and their pixels. The
@@ -445,11 +445,14 @@ def ground_points(world: np.ndarray, u: np.ndarray, v: np.ndarray, mask: np.ndar
     beside the object. A level fallback, or a "ground" that is not below the
     camera (a world frame that is not z up), is not a ground: None.
     """
-    rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
-    if not len(rows):
+    if bounds is None:
+        from semantic_mapping.geometry_utils import mask_bounds
+        bounds = mask_bounds(mask)
+    if bounds is None:
         return None
+    y0,y1,x0,x1=bounds
     m = config.ground_context_px
-    context = (u >= cols[0]-m) & (u <= cols[-1]+m) & (v >= rows[0]-m) & (v <= rows[-1]+m)
+    context = (u >= x0-m) & (u < x1+m) & (v >= y0-m) & (v < y1+m)
     plane, fitted = fit_ground_plane(world[context], config.ground_clearance, config.ground_max_slope,
                                      return_fitted=True)
     if not fitted or camera_center[2] <= camera_center[:2] @ plane[:2] + plane[2] + config.ground_clearance:
@@ -489,30 +492,34 @@ class DenseCloudPipeline:
 
     def _stable_regions(self, components, old_region):
         result = np.full(len(components), -1, dtype=np.int32)
-        pairs_valid = (components >= 0) & (old_region >= 0)
-        pairs, counts = _unique_pairs(components[pairs_valid], old_region[pairs_valid], return_counts=True)
+        valid = components >= 0
+        pairs_valid = valid & (old_region >= 0)
         assigned, used = {}, set()
-        for index in np.argsort(-counts, kind="stable"):
-            component, previous = map(int, pairs[index])
-            if component not in assigned and previous not in used:
-                assigned[component] = previous
-                used.add(previous)
+        if pairs_valid.any():
+            pairs, counts = _unique_pairs(components[pairs_valid], old_region[pairs_valid], return_counts=True)
+            for index in np.argsort(-counts, kind="stable"):
+                component, previous = map(int, pairs[index])
+                if component not in assigned and previous not in used:
+                    assigned[component] = previous
+                    used.add(previous)
         next_region = self._next_region
-        for component in np.unique(components[components >= 0]):
-            if int(component) not in assigned:
-                if next_region >= np.iinfo(np.int32).max:
-                    raise OverflowError("region ID space exhausted; start a new map")
-                assigned[int(component)] = next_region
-                next_region += 1
+        if not valid.any():
+            return result, next_region
+        # The new/unmatched regions are allocated in sorted component order
+        # exactly as before, but without a Python loop for every small region.
+        current = np.unique(components[valid])
+        mapping = np.full(int(current[-1])+1, -1, dtype=np.int32)
         if assigned:
-            mapping = np.full(int(components.max())+1, -1, dtype=np.int32)
-            for component, identity in assigned.items():
-                mapping[component] = identity
-            valid = components >= 0
-            result[valid] = mapping[components[valid]]
-        return result, next_region
+            keys = np.fromiter(assigned.keys(), dtype=np.int32)
+            mapping[keys] = np.fromiter(assigned.values(), dtype=np.int32)
+        missing = current[mapping[current] < 0]
+        if next_region+len(missing) > np.iinfo(np.int32).max:
+            raise OverflowError("region ID space exhausted; start a new map")
+        mapping[missing] = np.arange(next_region,next_region+len(missing),dtype=np.int32)
+        result[valid] = mapping[components[valid]]
+        return result, next_region+len(missing)
 
-    def update(self, xyz: np.ndarray, stamp: float, T_world_from_cloud=None) -> CloudResult:
+    def update(self, xyz: np.ndarray, stamp: float, T_world_from_cloud=None, *, return_result=True) -> CloudResult | None:
         if not math.isfinite(stamp) or stamp < self.stamp:
             raise ValueError("cloud timestamps must be finite and nondecreasing; reset after a clock jump")
         xyz = np.asarray(xyz, dtype=np.float64)
@@ -567,9 +574,9 @@ class DenseCloudPipeline:
         self._input, self._input_map = points, input_map
         self._visible = np.zeros(len(points), dtype=bool)
         self._last_camera = None
-        return self.result()
+        return self.result() if return_result else None
 
-    def annotate(self, camera: CameraLabels) -> CloudResult:
+    def annotate(self, camera: CameraLabels, *, return_result=True, record_projection=False) -> CloudResult | None:
         camera.validate(allow_yoloe=self.config.allow_yoloe_labels)
         if not math.isfinite(self.stamp):
             raise ValueError("a cloud must arrive before camera labels")
@@ -594,6 +601,11 @@ class DenseCloudPipeline:
         pixel = v*intr.width+u
         depth_buffer = np.full(intr.width*intr.height, np.inf)
         np.minimum.at(depth_buffer, pixel, cam[:, 2])
+        # Optionally expose the calibrated, pre-splat projection to other
+        # segmentation consumers of this same scan. Each can still apply
+        # its own near-plane and pixel-depth visibility tolerance.
+        self.pixel_projection = ((valid, v, u, cam[:, 2].copy(), depth_buffer[pixel])
+                                 if record_projection else None)
         visible = cam[:, 2] <= depth_buffer[pixel]+self.config.camera_depth_tolerance
         # Sparse LiDAR leaves holes between foreground returns; a footprint
         # z-buffer keeps background points behind them from looking visible.
@@ -627,7 +639,8 @@ class DenseCloudPipeline:
             inside = np.flatnonzero(selected)
             if len(inside) and self.config.ground_exclusion \
                     and detection.label not in self.config.ground_surface_labels:
-                ground = ground_points(self._input[valid], u, v, detection.mask, transform[:3, 3], self.config)
+                ground = ground_points(self._input[valid], u, v, detection.mask, transform[:3, 3], self.config,
+                                       bounds=detection.mask_bounds())
                 if ground is not None and np.count_nonzero(~ground) >= self.config.mask_min_layer_points:
                     selected[inside[ground]] = False
                     inside = inside[~ground]
@@ -658,7 +671,7 @@ class DenseCloudPipeline:
         self.label_stamp[map_index] = camera.stamp
         self.labels, self._visible, self._last_camera = new_labels, visible_points, float(camera.stamp)
         self._annotation_sources.add(camera.source)
-        return self.result()
+        return self.result() if return_result else None
 
     def result(self) -> CloudResult:
         semantic, confidence = self.semantic.copy(), self.confidence.copy()
@@ -693,6 +706,8 @@ class DenseCloudPipeline:
                  "camera_visible_points": int(self._visible.sum()),
                  "camera_stamp": self._last_camera,
                  "direct_labeled_voxels": int((self.semantic > 0).sum()),
+                 "retained_camera_voxels": int(((self.semantic > 0) &
+                     (self.label_stamp < self._last_camera-1e-6)).sum()) if self._last_camera is not None else 0,
                  "propagated_voxels": int((source == PROPAGATED).sum()),
                  "pretrained_models": [], "annotation_sources": sorted(self._annotation_sources),
                  "segmentation_backend": "python" if _kernels(self.config) is None else "native",
