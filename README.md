@@ -69,6 +69,15 @@ pip install -r requirements.txt
 pip install ../supermap_kernels   # optional compiled kernels; needs a C++17 compiler (see Compiled kernels)
 ```
 
+## Dense semantic image review
+
+`YOLO26SemanticReview` is a separate offline image-review adapter for a local
+YOLO26 semantic checkpoint. It renders broad scene colors and an overlay at the
+recorded image resolution. Its settings are in `config/yolo26_semantic_review.yaml`,
+independent of YOLOE. Dense semantic regions are not instance detections; the
+review adapter does not feed the object-association or mapping pipeline. It
+requires a semantic-capable Ultralytics version and does not download checkpoints.
+
 ## Run (offline)
 
 For full dense clouds with partial or absent camera coverage, use the separate

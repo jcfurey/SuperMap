@@ -1,0 +1,5 @@
+# Standalone recorded-image review. This is not an instance detector or ROS mapping config.
+checkpoint: ""  # local semantic checkpoint; supply its path when running the review
+# Device for offline inference, independent of the YOLOE detector configuration.
+device: cuda
+alpha: 0.45
