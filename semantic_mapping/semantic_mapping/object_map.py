@@ -23,6 +23,7 @@ from semantic_mapping.types import Detection2D, ObjectInstance, ObjectStatus
 _STATUS_RANK = {
     ObjectStatus.DISAPPEARED: 0,
     ObjectStatus.TENTATIVE: 1,
+    ObjectStatus.UNLOCALIZED: 1,
     ObjectStatus.OCCLUDED: 2,
     ObjectStatus.ACTIVE: 3,
 }
@@ -126,12 +127,22 @@ class ObjectMap:
         cull_out_of_view: bool = True,
         bbox_trim_percentile: float = 0.0,
         dynamic_geometry_labels: tuple[str, ...] | list[str] = (),
+        motion_geometry_labels: tuple[str, ...] | list[str] = (),
+        motion_min_displacement_m: float = .35,
+        motion_confirm_hits: int = 2,
+        motion_stationary_hits: int = 4,
         dynamic_geometry_min_extent_fraction: float = 0.0,
         label_min_mass: float = DEFAULT_LABEL_MIN_MASS,
         prune_min_contradictions: int = 2,
         contradiction_window_px: int = 1,
         reconcile_max_distance_m: float = 10.0,
         reconcile_max_gap_sec: float = 120.0,
+        min_geometry_voxels: int = 1,
+        min_geometry_hits: int = 1,
+        bbox_support_decay_unknown: bool = False,
+        existence_require_geometry_absence: bool = False,
+        guard_scene_inconsistency: bool = True,
+        merge_coobserved_min_shared: float = .6,
         bbox_min_support: int = 1,
         bbox_support_radius_m: float = 0.0,
         size_limits: dict[str, tuple[float, ...]] | None = None,
@@ -167,6 +178,10 @@ class ObjectMap:
         self.geometry_cluster_voxel_m = geometry_cluster_voxel_m
         self.geometry_cluster_exempt_labels = frozenset(geometry_cluster_exempt_labels)
         self.dynamic_geometry_labels = frozenset(dynamic_geometry_labels)
+        self.motion_geometry_labels = frozenset(motion_geometry_labels)
+        self.motion_min_displacement_m = motion_min_displacement_m
+        self.motion_confirm_hits = motion_confirm_hits
+        self.motion_stationary_hits = motion_stationary_hits
         self.dynamic_geometry_min_extent_fraction = dynamic_geometry_min_extent_fraction
         self.label_min_mass = label_min_mass
         """Belief mass two instances must both give a shared label to merge or reconcile."""
@@ -175,6 +190,15 @@ class ObjectMap:
         self.reconcile_max_distance_m = reconcile_max_distance_m
         self.reconcile_max_gap_sec = reconcile_max_gap_sec
         """Plausibility gate for reconcile_retired (0 disables either bound)."""
+        self.min_geometry_voxels = min_geometry_voxels
+        self.min_geometry_hits = min_geometry_hits
+        self.bbox_support_decay_unknown = bbox_support_decay_unknown
+        self.existence_require_geometry_absence = existence_require_geometry_absence
+        self.guard_scene_inconsistency = guard_scene_inconsistency
+        self.merge_coobserved_min_shared = merge_coobserved_min_shared
+        self.frame_geometry_conflict = False
+        self.allow_mask_geometry = True
+        self.camera_id = ""
         self.bbox_min_support = bbox_min_support
         """Frames a point must be re-observed in to bound a static instance's box; 1 = off."""
         self.bbox_support_radius_m = bbox_support_radius_m or voxel_size * np.sqrt(3.0)
@@ -202,7 +226,11 @@ class ObjectMap:
                       "mask_completions": 0, "ground_contact_completions": 0,
                       "support_culled_points": 0, "existence_culled": 0,
                       "depth_split_matches": 0, "relabel_matches": 0, "unlifted_matches": 0,
-                      "alternating_merges": 0, "cluster_rejected_points": 0}
+                      "alternating_merges": 0, "cluster_rejected_points": 0,
+                      "insufficient_geometry": 0, "unlocalized_boxes": 0,
+                      "scene_geometry_conflicts": 0, "coobserved_merge_refusals": 0,
+                      "motion_promotions": 0, "motion_stationary": 0,
+                      "protected_detector_misses": 0}
         """Cumulative counts of size-limit, mask-completion and association decisions (the pipeline counts all
         but merges)."""
 
@@ -224,6 +252,67 @@ class ObjectMap:
         pad = self.voxel_size / 2.0
         return bbox3d_from_points(points, self.bbox_trim_percentile) + np.array([-pad, -pad, -pad, pad, pad, pad])
 
+    def validated_measurement(self, points: np.ndarray) -> np.ndarray:
+        """A mask can track in 2D without authorizing a 3D map update."""
+        if not len(points):
+            return points
+        if (len(points) < self.min_geometry_voxels
+                or (self.min_geometry_voxels > 1
+                    and len(voxel_downsample_indices(points, self.voxel_size)) < self.min_geometry_voxels)):
+            self.stats["insufficient_geometry"] += 1
+            return np.zeros((0, 3), dtype=np.float64)
+        return points
+
+    def has_measured_geometry(self, instance: ObjectInstance) -> bool:
+        return len(instance.points_world) >= self.min_geometry_voxels
+
+    def has_trusted_geometry(self, instance: ObjectInstance) -> bool:
+        return self.has_measured_geometry(instance) and instance.geometry_hits >= self.min_geometry_hits
+
+    def _lose_geometry(self, instance: ObjectInstance) -> None:
+        """Retain historical bounds and identity, revoke current measured placement."""
+        if instance.status != ObjectStatus.UNLOCALIZED:
+            self.stats["unlocalized_boxes"] += 1
+        instance.status = ObjectStatus.UNLOCALIZED if instance.geometry_stamp is not None else ObjectStatus.TENTATIVE
+        instance.geometry_hits = 0
+        instance.geometry_match_stamps = []
+        instance.motion_tracks.clear()
+
+    def is_dynamic(self, instance: ObjectInstance, label: str | None = None) -> bool:
+        return (label or instance.label) in self.dynamic_geometry_labels or instance.is_moving
+
+    def _update_measured_motion(self, instance, points, label, stamp):
+        """Same-camera horizontal displacement with repeated directional evidence.
+
+        Different cameras observe different faces; cross-camera centroid
+        differences must not classify a parked vehicle as moving. A pose
+        correction clears these transient references.
+        """
+        if label not in self.motion_geometry_labels or not len(points):
+            return
+        stream = self.camera_id
+        box = bbox3d_from_points(points, self.bbox_trim_percentile)
+        center = (box[:2] + box[3:5]) / 2.
+        previous = instance.motion_tracks.get(stream)
+        votes = still = 0
+        step = np.zeros(2)
+        if previous is not None and 0 < stamp - previous[0] <= 3.0:
+            step = center - previous[1]
+            distance = np.linalg.norm(step)
+            old_step = previous[2]
+            if distance >= self.motion_min_displacement_m:
+                aligned = np.dot(step, old_step) > .5 * distance * np.linalg.norm(old_step)
+                votes = previous[3] + 1 if aligned else 1
+            elif distance <= .4 * self.motion_min_displacement_m:
+                still = previous[4] + 1
+        instance.motion_tracks[stream] = (stamp, center, step, votes, still)
+        if not instance.is_moving and votes >= self.motion_confirm_hits:
+            instance.is_moving = True
+            self.stats["motion_promotions"] += 1
+        elif instance.is_moving and still >= self.motion_stationary_hits:
+            instance.is_moving = False
+            self.stats["motion_stationary"] += 1
+
     @property
     def tracks_support(self) -> bool:
         return self.bbox_min_support > 1
@@ -244,7 +333,7 @@ class ObjectMap:
         too few supported points use all points."""
         points = instance.points_world
         if (self.tracks_support and instance.hits >= self.bbox_min_support
-                and instance.label not in self.dynamic_geometry_labels):
+                and not self.is_dynamic(instance)):
             supported = self._support(instance) >= self.bbox_min_support
             if np.count_nonzero(supported) >= _MIN_SUPPORTED_POINTS:
                 points = points[supported]
@@ -281,7 +370,10 @@ class ObjectMap:
             seen = (depths > 0) & (pixels[:, 0] >= 0) & (pixels[:, 1] >= 0) & (pixels[:, 0] < w) & (pixels[:, 1] < h)
             states, _, _ = gc.project_and_classify(K, T_world_from_cam, depth_image, instance.points_world,
                                                    self.tau_eps, self.contradiction_window_px)
-            seen &= states != gc.GeometricState.UNOBSERVABLE
+            if self.bbox_support_decay_unknown:
+                seen &= states != gc.GeometricState.UNOBSERVABLE
+            else:
+                seen &= (states == gc.GeometricState.OBSERVABLE) | (states == gc.GeometricState.DISAPPEARED)
             support = support - self.bbox_support_miss * (seen & ~hit)
         if self.bbox_support_max > 0:
             support = np.minimum(support, self.bbox_support_max)
@@ -335,7 +427,7 @@ class ObjectMap:
         instance.points_world = instance.points_world[keep]
         instance.point_log_odds = instance.point_log_odds[keep]
         instance.point_membership = instance.point_membership[keep]
-        if instance.points_world.shape[0] > 0:
+        if self.has_measured_geometry(instance):
             instance.bbox3d = self._instance_bbox(instance)
             instance.box_corners = None
             instance.box_capture = int(instance.point_capture.max(initial=-1))
@@ -452,7 +544,7 @@ class ObjectMap:
         ``in_view`` passes a visibility verdict computed in batch by the
         caller; ``None`` runs the per-instance test here.
         """
-        if instance.points_world.shape[0] == 0 or depth_image is None or not self.geometric_consistency:
+        if self.frame_geometry_conflict or instance.points_world.shape[0] == 0 or depth_image is None or not self.geometric_consistency:
             return 0, 0, 0
         if in_view is False:
             return 0, 0, 0
@@ -468,7 +560,7 @@ class ObjectMap:
         evidence = (int(np.count_nonzero(observable)), int(np.count_nonzero(states == gc.GeometricState.DISAPPEARED)),
                     int(np.count_nonzero((states == gc.GeometricState.OUT_OF_VIEW) & (pixels[:, 0] >= 0))))
         instance.point_log_odds = log_odds
-        if detection is not None and self.semantic_fusion:
+        if detection is not None and self.semantic_fusion and self.allow_mask_geometry:
             inside = _inside_detection(pixels, detection, self.membership_margin_px)
             instance.point_membership = sf.update_point_membership(instance.point_membership, observable, inside)
 
@@ -496,6 +588,7 @@ class ObjectMap:
         :meth:`discard_prepared_evidence`.
         """
         self._prepared_evidence = None
+        self.frame_geometry_conflict = False
         if depth_image is None or not self.geometric_consistency:
             return
         chosen = [instance for instance in instances if instance.points_world.shape[0] > 0]
@@ -513,8 +606,22 @@ class ObjectMap:
             for instance, (states, _delta_d, _pixels) in zip(chosen, results)
         })
 
+        if self.guard_scene_inconsistency:
+            checked = []
+            for obj in chosen:
+                if obj.status not in (ObjectStatus.ACTIVE, ObjectStatus.OCCLUDED) or self.is_dynamic(obj):
+                    continue
+                c, d = self._prepared_evidence[4][obj.instance_id]
+                if c + d >= _MIN_CHECKED_POINTS:
+                    checked.append((c, d))
+            if (len(checked) >= 2 and sum(c + d for c, d in checked) >= _MIN_VIEW_POINTS
+                    and all(c <= self.disappeared_occupied_fraction * (c + d) for c, d in checked)):
+                self.frame_geometry_conflict = True
+                self.stats["scene_geometry_conflicts"] += 1
+
     def discard_prepared_evidence(self) -> None:
         self._prepared_evidence = None
+        self.frame_geometry_conflict = False
 
     def _prepared_classification(self, instance: ObjectInstance, K: np.ndarray, T_world_from_cam: np.ndarray,
                                  depth_image: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
@@ -558,7 +665,7 @@ class ObjectMap:
                         dtype=np.float64)
 
     def _preserve_compact_body(self, instance: ObjectInstance) -> bool:
-        return instance.label in self.dynamic_geometry_labels and self.dynamic_geometry_min_extent_fraction > 0
+        return self.is_dynamic(instance) and self.dynamic_geometry_min_extent_fraction > 0
 
     def _body_contradicted(self, instance: ObjectInstance) -> bool:
         if not self._preserve_compact_body(instance) or not len(instance.points_world):
@@ -590,7 +697,7 @@ class ObjectMap:
         instance_id = self._next_id
         self._next_id += 1
 
-        fused_points = voxel_downsample(points_world, self.voxel_size)
+        fused_points = voxel_downsample(self.validated_measurement(points_world), self.voxel_size)
         n = fused_points.shape[0]
         instance = ObjectInstance(
             instance_id=instance_id,
@@ -609,12 +716,15 @@ class ObjectMap:
             frames_since_seen=0,
             hits=1,
             geometry_stamp=stamp if n else None,
+            geometry_hits=1 if n else 0,
+            geometry_match_stamps=[float(stamp)] if n else [],
             match_stamps=[float(stamp)],
         )
         if embedding is not None:
             instance.embedding, instance.embedding_count = update_running_embedding(None, 0, embedding)
         if n:
             instance.bbox3d = self._instance_bbox(instance)
+            self._update_measured_motion(instance, fused_points, label, stamp)
         self._raise_existence(instance, score)
         self.objects[instance_id] = instance
         return instance
@@ -643,47 +753,67 @@ class ObjectMap:
         (``sf.P_SELF_CORROBORATED``). ``in_view`` passes the caller's batched
         frustum verdict through to the evidence update.
         """
+        prior_status = instance.status
         instance.track = track
         instance.latest_stamp = stamp
         instance.frames_since_seen = 0
         instance.missed_detection_frames = 0
-        instance.seen_through_frames = 0
         instance.hits += 1
         instance.match_stamps = _recent_matches(instance.match_stamps + [float(stamp)])
-        self._raise_existence(instance, detection.score)
-        # Newly matched tentative tracks still need the configured hit check.
-        # Retired tracks also pass through it: a retired identity may have
-        # expired before it was ever confirmed. Confirmed ones already have
-        # enough hits and are promoted again at the end of this frame.
-        instance.status = (ObjectStatus.TENTATIVE
-                           if instance.status in (ObjectStatus.TENTATIVE, ObjectStatus.DISAPPEARED)
-                           else ObjectStatus.ACTIVE)
-        has_geometry = len(new_points_world) > 0
-        dynamic = detection.label in self.dynamic_geometry_labels
-        if has_geometry or not dynamic:
-            instance.points_contradicted = 0
-        # A visible 2D silhouette with inadequate depth is not a measurement
-        # of its body or evidence that the last body has become empty space.
-        corroborated = (self._apply_evidence(instance, K, T_world_from_cam, depth_image, detection,
-                                             in_view=in_view)[0] > 0
-                        if has_geometry or not dynamic else False)
-
-        if detection.label in self.dynamic_geometry_labels and len(new_points_world):
-            # A moving object's past locations belong in its trajectory, not
-            # in its current volume. Missing depth must not erase the last
-            # supported geometry, and identity/semantic evidence stay intact.
-            instance.points_world = np.zeros((0, 3), dtype=np.float64)
-            instance.point_capture = np.zeros(0, dtype=np.int64)
-            instance.point_log_odds = np.zeros(0)
-            instance.point_membership = np.zeros(0)
-            instance.point_support = np.zeros(0)
-        else:
-            self._reinforce_support(instance, new_points_world, K, T_world_from_cam, depth_image)
-        self._fuse_points(instance, new_points_world)
+        new_points_world = (self.validated_measurement(new_points_world)
+                            if self.allow_mask_geometry and not self.frame_geometry_conflict
+                            else np.zeros((0, 3)))
+        has_geometry = bool(len(new_points_world))
         if has_geometry:
+            self._update_measured_motion(instance, new_points_world, detection.label, stamp)
+        dynamic = self.is_dynamic(instance, detection.label)
+
+        # A detection lacking a measured body can maintain its image identity,
+        # but may not silently acquire geometric confidence or erase occupied
+        # points by an uncertain segmentation mask. Real range evidence still
+        # checks static geometry (unless the whole frame is inconsistent).
+        confirmed = seen_through = 0
+        if has_geometry or not dynamic:
+            confirmed, seen_through, _ = self._apply_evidence(
+                instance, K, T_world_from_cam, depth_image,
+                detection if has_geometry else None, in_view=in_view)
+        corroborated = confirmed > 0
+        if has_geometry or corroborated or instance.geometry_stamp is None:
+            self._raise_existence(instance, detection.score)
+        if has_geometry or corroborated:
+            instance.seen_through_frames = 0
+            instance.points_contradicted = 0
+
+        if has_geometry:
+            if not dynamic and not self.has_measured_geometry(instance) and instance.geometry_stamp is not None:
+                # Previous body was lost. A new measured body must earn fresh
+                # independent 3D observations before becoming active again.
+                instance.geometry_hits = 0
+                instance.geometry_match_stamps = []
+            if dynamic:
+                # Latest supported body, not its swept historical volume.
+                instance.points_world = np.zeros((0, 3), dtype=np.float64)
+                instance.point_capture = np.zeros(0, dtype=np.int64)
+                instance.point_log_odds = np.zeros(0)
+                instance.point_membership = np.zeros(0)
+                instance.point_support = np.zeros(0)
+            else:
+                self._reinforce_support(instance, new_points_world, K, T_world_from_cam, depth_image)
+            self._fuse_points(instance, new_points_world)
+            if float(stamp) not in instance.geometry_match_stamps:
+                instance.geometry_hits += 1
+                instance.geometry_match_stamps = _recent_matches(instance.geometry_match_stamps + [float(stamp)])
             instance.geometry_stamp = stamp
-        elif dynamic and instance.status != ObjectStatus.TENTATIVE:
-            instance.status = ObjectStatus.OCCLUDED
+        if not self.has_measured_geometry(instance):
+            if instance.geometry_stamp is not None:
+                self._lose_geometry(instance)
+            else:
+                instance.status = ObjectStatus.TENTATIVE
+        elif prior_status in (ObjectStatus.ACTIVE, ObjectStatus.OCCLUDED) and self.has_trusted_geometry(instance):
+            instance.status = ObjectStatus.ACTIVE if has_geometry or corroborated else ObjectStatus.OCCLUDED
+        else:
+            instance.status = (ObjectStatus.UNLOCALIZED if prior_status == ObjectStatus.UNLOCALIZED
+                               else ObjectStatus.TENTATIVE)
 
         if self.semantic_fusion:
             instance.label_belief = sf.bayesian_label_update(
@@ -715,7 +845,11 @@ class ObjectMap:
         this detection while the ID, label belief, appearance, and trajectory
         (which now records the move) carry over.
         """
-        if relocated or instance.points_world.shape[0] == 0:
+        if relocated or instance.points_world.shape[0] == 0 or instance.status == ObjectStatus.UNLOCALIZED:
+            if self.min_geometry_hits > 1:
+                instance.geometry_hits = 0
+                instance.geometry_match_stamps = []
+            instance.motion_tracks.clear()
             instance.points_world = np.zeros((0, 3), dtype=np.float64)
             instance.point_capture = np.zeros(0, dtype=np.int64)
             instance.point_log_odds = np.zeros(0, dtype=np.float64)
@@ -771,7 +905,10 @@ class ObjectMap:
         applies no geometric evidence and leaves the status untouched apart
         from that expiry.
         """
+        if self.frame_geometry_conflict:
+            return
         instance.frames_since_seen += 1
+        was_trusted = self.has_trusted_geometry(instance)
         confirmed, seen_through, unread = self._apply_evidence(instance, K, T_world_from_cam, depth_image,
                                                                in_view=in_view)
         self._count_seen_through(instance, confirmed, seen_through, unread, K, T_world_from_cam, depth_image)
@@ -781,7 +918,11 @@ class ObjectMap:
             visible = confirmed > 0
         if detections_evaluated and visible:
             instance.missed_detection_frames += 1
-            if self.tracks_existence:
+            protected = (self.existence_require_geometry_absence
+                         and (was_trusted or instance.status == ObjectStatus.UNLOCALIZED))
+            if protected:
+                self.stats["protected_detector_misses"] += 1
+            if self.tracks_existence and not protected:
                 instance.existence_log_odds -= self.existence_miss_penalty
                 if instance.existence_log_odds < self.existence_cull_log_odds:
                     # Repeatedly visible to the detector and not re-detected:
@@ -795,6 +936,13 @@ class ObjectMap:
             instance.status = ObjectStatus.DISAPPEARED
             return
         if depth_image is None:
+            return
+        if instance.status == ObjectStatus.UNLOCALIZED and not self.has_trusted_geometry(instance):
+            return  # an image identity with last-known history is not proof of current removal
+        if confirmed + seen_through == 0:
+            # Unknown or hidden rays are not new negative evidence.
+            if instance.status == ObjectStatus.ACTIVE and instance.frames_since_seen > self.max_occlusion_frames:
+                instance.status = ObjectStatus.OCCLUDED
             return
 
         # Score survivors against everything that has been ruled out since the
@@ -811,8 +959,11 @@ class ObjectMap:
         if alive == 0 or fraction <= self.disappeared_occupied_fraction or self._body_contradicted(instance) \
                 or seen_through_long_enough:
             instance.status = ObjectStatus.DISAPPEARED
-        elif instance.status != ObjectStatus.TENTATIVE and (
-            fraction < self.active_occupied_fraction or instance.frames_since_seen > self.max_occlusion_frames
+        elif not self.has_measured_geometry(instance) and instance.geometry_stamp is not None:
+            self._lose_geometry(instance)
+        elif instance.status not in (ObjectStatus.TENTATIVE, ObjectStatus.UNLOCALIZED) and (
+            fraction < self.active_occupied_fraction
+            or (confirmed < _MIN_CHECKED_POINTS and instance.frames_since_seen > self.max_occlusion_frames)
         ):
             instance.status = ObjectStatus.OCCLUDED
 
@@ -886,22 +1037,19 @@ class ObjectMap:
 
     def confirm_tentative(self, instance: ObjectInstance, min_hits: int) -> None:
         """Promote a tentative track to active once it has enough corroborating hits."""
-        if instance.status != ObjectStatus.TENTATIVE:
+        if instance.status in (ObjectStatus.ACTIVE, ObjectStatus.OCCLUDED) and not self.has_trusted_geometry(instance):
+            self._lose_geometry(instance)
+        if instance.status not in (ObjectStatus.TENTATIVE, ObjectStatus.UNLOCALIZED):
             return
-        if sf.should_discard_instance(
+        if instance.status == ObjectStatus.TENTATIVE and sf.should_discard_instance(
             instance.label_belief, self.min_label_confidence,
             self.min_observations_for_confidence_check, instance.hits,
         ):
             instance.status = ObjectStatus.DISAPPEARED
             return
-        if instance.hits >= min_hits:
-            if instance.label in self.dynamic_geometry_labels:
-                if not len(instance.points_world):
-                    return  # a 2D track has no mapped location yet
-                instance.status = (ObjectStatus.ACTIVE if instance.geometry_stamp == instance.latest_stamp
-                                   else ObjectStatus.OCCLUDED)
-            else:
-                instance.status = ObjectStatus.ACTIVE
+        if instance.hits >= min_hits and self.has_trusted_geometry(instance):
+            instance.status = (ObjectStatus.ACTIVE if instance.geometry_stamp == instance.latest_stamp
+                               else ObjectStatus.OCCLUDED)
 
     # ---------------------------------------------------------------- merging
     def _merge_into(self, keep: ObjectInstance, drop: ObjectInstance) -> None:
@@ -909,7 +1057,11 @@ class ObjectMap:
         # when their combined geometry is tested for confirmation below.
         shared_hits = len(set(keep.match_stamps) & set(drop.match_stamps))
         total_hits = max(keep.hits, drop.hits, keep.hits + drop.hits - shared_hits)
-        if keep.label in self.dynamic_geometry_labels and drop.label in self.dynamic_geometry_labels:
+        shared_geometry = len(set(keep.geometry_match_stamps) & set(drop.geometry_match_stamps))
+        geometry_hits = max(keep.geometry_hits, drop.geometry_hits,
+                            keep.geometry_hits + drop.geometry_hits - shared_geometry)
+        geometry_stamps = _recent_matches(keep.geometry_match_stamps + drop.geometry_match_stamps)
+        if self.is_dynamic(keep) or self.is_dynamic(drop):
             # Preserve the oldest ID without reviving an older body position.
             newest = max((keep, drop), key=lambda o: (o.geometry_stamp if o.geometry_stamp is not None else -np.inf,
                                                      len(o.points_world)))
@@ -960,6 +1112,10 @@ class ObjectMap:
                 keep.embedding_count = total
 
         keep.hits = total_hits
+        keep.geometry_hits = geometry_hits
+        keep.geometry_match_stamps = geometry_stamps
+        keep.is_moving = keep.is_moving or drop.is_moving
+        keep.motion_tracks.clear()
         keep.match_stamps = _recent_matches(keep.match_stamps + drop.match_stamps)
         keep.seen_through_frames = min(keep.seen_through_frames, drop.seen_through_frames)
         keep.existence_log_odds = max(keep.existence_log_odds, drop.existence_log_odds)
@@ -1032,10 +1188,20 @@ class ObjectMap:
                 drop = live[j]
                 if drop.instance_id not in self.objects:
                     continue
+                coobserved = bool(set(keep.match_stamps) & set(drop.match_stamps))
+                overlap = iou_3d(keep.bbox3d, drop.bbox3d)
+                overlap_duplicate = overlap > iou_threshold
+                if overlap_duplicate and coobserved and self.merge_coobserved_min_shared > 0:
+                    radius = self.voxel_size * .5
+                    forward = cKDTree(drop.points_world).query(keep.points_world, distance_upper_bound=radius)[0]
+                    reverse = cKDTree(keep.points_world).query(drop.points_world, distance_upper_bound=radius)[0]
+                    overlap_duplicate = (min(np.mean(np.isfinite(forward)), np.mean(np.isfinite(reverse)))
+                                         >= self.merge_coobserved_min_shared)
+                    if not overlap_duplicate:
+                        self.stats["coobserved_merge_refusals"] += 1
                 duplicate = beliefs_compatible(keep.label_belief, drop.label_belief, self.label_min_mass) and (
-                    iou_3d(keep.bbox3d, drop.bbox3d) > iou_threshold
-                    or (float(np.linalg.norm(keep.center - drop.center)) < distance_threshold
-                        and not (set(keep.match_stamps) & set(drop.match_stamps))))
+                    overlap_duplicate
+                    or (float(np.linalg.norm(keep.center - drop.center)) < distance_threshold and not coobserved))
                 alternating = not duplicate and alternating_min_overlap > 0 \
                     and _take_turns(keep, drop, alternating_min_frames) \
                     and overlap_3d(keep.bbox3d, drop.bbox3d, self.voxel_size / 2.0) >= alternating_min_overlap
@@ -1116,6 +1282,10 @@ class ObjectMap:
         keep.missed_detection_frames = moved.missed_detection_frames
         keep.points_contradicted = moved.points_contradicted
         keep.geometry_stamp = moved.geometry_stamp
+        keep.geometry_hits = moved.geometry_hits
+        keep.geometry_match_stamps = moved.geometry_match_stamps.copy()
+        keep.is_moving = moved.is_moving
+        keep.motion_tracks.clear()
         total_hits = keep.hits + moved.hits
         merged_belief: dict[str, float] = {}
         for belief, weight in ((keep.label_belief, keep.hits), (moved.label_belief, moved.hits)):
@@ -1182,6 +1352,8 @@ class ObjectMap:
             if obj.geometry_stamp is not None:
                 obj.geometry_stamp += offset
             obj.match_stamps = [stamp + offset for stamp in obj.match_stamps]
+            obj.geometry_match_stamps = [stamp + offset for stamp in obj.geometry_match_stamps]
+            obj.motion_tracks.clear()
             obj.trajectory = [(stamp + offset, center, status) for stamp, center, status in obj.trajectory]
 
     def newest_stamp(self) -> float | None:

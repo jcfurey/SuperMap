@@ -192,7 +192,7 @@ def test_point_outside_detected_region_is_pruned_by_membership():
     det = Detection2D(bbox=np.array([40.0, 30.0, 60.0, 50.0]), label="chair", score=0.9)
 
     for i in range(3):
-        m.update_matched(obj, init_track(det.bbox), np.zeros((0, 3)), det, 0.1 * (i + 1), K, T, depth)
+        m.update_matched(obj, init_track(det.bbox), points[:1], det, 0.1 * (i + 1), K, T, depth)
 
     assert obj.points_world.shape[0] == 1
     assert np.allclose(obj.points_world[0], [0.0, 0.0, 2.0])

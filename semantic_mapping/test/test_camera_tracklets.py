@@ -97,3 +97,29 @@ def test_unlocalized_track_is_not_confirmed_or_aged_by_foreign_camera():
     pipeline.process_frame(b)
     assert pipeline.object_map.objects[1].missed_detection_frames == 0
     assert pipeline.object_map.objects[1].status.value == "tentative"
+
+
+def test_low_reliability_mask_does_not_change_confirmed_geometry():
+    pipeline = SemanticMappingPipeline(PipelineConfig(
+        ground_exclusion=False, min_geometry_voxels=3, min_geometry_hits=2,
+        min_geometry_camera_weight=.5, bbox_min_support=2))
+    for stamp in (1., 1.2):
+        sample = observation(stamp, "left")
+        sample.capture_id = int(stamp * 10)
+        pipeline.process_frame(sample)
+    obj = pipeline.object_map.objects[1]
+    points = obj.points_world.copy()
+    support = obj.point_support.copy()
+    capture = obj.point_capture.copy()
+    box = obj.bbox3d.copy()
+    stamp = obj.geometry_stamp
+    weak = observation(1.4, "thermal", .6, score=.2, evaluated=False)
+    weak.geometry_weight = .25
+    weak.capture_id = 500
+    assert pipeline.process_frame(weak).detection_instance_ids == [1]
+    np.testing.assert_array_equal(obj.points_world, points)
+    np.testing.assert_array_equal(obj.point_capture, capture)
+    np.testing.assert_array_equal(obj.point_support, support)
+    np.testing.assert_array_equal(obj.bbox3d, box)
+    assert obj.geometry_stamp == stamp
+    assert obj.geometry_hits == 2

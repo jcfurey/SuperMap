@@ -60,7 +60,7 @@ def test_external_observations_validate_and_keep_world_id(node_factory):
     assert node._last_result.stamp == 1.2
 
 
-def correction_message(revision, translations):
+def correction_message(revision, translations, graph_id="test-graph"):
     from supermap_msgs.msg import KeyframeCorrection, PoseGraphCorrection
     def entry(stamp, x):
         t = Transform()
@@ -68,7 +68,7 @@ def correction_message(revision, translations):
         t.translation.x = x
         return KeyframeCorrection(session=0, stamp=stamp_msg(stamp), map_from_odometry=t)
     return PoseGraphCorrection(header=Header(stamp=stamp_msg(3.), frame_id="map"),
-        odometry_frame="odom", revision=revision, sessions=[0], session_starts=[stamp_msg(.5)],
+        odometry_frame="odom", graph_id=graph_id, revision=revision, sessions=[0], session_starts=[stamp_msg(.5)],
         keyframes=[entry(1., translations[0]), entry(2., translations[1])])
 
 
@@ -98,3 +98,72 @@ def test_object_node_applies_historical_revision_and_keeps_global_id(node_factor
     node._on_external_observation(msg)
     assert node._last_result.detection_instance_ids == [1]
     assert obj.hits == hits + 1
+
+
+def test_saved_graph_resumes_only_its_original_capture_corrections(node_factory, tmp_path):
+    args = ("-p", "external_observation_topic:=/external",
+            "-p", "pose_correction_topic:=/corrections", "-p", "ground_exclusion:=false")
+    node = node_factory(*args)
+    node._on_pose_correction(correction_message(1, [0., 0.]))
+    for stamp in (1., 1.2):
+        msg = message(stamp, "left")
+        msg.odometry_frame = "odom"
+        msg.world_from_odometry.rotation.w = 1.
+        node._on_external_observation(msg)
+    before = node.pipeline.object_map.objects[1].points_world.copy()
+    node._on_pose_correction(correction_message(2, [2., 2.]))
+    node._save_map(str(tmp_path))
+    restored = node_factory(*args)
+    restored._load_map(str(tmp_path))
+    obj = restored.pipeline.object_map.objects[1]
+    np.testing.assert_allclose(obj.points_world, before + [2., 0., 0.])
+    saved_obj = node.pipeline.object_map.objects[1]
+    np.testing.assert_array_equal(obj.point_capture, saved_obj.point_capture)
+    assert obj.box_capture == saved_obj.box_capture
+    assert obj.trajectory_capture == saved_obj.trajectory_capture
+    assert restored._pending_pose_provenance is not None
+    restored._on_pose_correction(correction_message(3, [40., 40.], graph_id="unrelated-graph"))
+    assert restored._pending_pose_provenance is not None
+    np.testing.assert_allclose(obj.points_world, before + [2., 0., 0.])
+    # Older retained revision must not undo saved corrections.
+    restored._on_pose_correction(correction_message(1, [0., 0.]))
+    assert restored._pending_pose_provenance is not None
+    np.testing.assert_allclose(obj.points_world, before + [2., 0., 0.])
+    latest = correction_message(3, [5., 5.])
+    restored._on_pose_correction(latest)
+    assert restored._pending_pose_provenance is None
+    np.testing.assert_allclose(obj.points_world, before + [5., 0., 0.])
+    restored._on_pose_correction(latest)
+    np.testing.assert_allclose(obj.points_world, before + [5., 0., 0.])
+    assert restored._capture_registry.next_id == node._capture_registry.next_id
+
+    # Loading an incompatible snapshot into an already bound map is transactional.
+    import pytest
+    unrelated = node_factory(*args)
+    unrelated._on_pose_correction(correction_message(1, [0., 0.], graph_id="unrelated-graph"))
+    msg = message(1., "left")
+    msg.odometry_frame = "odom"
+    msg.world_from_odometry.rotation.w = 1.
+    unrelated._on_external_observation(msg)
+    existing = unrelated.pipeline.object_map.objects[1]
+    with pytest.raises(ValueError, match="different pose graph"):
+        unrelated._load_map(str(tmp_path))
+    assert unrelated.pipeline.object_map.objects[1] is existing
+
+
+def test_unlocalized_history_not_published_as_current_box(node_factory):
+    from semantic_mapping.types import ObjectStatus
+    node = node_factory("-p", "external_observation_topic:=/external",
+                        "-p", "ground_exclusion:=false")
+    for stamp in (1., 1.2):
+        node._on_external_observation(message(stamp, "left"))
+    result = node._last_result
+    obj = result.objects[0]
+    obj.status = ObjectStatus.UNLOCALIZED
+    obj.points_world = np.zeros((0, 3))
+    result.scene_graph = node.pipeline.build_graph()
+    assert obj.instance_id in result.scene_graph.node_ids
+    node._include_history = False
+    assert node._displayed_objects(result) == []
+    node._include_history = True
+    assert node._displayed_objects(result) == [obj]

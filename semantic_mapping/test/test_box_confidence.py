@@ -22,6 +22,8 @@ def _cloud(center, n=60, spread=0.3, seed=0):
 def _map(**kw):
     kw.setdefault('bbox_min_support', 2)
     kw.setdefault('bbox_support_radius_m', 0.3)
+    # These historical tests explicitly exercise the legacy aggressive policy.
+    kw.setdefault('bbox_support_decay_unknown', True)
     return ObjectMap(**kw)
 
 

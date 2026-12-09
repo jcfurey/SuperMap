@@ -267,7 +267,7 @@ def test_merge_that_would_exceed_the_class_limit_is_refused():
     for limits, expected in (({}, 1), ({'concrete barrier': (3.0,)}, 2)):
         om = ObjectMap(size_limits=limits)
         om.spawn(np.zeros(4), _cloud([0.0, 0.0, 0.5], spread=1.0), 'concrete barrier', 0.9, 0.0)
-        om.spawn(np.zeros(4), _cloud([1.0, 0.0, 0.5], spread=1.0, seed=2), 'concrete barrier', 0.9, 0.0)
+        om.spawn(np.zeros(4), _cloud([1.0, 0.0, 0.5], spread=1.0, seed=2), 'concrete barrier', 0.9, 1.0)
         merged = om.merge_duplicates(iou_threshold=0.2)
         assert len(om.objects) == expected
         assert om.stats['size_refused_merges'] == (0 if merged else 1)
@@ -363,3 +363,12 @@ def test_completed_points_accumulate_support_like_any_other_frame():
     assert len(result.objects) == 1 and obj.point_support.max() >= 3
     dx, dy, dz = obj.bbox3d[3:] - obj.bbox3d[:3]
     assert abs(dy - 1.0) < 0.3 and abs(dz - 1.0) < 0.35
+
+
+def test_coobserved_duplicates_require_shared_measured_points():
+    points = _cloud([0., 0., .5])
+    om = ObjectMap(merge_coobserved_min_shared=.6)
+    a = om.spawn(np.zeros(4), points, "car", .9, 1.)
+    b = om.spawn(np.ones(4), points.copy(), "car", .9, 1.)
+    assert om.merge_duplicates(iou_threshold=.5) == [(a.instance_id, b.instance_id)]
+    assert a.geometry_hits == 1  # a second mask is not a second acquisition

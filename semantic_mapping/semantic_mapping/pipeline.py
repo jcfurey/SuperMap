@@ -92,6 +92,9 @@ class PipelineConfig:
     world frame that is not z up) or lying flat on it keep every reading."""
     ground_exclusion_min_returns: int = 3
     ground_surface_labels: list[str] = field(default_factory=lambda: list(GROUND_SURFACE_LABELS))
+    ground_reject_ground_only_labels: list[str] = field(default_factory=list)
+    """For compact classes, reject all ground returns when a reliable plane below
+    the camera is fitted, even if no elevated object returns remain."""
     ground_removal_labels: list[str] = field(default_factory=list)
     """Drop masked depth samples on the local ground surface before layer
     selection and back-projection (world z up; geometry_utils.fit_ground_plane
@@ -120,6 +123,18 @@ class PipelineConfig:
     bottom-centre pixel meets the local ground (fitted as for ground removal;
     a level fallback or a hit behind the camera or beyond max_depth_m gives
     no geometry). Empty disables it."""
+    min_geometry_voxels: int = 1
+    """Minimum distinct measured 3D voxels before a detection can change geometry."""
+    min_geometry_hits: int = 1
+    """Independent accepted geometry observations needed to confirm a box."""
+    min_geometry_camera_weight: float = 0.0
+    """Cameras below this reliability may associate, but not modify measured extents."""
+    bbox_support_decay_unknown: bool = False
+    """Legacy opt-in: deduct support even when the projected pixel has no depth."""
+    existence_require_geometry_absence: bool = False
+    """Keep confirmed spatial identities on detector misses; removal needs geometry."""
+    guard_scene_inconsistency: bool = True
+    """Freeze geometric fusion when multiple established objects disagree with the view."""
     bbox_min_support: int = 1
     """Report a static instance's box from points re-observed in at least this
     many frames (ObjectMap.point_support); young instances use all points. 1
@@ -154,6 +169,11 @@ class PipelineConfig:
     dynamic_geometry_enabled: bool = False
     dynamic_geometry_labels: list[str] = field(default_factory=lambda: ["person"])
     """Use the latest supported geometry for these moving classes; keep identity/history."""
+    motion_geometry_labels: list[str] = field(default_factory=list)
+    """Classes with same-camera, repeated measured-motion hysteresis (e.g. vehicles)."""
+    motion_min_displacement_m: float = 0.35
+    motion_confirm_hits: int = 2
+    motion_stationary_hits: int = 4
     dynamic_geometry_min_extent_fraction: float = 0.0
     """Retire a contradicted compact body as a whole when a supported axis collapses; 0 disables."""
     tau_eps: float = 0.15
@@ -214,6 +234,9 @@ class PipelineConfig:
     min_points_for_3d_association: int = 5
     merge_iou_threshold: float = 0.3
     merge_distance_m: float = 0.25
+    merge_coobserved_min_shared: float = 0.6
+    """Simultaneously detected boxes may merge only with this shared-point fraction
+    in both directions; 0 restores the previous AABB-only IoU rule."""
     merge_alternating_min_overlap: float = 0.5
     """Merge two instances, whatever their labels, when this fraction of the
     smaller 3D box lies inside the other and they take turns being detected:
@@ -304,7 +327,8 @@ class PipelineConfig:
                 raise ValueError(f"{name} must be in [0, 1]")
         if not np.isfinite(self.foreground_depth_max_extent_m) or self.foreground_depth_max_extent_m < 0:
             raise ValueError("foreground_depth_max_extent_m must be finite and nonnegative")
-        for name in ('geometry_cluster_exempt_labels', 'foreground_depth_largest_labels', 'ground_removal_labels', 'class_size_limits',
+        for name in ('geometry_cluster_exempt_labels', 'foreground_depth_largest_labels', 'ground_removal_labels',
+                     'ground_reject_ground_only_labels', 'motion_geometry_labels', 'class_size_limits',
                      'mask_completion_labels', 'ground_contact_depth_labels', 'ground_surface_labels'):
             if isinstance(getattr(self, name), str) or not all(isinstance(v, str) for v in getattr(self, name)):
                 raise ValueError(f"{name} must be a list of strings")
@@ -327,7 +351,8 @@ class PipelineConfig:
         # Counts and budgets that the per-frame update divides by, indexes
         # with, or feeds to bbox3d_from_points: a zero here used to be
         # accepted and crash mid-frame after the map had already changed.
-        for name in ('min_points_for_3d_association', 'max_points_per_object', 'max_points_per_detection',
+        for name in ('min_geometry_voxels', 'min_geometry_hits', 'motion_confirm_hits', 'motion_stationary_hits',
+                     'min_points_for_3d_association', 'max_points_per_object', 'max_points_per_detection',
                      'min_hits_to_confirm', 'prune_min_contradictions', 'max_retired_instances', 'bbox_min_support',
                      'mask_completion_min_returns', 'mask_completion_stride_px', 'ground_exclusion_min_returns',
                      'merge_alternating_min_frames'):
@@ -343,9 +368,14 @@ class PipelineConfig:
         for name in ('voxel_size', 'tau_eps'):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be finite and positive")
-        for name in ('label_compatibility_min_mass', 'relabel_min_overlap', 'merge_alternating_min_overlap'):
+        for name in ('label_compatibility_min_mass', 'relabel_min_overlap', 'merge_alternating_min_overlap',
+                     'min_geometry_camera_weight', 'merge_coobserved_min_shared'):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"{name} must be in [0, 1]")
+        if not np.isfinite(self.motion_min_displacement_m) or self.motion_min_displacement_m <= 0:
+            raise ValueError("motion_min_displacement_m must be finite and positive")
+        if self.min_geometry_voxels > min(self.max_points_per_object, self.max_points_per_detection):
+            raise ValueError("min_geometry_voxels exceeds point budget")
         if not np.isfinite(self.match_max_gap_m) or self.match_max_gap_m < 0:
             raise ValueError("match_max_gap_m must be finite and nonnegative")
         for name in ('reconcile_max_distance_m', 'reconcile_max_gap_sec', 'reid_max_age_sec'):
@@ -405,12 +435,22 @@ class SemanticMappingPipeline:
             geometry_cluster_voxel_m=self.config.geometry_cluster_voxel_m,
             geometry_cluster_exempt_labels=self.config.geometry_cluster_exempt_labels,
             dynamic_geometry_labels=self.config.dynamic_geometry_labels if self.config.dynamic_geometry_enabled else (),
+            motion_geometry_labels=self.config.motion_geometry_labels if self.config.dynamic_geometry_enabled else (),
+            motion_min_displacement_m=self.config.motion_min_displacement_m,
+            motion_confirm_hits=self.config.motion_confirm_hits,
+            motion_stationary_hits=self.config.motion_stationary_hits,
             dynamic_geometry_min_extent_fraction=self.config.dynamic_geometry_min_extent_fraction,
             label_min_mass=self.config.label_compatibility_min_mass,
             prune_min_contradictions=self.config.prune_min_contradictions,
             contradiction_window_px=self.config.contradiction_window_px,
             reconcile_max_distance_m=self.config.reconcile_max_distance_m,
             reconcile_max_gap_sec=self.config.reconcile_max_gap_sec,
+            min_geometry_voxels=self.config.min_geometry_voxels,
+            min_geometry_hits=self.config.min_geometry_hits,
+            bbox_support_decay_unknown=self.config.bbox_support_decay_unknown,
+            existence_require_geometry_absence=self.config.existence_require_geometry_absence,
+            guard_scene_inconsistency=self.config.guard_scene_inconsistency,
+            merge_coobserved_min_shared=self.config.merge_coobserved_min_shared,
             bbox_min_support=self.config.bbox_min_support,
             bbox_support_radius_m=self.config.bbox_support_radius_m,
             size_limits=parse_size_limits(self.config.class_size_limits),
@@ -441,7 +481,7 @@ class SemanticMappingPipeline:
             self.object_map, path, metadata={"frame_index": self._frame_index, **(metadata or {})},
         )
 
-    def load(self, path: str | Path, resume: bool = True) -> dict:
+    def load(self, path: str | Path, resume: bool = True, validate_header=None) -> dict:
         """Replace the current map with a saved one and continue from it.
 
         Instance IDs keep counting from where the saved session stopped, so
@@ -458,10 +498,10 @@ class SemanticMappingPipeline:
         way ages, Kalman time steps, re-identification age limits, and
         reconciliation gaps never see negative or mixed-epoch intervals.
         """
-        header = persistence.load_map(path, self.object_map, resume=resume)
+        header = persistence.load_map(path, self.object_map, resume=resume, validate_header=validate_header)
         if resume and self.config.geometry_cluster_voxel_m > 0:
             for obj in self.object_map.objects.values():
-                if len(obj.points_world):
+                if self.object_map.has_measured_geometry(obj) and obj.status != ObjectStatus.UNLOCALIZED:
                     obj.bbox3d = self.object_map._instance_bbox(obj)
         self._frame_index = int(header.get("metadata", {}).get("frame_index", 0))
         self.begin_new_epoch()
@@ -476,6 +516,8 @@ class SemanticMappingPipeline:
         self._last_stamp = None
         self._camera_tracks.clear()
         self._source_tracks.clear()
+        for obj in self.object_map.objects.values():
+            obj.motion_tracks.clear()
         self._rebase_loaded_stamps = True
 
     def _rebase_stamps_for(self, stamp: float) -> None:
@@ -504,6 +546,7 @@ class SemanticMappingPipeline:
     def _remove_ground(
         self, depth: np.ndarray, mask: np.ndarray, K: np.ndarray, T_world_from_cam: np.ndarray,
         remove: bool = True, min_off_ground: int = 0, origin: tuple[int, int] = (0, 0),
+        strict_fitted_ground: bool = False,
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """``depth`` without the masked readings that lie on the local ground,
         and the ground plane if it was fitted (None for the level fallback).
@@ -547,10 +590,10 @@ class SemanticMappingPipeline:
         vs, us = vs[masked], us[masked]
         world = world_of(vs, us)
         ground = world[:, 2] - world[:, :2] @ plane[:2] - plane[2] < cfg.ground_clearance_m
-        if min_off_ground > 0:
+        if min_off_ground > 0 or strict_fitted_ground:
             center = T_world_from_cam[:3, 3]
             below_camera = fitted and center[2] > center[:2] @ plane[:2] + plane[2] + cfg.ground_clearance_m
-            remove = remove and below_camera and np.count_nonzero(~ground) >= min_off_ground
+            remove = remove and below_camera and (strict_fitted_ground or np.count_nonzero(~ground) >= min_off_ground)
         if not remove or not ground.any():
             return depth, plane if fitted else None
         filtered = np.array(depth, dtype=np.float64, copy=True)
@@ -661,10 +704,12 @@ class SemanticMappingPipeline:
         contact = has_instance_mask and detection.label in cfg.ground_contact_depth_labels
         exclude = (cfg.ground_exclusion and has_instance_mask and not remove
                    and detection.label not in cfg.ground_surface_labels)
-        if remove or contact or exclude:
+        strict_ground = detection.label in cfg.ground_reject_ground_only_labels and has_instance_mask
+        if remove or contact or exclude or strict_ground:
             depth, plane = self._remove_ground(
-                depth, mask, K, T_world_from_cam, remove=remove or exclude,
-                min_off_ground=cfg.ground_exclusion_min_returns if exclude else 0, origin=origin)
+                depth, mask, K, T_world_from_cam, remove=remove or exclude or strict_ground,
+                min_off_ground=cfg.ground_exclusion_min_returns if exclude else 0,
+                origin=origin, strict_fitted_ground=strict_ground and not remove)
         if cfg.geometry_cluster_voxel_m > 0 and detection.label not in cfg.geometry_cluster_exempt_labels:
             # Select from real readings before nearest-depth selection or
             # filling can promote a small incidental near-sensor cluster.
@@ -786,10 +831,11 @@ class SemanticMappingPipeline:
             points, moved = apply_point_deltas(obj.points_world, obj.point_capture, deltas)
             box, corners = obj.bbox3d, obj.box_corners
             changed = moved
-            if moved:
+            measured = len(points) >= self.object_map.min_geometry_voxels
+            if moved and measured:
                 box = self.object_map._instance_bbox(dataclasses.replace(obj, points_world=points))
                 corners = None
-            elif not len(points) and obj.box_capture in deltas:
+            elif not measured and obj.box_capture in deltas:
                 # Keep oriented corners after compaction: repeatedly rotating
                 # an axis-aligned bounding box would inflate it on each loop.
                 if corners is None:
@@ -810,6 +856,7 @@ class SemanticMappingPipeline:
                 updates.append((obj, points, box, corners, trajectory))
         for obj, points, box, corners, trajectory in updates:
             obj.points_world, obj.bbox3d, obj.box_corners, obj.trajectory = points, box, corners, trajectory
+            obj.motion_tracks.clear()
         if updates:
             self.object_map.discard_prepared_evidence()
         return bool(updates)
@@ -831,6 +878,8 @@ class SemanticMappingPipeline:
         that pose P_t was already estimated upstream (Sec. IV-A) and is
         carried on ``observation.pose``.
         """
+        if not np.isfinite(observation.geometry_weight) or not 0 < observation.geometry_weight <= 1:
+            raise ValueError("geometry_weight must be in (0, 1]")
         if not np.isfinite(observation.stamp):
             raise ValueError("observation timestamp must be finite")
         if self._last_stamp is not None and observation.stamp <= self._last_stamp:
@@ -840,6 +889,8 @@ class SemanticMappingPipeline:
             detection.validate_mask(image_shape)
         # Everything above validates; state changes start here.
         self.object_map.capture_id = observation.capture_id
+        self.object_map.camera_id = observation.camera_id
+        self.object_map.allow_mask_geometry = observation.geometry_weight >= self.config.min_geometry_camera_weight
         self._rebase_stamps_for(observation.stamp)
         self._last_stamp = observation.stamp
         self._frame_index += 1
@@ -930,18 +981,29 @@ class SemanticMappingPipeline:
             predicted_bboxes.append(bbox if visible is None else visible)
         t_predict = time.perf_counter()
 
+        # Check the prior map against this view before lifting or mutating
+        # geometry. During a scene-wide geometric conflict the image tracker
+        # may continue, but no new spatial evidence (positive or negative)
+        # is committed from this frame.
+        self.object_map.prepare_evidence(
+            [obj for obj, flag in zip(live_objects, in_view) if flag], K, T_world_from_cam, evidence_depth)
+        geometry_conflict = self.object_map.frame_geometry_conflict
+        if geometry_conflict:
+            depth = evidence_depth = None
+
         # Back-project every detection once; the 3D boxes feed the re-activation
         # stage, the points feed whichever instance the detection ends up in.
         det_points: list[np.ndarray] = []
         det_boxes3d: list[np.ndarray | None] = []
+        measurement_boxes: list[np.ndarray | None] = []
         for detection in detections:
             points = (self._detection_points_world(detection, depth, K, T_world_from_cam)
                       if depth is not None else np.zeros((0, 3)))
+            points = self.object_map.validated_measurement(points)
             det_points.append(points)
-            det_boxes3d.append(
-                bbox3d_from_points(points, cfg.bbox_trim_percentile)
-                if points.shape[0] >= max(cfg.min_points_for_3d_association, 1) else None
-            )
+            measurement = bbox3d_from_points(points, cfg.bbox_trim_percentile) if len(points) else None
+            measurement_boxes.append(measurement)
+            det_boxes3d.append(measurement if len(points) >= max(cfg.min_points_for_3d_association, 1) else None)
         t_backproject = time.perf_counter()
         detection_bboxes = [d.bbox for d in detections]
         detection_labels = [d.label for d in detections]
@@ -971,7 +1033,7 @@ class SemanticMappingPipeline:
                 hinted.matches.append((i, j))
                 used.add(i)
             self._refuse_oversized(hinted, live_objects, detections, det_points)
-            self._split_depth_inconsistent(hinted, live_objects, det_boxes3d)
+            self._split_depth_inconsistent(hinted, live_objects, measurement_boxes)
         hinted_tracks = {i for i, _ in hinted.matches}
         hinted_detections = {j for _, j in hinted.matches}
 
@@ -986,7 +1048,7 @@ class SemanticMappingPipeline:
                 label_min_mass=cfg.label_compatibility_min_mass,
             )
             self._refuse_oversized(stage1, live_objects, detections, det_points)
-            self._split_depth_inconsistent(stage1, live_objects, det_boxes3d)
+            self._split_depth_inconsistent(stage1, live_objects, measurement_boxes)
             # Stage 2 (ByteTrack): leftover tracks vs. low-confidence detections, looser IoU, no motion gate.
             stage2 = association.associate(
                 predicted_tracks, predicted_bboxes, detection_bboxes,
@@ -996,7 +1058,7 @@ class SemanticMappingPipeline:
                 label_min_mass=cfg.label_compatibility_min_mass,
             )
             self._refuse_oversized(stage2, live_objects, detections, det_points)
-            self._split_depth_inconsistent(stage2, live_objects, det_boxes3d)
+            self._split_depth_inconsistent(stage2, live_objects, measurement_boxes)
         else:
             # Table V "W/o 2D Tracker": only the 3D stages associate.
             stage1 = association.AssociationResult(unmatched_tracks=list(visible_indices), unmatched_detections=high)
@@ -1029,8 +1091,6 @@ class SemanticMappingPipeline:
         # (matched, re-activated or unmatched); classify all their points at
         # once. Association does not change them, and the last two stages
         # read the classification to see where each candidate is visible.
-        self.object_map.prepare_evidence(
-            [obj for obj, flag in zip(live_objects, in_view) if flag], K, T_world_from_cam, evidence_depth)
         visible_bboxes: list[np.ndarray | None] = [None] * len(live_objects)
         measured: set[int] = set()
 
@@ -1054,6 +1114,7 @@ class SemanticMappingPipeline:
                             else None),
         )
         self._refuse_oversized(relabel, live_objects, detections, det_points)
+        self._split_depth_inconsistent(relabel, live_objects, measurement_boxes)
         self.object_map.stats["relabel_matches"] += len(relabel.matches)
         # Stage 5: detections without depth on the object, by the part of
         # each instance the depth does not rule out (label-gated, 2D).
@@ -1069,11 +1130,14 @@ class SemanticMappingPipeline:
                 detection_embeddings=[d.embedding for d in detections],
                 relabel_min_similarity=cfg.reid_min_similarity if cfg.relabel_min_overlap > 0 else 0.0,
             )
+            self._split_depth_inconsistent(unlifted, live_objects, measurement_boxes)
             self.object_map.stats["unlifted_matches"] += len(unlifted.matches)
 
         t_associate = time.perf_counter()
 
         detection_instance_ids = [-1] * len(detections)
+        fusion_points = (det_points if self.object_map.allow_mask_geometry else
+                         [np.zeros((0, 3)) for _ in det_points])
         matches_2d = hinted.matches + stage1.matches + stage2.matches + relabel.matches + unlifted.matches
         for track_idx, det_idx in matches_2d:
             detection = detections[det_idx]
@@ -1082,13 +1146,13 @@ class SemanticMappingPipeline:
             # Matched instances are all in view: pass the batched verdict on
             # instead of repeating the frustum test per instance.
             self.object_map.update_matched(
-                live_objects[track_idx], updated_track, det_points[det_idx], detection,
+                live_objects[track_idx], updated_track, fusion_points[det_idx], detection,
                 observation.stamp, K, T_world_from_cam, evidence_depth, in_view=bool(in_view[track_idx]),
             )
             detection_instance_ids[det_idx] = live_objects[track_idx].instance_id
         for track_idx, det_idx in stage3.matches:
             self.object_map.reactivate(
-                live_objects[track_idx], det_points[det_idx], detections[det_idx],
+                live_objects[track_idx], fusion_points[det_idx], detections[det_idx],
                 observation.stamp, K, T_world_from_cam, evidence_depth, in_view=bool(in_view[track_idx]),
             )
             detection_instance_ids[det_idx] = live_objects[track_idx].instance_id
@@ -1115,8 +1179,11 @@ class SemanticMappingPipeline:
         # Stage 6: re-identification against retired instances, so an object
         # that was removed and comes back -- in place or elsewhere -- keeps its ID.
         unmatched_detections = unlifted.unmatched_detections
-        if cfg.reid_enabled and unmatched_detections:
-            retired = [o for o in self.object_map.objects.values() if o.status == ObjectStatus.DISAPPEARED]
+        if cfg.reid_enabled and unmatched_detections and self.object_map.allow_mask_geometry:
+            matched_ids = set(detection_instance_ids)
+            retired = [o for o in self.object_map.objects.values()
+                       if o.status in (ObjectStatus.DISAPPEARED, ObjectStatus.UNLOCALIZED)
+                       and o.instance_id not in matched_ids]
             if retired:
                 stage4, by_place = association.reidentify(
                     det_boxes3d, detection_labels, [d.embedding for d in detections], retired,
@@ -1129,7 +1196,7 @@ class SemanticMappingPipeline:
                 )
                 for obj_idx, det_idx in stage4.matches:
                     self.object_map.revive(
-                        retired[obj_idx], det_points[det_idx], detections[det_idx], observation.stamp,
+                        retired[obj_idx], fusion_points[det_idx], detections[det_idx], observation.stamp,
                         K, T_world_from_cam, evidence_depth, relocated=(obj_idx, det_idx) not in by_place,
                     )
                     detection_instance_ids[det_idx] = retired[obj_idx].instance_id
@@ -1139,7 +1206,7 @@ class SemanticMappingPipeline:
         for det_idx in unmatched_detections:
             detection = detections[det_idx]
             spawned = self.object_map.spawn(
-                detection.bbox, det_points[det_idx], detection.label, detection.score, observation.stamp,
+                detection.bbox, fusion_points[det_idx], detection.label, detection.score, observation.stamp,
                 embedding=detection.embedding,
             )
             detection_instance_ids[det_idx] = spawned.instance_id
@@ -1147,8 +1214,7 @@ class SemanticMappingPipeline:
         for obj in self.object_map.objects.values():
             # In multi-camera mode, a repeated 2D detection is still only an
             # image track until actual depth establishes a world location.
-            if not stream or len(obj.points_world) or obj.geometry_stamp is not None:
-                self.object_map.confirm_tentative(obj, cfg.min_hits_to_confirm)
+            self.object_map.confirm_tentative(obj, cfg.min_hits_to_confirm)
         merged = dict(
             (dropped, kept)
             for kept, dropped in self.object_map.merge_duplicates(
@@ -1156,12 +1222,16 @@ class SemanticMappingPipeline:
                 alternating_min_overlap=cfg.merge_alternating_min_overlap,
                 alternating_min_frames=cfg.merge_alternating_min_frames)
         )
+
         def surviving_id(i, remaps):
             while i in remaps and remaps[i] != i:
                 i = remaps[i]
             return i
 
         detection_instance_ids = [surviving_id(i, merged) for i in detection_instance_ids]
+        for kept in set(merged.values()):
+            if kept in self.object_map.objects:
+                self.object_map.confirm_tentative(self.object_map.objects[kept], cfg.min_hits_to_confirm)
         for obj in self.object_map.objects.values():
             sg.record_trajectory_sample(obj, observation.stamp)
 

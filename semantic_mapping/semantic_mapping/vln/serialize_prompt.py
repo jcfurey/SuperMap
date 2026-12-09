@@ -98,6 +98,8 @@ def serialize_subgraph_to_text(
         line = f"  Instance {obj.instance_id} ({prompt_label(obj.label)}) at {_format_center(obj.center)}"
         if obj.status == ObjectStatus.DISAPPEARED:
             line += " (disappeared)"
+        elif obj.status == ObjectStatus.UNLOCALIZED:
+            line += " (last-known location; current geometry unverified)"
         elif obj.status == ObjectStatus.OCCLUDED:
             measured = obj.geometry_stamp if obj.geometry_stamp is not None else obj.latest_stamp
             age = max(reference - measured, 0.0)
@@ -119,6 +121,10 @@ def serialize_subgraph_to_text(
             if obj is None or not obj.trajectory:
                 continue
             last_stamp, last_center, _last_status = obj.trajectory[-1]
+            if obj.status == ObjectStatus.UNLOCALIZED:
+                temporal_lines.append(f"  Instance {obj.instance_id} ({prompt_label(obj.label)}) "
+                                      "has no trusted current 3D location.")
+                continue
             if obj.status == ObjectStatus.DISAPPEARED:
                 temporal_lines.append(
                     f"  Instance {obj.instance_id} ({prompt_label(obj.label)}) was last seen at "
@@ -167,7 +173,7 @@ def _path(samples) -> list[tuple[float, np.ndarray]]:
     thinned to ``MAX_PATH_POINTS`` (first and last kept), so "where was it at t" can be answered."""
     kept: list[tuple[float, np.ndarray]] = []
     for stamp, center, status in samples:
-        if status == ObjectStatus.DISAPPEARED.value:
+        if status in (ObjectStatus.DISAPPEARED.value, ObjectStatus.UNLOCALIZED.value):
             continue
         if not kept or float(np.linalg.norm(center - kept[-1][1])) > MOVED_THRESHOLD_M:
             kept.append((stamp, center))

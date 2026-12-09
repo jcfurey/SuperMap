@@ -33,10 +33,11 @@ def explicit_transform(msg):
 class CorrectionField:
     """Immutable checked correction revision for a single map and its odometry sessions."""
 
-    def __init__(self, revision, world_frame, odometry_frame, sessions, keyframes):
+    def __init__(self, revision, world_frame, odometry_frame, sessions, keyframes, graph_id=""):
         if revision < 1 or not world_frame or not odometry_frame or world_frame == odometry_frame:
             raise ValueError("invalid correction revision or frame")
         self.revision = int(revision)
+        self.graph_id = str(graph_id)
         self.world_frame = world_frame
         self.odometry_frame = odometry_frame
         self.starts = sorted((float(t), int(s)) for s, t in sessions.items())
@@ -73,7 +74,7 @@ class CorrectionField:
         return cls(msg.revision, msg.header.frame_id, msg.odometry_frame,
                    {int(s): stamp_seconds(t) for s, t in zip(msg.sessions, msg.session_starts)},
                    [(int(k.session), stamp_seconds(k.stamp), explicit_transform(k.map_from_odometry))
-                    for k in msg.keyframes])
+                    for k in msg.keyframes], graph_id=msg.graph_id)
 
     def session_for(self, stamp):
         i = int(np.searchsorted(self.start_times, float(stamp), side="right")) - 1
@@ -112,12 +113,53 @@ class Capture:
 
 
 class CaptureRegistry:
-    """Bounded in-memory provenance; legacy/restored geometry has capture -1."""
+    """Bounded capture provenance; unanchored legacy geometry has capture -1."""
 
     def __init__(self, max_captures=100_000):
         self.captures: dict[int, Capture] = {}
         self.next_id = 0
         self.max_captures = max_captures
+
+    def to_record(self, field, used_ids):
+        """Snapshot applied transforms, bound to one explicitly identified graph."""
+        if not field.graph_id:
+            raise ValueError("pose provenance requires an explicit graph identity")
+        used = {int(i) for i in used_ids if i >= 0}
+        if not used <= self.captures.keys():
+            raise ValueError("missing capture provenance")
+        return {"graph_id": field.graph_id, "world_frame": field.world_frame,
+                "odometry_frame": field.odometry_frame, "revision": field.revision, "next_id": self.next_id,
+                "captures": [{"id": i, "stamp": self.captures[i].stamp,
+                              "session": self.captures[i].session,
+                              "applied": self.captures[i].applied.ravel().tolist()}
+                             for i in sorted(used)]}
+
+    @staticmethod
+    def matches_graph(record, field):
+        return (bool(field.graph_id) and record["graph_id"] == field.graph_id
+                and record["world_frame"] == field.world_frame
+                and record["odometry_frame"] == field.odometry_frame)
+
+    @classmethod
+    def from_record(cls, record, max_captures=100_000):
+        """Validate a saved registry before making any of its anchors live."""
+        registry = cls(max_captures)
+        if not all(isinstance(record.get(k), str) and record[k]
+                   for k in ("graph_id", "world_frame", "odometry_frame")):
+            raise ValueError("invalid saved pose graph identity")
+        if record["world_frame"] == record["odometry_frame"]:
+            raise ValueError("invalid saved pose graph frames")
+        registry.next_id = int(record["next_id"])
+        if int(record["revision"]) < 1 or registry.next_id < 0 or len(record["captures"]) > max_captures:
+            raise ValueError("invalid saved capture capacity")
+        for row in record["captures"]:
+            ident, stamp, session = int(row["id"]), float(row["stamp"]), int(row["session"])
+            if (ident < 0 or ident >= registry.next_id or ident in registry.captures
+                    or not np.isfinite(stamp) or session < 0):
+                raise ValueError("invalid saved capture")
+            applied = rigid_transform(np.asarray(row["applied"], dtype=np.float64).reshape(4, 4))
+            registry.captures[ident] = Capture(stamp, session, applied.copy())
+        return registry
 
     def register(self, stamp, session, applied):
         if len(self.captures) >= self.max_captures:

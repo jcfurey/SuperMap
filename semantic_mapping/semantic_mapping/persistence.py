@@ -75,6 +75,12 @@ def instance_to_record(obj: ObjectInstance) -> dict:
         "frames_since_seen": int(obj.frames_since_seen),
         "missed_detection_frames": int(obj.missed_detection_frames),
         "geometry_stamp": obj.geometry_stamp,
+        "geometry_hits": int(obj.geometry_hits),
+        "geometry_match_stamps": _floats(obj.geometry_match_stamps),
+        "is_moving": bool(obj.is_moving),
+        "box_capture": int(obj.box_capture),
+        "box_corners": _floats(obj.box_corners) if obj.box_corners is not None else None,
+        "trajectory_capture": [int(i) for i in obj.trajectory_capture],
         "hits": int(obj.hits),
         "points_contradicted": int(obj.points_contradicted),
         "existence_log_odds": float(obj.existence_log_odds),
@@ -109,6 +115,13 @@ def instance_from_record(
         frames_since_seen=int(record["frames_since_seen"]),
         missed_detection_frames=int(record.get("missed_detection_frames", 0)),
         geometry_stamp=record.get("geometry_stamp", float(record['latest_stamp']) if n else None),
+        geometry_hits=int(record.get("geometry_hits", 1 if n else 0)),
+        geometry_match_stamps=[float(s) for s in record.get("geometry_match_stamps", [])],
+        is_moving=bool(record.get("is_moving", False)),
+        box_capture=int(record.get("box_capture", -1)),
+        box_corners=(np.asarray(record["box_corners"], dtype=np.float64).reshape(8, 3)
+                     if record.get("box_corners") is not None else None),
+        trajectory_capture=[int(i) for i in record.get("trajectory_capture", [])],
         hits=int(record["hits"]),
         points_contradicted=int(record.get("points_contradicted", 0)),
         existence_log_odds=float(record.get("existence_log_odds", 0.0)),
@@ -172,6 +185,10 @@ def save_map(object_map: ObjectMap, path: str | Path, metadata: dict | None = No
         arrays[f"points_{obj.instance_id}"] = np.asarray(obj.points_world, dtype=np.float64).reshape(-1, 3)
         arrays[f"log_odds_{obj.instance_id}"] = np.asarray(obj.point_log_odds, dtype=np.float32)
         arrays[f"membership_{obj.instance_id}"] = np.asarray(obj.point_membership, dtype=np.float32)
+        if len(obj.point_capture):
+            if len(obj.point_capture) != len(obj.points_world):
+                raise ValueError(f"instance {obj.instance_id}: misaligned capture provenance")
+            arrays[f"capture_{obj.instance_id}"] = np.asarray(obj.point_capture, dtype=np.int64)
         if len(obj.point_support) and obj.point_support.shape[0] == obj.points_world.shape[0]:
             arrays[f"support_{obj.instance_id}"] = np.asarray(obj.point_support, dtype=np.float32)
     arrays_file = f"{_ARRAYS_PREFIX}-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.npz"
@@ -203,7 +220,7 @@ def save_map(object_map: ObjectMap, path: str | Path, metadata: dict | None = No
     return path
 
 
-def load_map(path: str | Path, object_map: ObjectMap, resume: bool = True) -> dict:
+def load_map(path: str | Path, object_map: ObjectMap, resume: bool = True, validate_header=None) -> dict:
     """Replace ``object_map``'s contents with the map saved at ``path``.
 
     Returns the saved header (format version, timestamps, metadata, ...).
@@ -230,10 +247,31 @@ def load_map(path: str | Path, object_map: ObjectMap, resume: bool = True) -> di
             )
             if f"support_{instance_id}" in arrays:
                 obj.point_support = np.asarray(arrays[f"support_{instance_id}"], dtype=np.float64)
+            key = f"capture_{instance_id}"
+            if key in arrays:
+                captures = arrays[key]
+                if (captures.shape != (len(obj.points_world),) or captures.dtype.kind not in "iu"
+                        or np.any(captures < -1)):
+                    raise ValueError(f"instance {instance_id}: invalid point capture provenance")
+                obj.point_capture = captures.astype(np.int64)
+            if (obj.box_capture < -1 or any(i < -1 for i in obj.trajectory_capture)
+                    or len(obj.trajectory_capture) not in (0, len(obj.trajectory))
+                    or (obj.box_corners is not None and not np.isfinite(obj.box_corners).all())):
+                raise ValueError(f"instance {instance_id}: invalid box/trajectory provenance")
             if resume:
                 prepare_for_resume(obj)
             objects[instance_id] = obj
 
+    provenance = header.get("metadata", {}).get("pose_provenance")
+    if provenance is not None:
+        from semantic_mapping.pose_graph import CaptureRegistry
+        registry = CaptureRegistry.from_record(provenance)
+        used = {i for obj in objects.values()
+                for i in (*np.unique(obj.point_capture), obj.box_capture, *obj.trajectory_capture) if i >= 0}
+        if not used <= registry.captures.keys():
+            raise ValueError("saved capture registry does not cover all geometry anchors")
+    if validate_header is not None:
+        validate_header(header)
     object_map.objects = objects
     object_map._next_id = max(int(header.get("next_instance_id", 1)), *(i + 1 for i in objects), 1)
     return header

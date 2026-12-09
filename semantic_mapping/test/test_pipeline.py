@@ -80,7 +80,7 @@ def test_depth_limits_reject_saturated_geometry_without_false_removal_evidence()
         obs.detections[0].mask[40:80, 60:100] = True
         result = pipeline.process_frame(obs)
         assert obs.depth[50, 70] == pytest.approx(65.535)  # caller input preserved
-        assert len(result.objects) == 1 and result.objects[0].status == ObjectStatus.ACTIVE
+        assert len(result.objects) == 1 and result.objects[0].status == ObjectStatus.OCCLUDED
         assert np.max(result.objects[0].points_world[:, 2]) <= 2.001
     # Valid free-space evidence still detects actual removal.
     for i in range(8, 20):

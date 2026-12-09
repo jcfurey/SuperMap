@@ -289,6 +289,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             raise ValueError("pose graph corrections require atomic scan mode")
         self._correction_field = None
         self._capture_registry = CaptureRegistry()
+        self._pose_graph_blocked = False
         self._applied_revision = 0
         self._pending_annotations = deque(maxlen=int(self._param("camera_annotation_queue_size")))
         self._tf_waiting = deque(maxlen=int(self._param("tf_queue_size")))
@@ -430,10 +431,16 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             return
         try:
             field = CorrectionField.from_msg(msg)
-            if field.world_frame != self.world_frame:
-                raise ValueError("pose graph world frame mismatch")
+            if field.world_frame != self.world_frame or not field.graph_id:
+                raise ValueError("pose graph world frame or identity mismatch")
             with self._pipeline_lock:
-                if self._correction_field is None or field.revision > self._correction_field.revision:
+                previous = self._correction_field
+                if previous is not None and (previous.graph_id != field.graph_id
+                        or previous.odometry_frame != field.odometry_frame):
+                    self._pose_graph_blocked = True
+                    raise ValueError("different pose graph; refusing to mix capture provenance")
+                self._pose_graph_blocked = False
+                if previous is None or field.revision > previous.revision:
                     self._correction_field = field
                     self._stats.set("pose_graph_revision", field.revision)
         except Exception as exc:
@@ -481,6 +488,8 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                 correction = np.eye(4)
                 capture = None
                 if self._correction_topic:
+                    if self._pose_graph_blocked:
+                        raise CaptureNotPlaced("waiting for the matching pose graph")
                     session, applied, correction = matched_transform(
                         self._correction_field, stamp, observation.odometry_frame,
                         explicit_transform(observation.world_from_odometry))

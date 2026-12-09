@@ -432,7 +432,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         d("prompts_file", "config/prompts.yaml",
           "Open-vocabulary prompt list. Relative paths resolve against the package share directory.")
         d("publish_rate_hz", 5.0, "Map output rate.", read_only=False)
-        d("publish_disappeared_objects", True, "Also draw retired instances.", read_only=False)
+        d("publish_disappeared_objects", True, "Also draw retired and unlocalized last-known instances.", read_only=False)
         d("stats_log_period_sec", 10.0, "Log module rates every N s; 0 disables.")
 
         d("query_topic", "semantic_mapping/query", "Legacy std_msgs/String instruction input.")
@@ -617,6 +617,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
         if self._correction_topic and not self._external_observation_topic:
             raise ValueError("pose graph correction requires external object observations")
         self._correction_field = None
+        self._pending_pose_provenance = None
+        self._pose_graph_blocked = False
         self._capture_registry = CaptureRegistry()
         self._pose_graph_rebuilds = 0
         self._pose_graph_corrected_captures = 0
@@ -1059,6 +1061,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self.pipeline.clear_pose_provenance()
         self._capture_registry = CaptureRegistry()
         self._correction_field = None
+        self._pending_pose_provenance = None
+        self._pose_graph_blocked = False
 
     def _on_time_jump(self, jump) -> None:
         """Clock moved backwards (e.g. ``ros2 bag play --loop``): restart input bookkeeping (C8)."""
@@ -1076,14 +1080,48 @@ class SemanticMappingNode(AutostartLifecycleNode):
         with self._lock:
             snapshot = copy.copy(self.pipeline)
             snapshot.object_map = copy.deepcopy(self.pipeline.object_map)
-        saved = snapshot.save(path, metadata={"world_frame": self.world_frame})
+            metadata = {"world_frame": self.world_frame}
+            if self._pending_pose_provenance is not None:
+                metadata["pose_provenance"] = copy.deepcopy(self._pending_pose_provenance)
+            elif self._correction_field is not None and self._correction_field.graph_id:
+                metadata["pose_provenance"] = self._capture_registry.to_record(
+                    self._correction_field, snapshot.used_captures())
+        saved = snapshot.save(path, metadata=metadata)
         return FilePath(saved), len(snapshot.object_map.objects)
 
     def _load_map(self, path: str) -> str:
         with self._lock:
-            header = self.pipeline.load(path)
-            self.pipeline.clear_pose_provenance()
-            self._capture_registry = CaptureRegistry()
+            registry = CaptureRegistry()
+            provenance = None
+            # Validate before the persistence layer commits the loaded objects.
+
+            def validate(header):
+                nonlocal registry, provenance
+                metadata = header.get("metadata", {})
+                if metadata.get("world_frame", self.world_frame) != self.world_frame:
+                    raise ValueError("saved map world frame mismatch")
+                provenance = metadata.get("pose_provenance")
+                if provenance is None:
+                    return
+                if not self._correction_topic or provenance["world_frame"] != self.world_frame:
+                    raise ValueError("saved graph requires a matching correction topic and world frame")
+                if self._correction_field is not None and not registry.matches_graph(
+                        provenance, self._correction_field):
+                    raise ValueError("saved map belongs to a different pose graph")
+                registry = CaptureRegistry.from_record(provenance)
+                field = self._correction_field
+                if field is not None and field.revision >= provenance["revision"] and any(
+                        field.session_for(c.stamp) != c.session or c.session not in field.keyframes
+                        for c in registry.captures.values()):
+                    raise ValueError("saved captures disagree with the graph's odometry sessions")
+            header = self.pipeline.load(path, validate_header=validate)
+            self._capture_registry = registry
+            self._pending_pose_provenance = provenance
+            if provenance is None:
+                self.pipeline.clear_pose_provenance()
+            elif (self._correction_field is not None
+                    and self._correction_field.revision >= provenance["revision"]):
+                self._restore_pose_provenance(self._correction_field)
             self._last_result = None  # the next frame re-derives the graph from the restored map
             self._reset_input_state()
             self._published_marker_ids = set()
@@ -1197,7 +1235,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
             bboxes = {o.instance_id: np.asarray(o.bbox3d, dtype=np.float64).copy() for o in result.objects}
             labels = {o.instance_id: o.label for o in result.objects}
             obstacles = {o.instance_id: bboxes[o.instance_id] for o in result.objects
-                         if o.status != ObjectStatus.DISAPPEARED}
+                         if o.status in (ObjectStatus.ACTIVE, ObjectStatus.OCCLUDED)}
             epoch = self._grounding_epoch
             # All objects remain obstacles, but only the serialized candidates
             # can be navigation targets.
@@ -1463,6 +1501,24 @@ class SemanticMappingNode(AutostartLifecycleNode):
             raise ValueError("external observation requires an explicit finite unit quaternion")
         return rigid_transform(_transform_msg_to_se3(transform))
 
+    def _restore_pose_provenance(self, field):
+        """Reattach saved captures only to their original graph."""
+        record = self._pending_pose_provenance
+        if record is None:
+            return False
+        if not self._capture_registry.matches_graph(record, field):
+            raise ValueError("saved map belongs to a different pose graph")
+        if field.revision < record["revision"]:
+            raise CaptureNotPlaced("waiting for the saved graph revision or newer")
+        if any(field.session_for(c.stamp) != c.session or c.session not in field.keyframes
+               for c in self._capture_registry.captures.values()):
+            raise ValueError("saved captures disagree with the graph's odometry sessions")
+        delta, replacements = self._capture_registry.plan(field, self.pipeline.used_captures())
+        changed = self.pipeline.apply_pose_corrections(delta)
+        self._capture_registry.commit(replacements, self.pipeline.used_captures())
+        self._pending_pose_provenance = None
+        return changed
+
     def _on_pose_correction(self, msg: PoseGraphCorrection) -> None:
         """Correct already-fused geometry, boxes and history under the normal map lock."""
         with self._lock:
@@ -1470,13 +1526,22 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 return
             try:
                 field = CorrectionField.from_msg(msg)
-                if field.world_frame != self.world_frame:
-                    raise ValueError("pose graph world frame mismatch")
-                if self._correction_field is not None and field.revision <= self._correction_field.revision:
+                if field.world_frame != self.world_frame or not field.graph_id:
+                    raise ValueError("pose graph world frame or identity mismatch")
+                previous = self._correction_field
+                if (previous is not None and (field.graph_id != previous.graph_id
+                        or field.odometry_frame != previous.odometry_frame)
+                        or self._pending_pose_provenance is not None and not
+                        self._capture_registry.matches_graph(self._pending_pose_provenance, field)):
+                    self._pose_graph_blocked = True
+                    raise ValueError("different pose graph; refusing to mix capture provenance")
+                self._pose_graph_blocked = False
+                if previous is not None and field.revision <= previous.revision:
                     return
+                restored = self._restore_pose_provenance(field)
                 delta, replacements = self._capture_registry.plan(
                     field, self.pipeline.used_captures(), translation_tol=.005, rotation_tol=.0001)
-                changed = self.pipeline.apply_pose_corrections(delta)
+                changed = self.pipeline.apply_pose_corrections(delta) or restored
                 self._capture_registry.commit(replacements, self.pipeline.used_captures())
                 self._correction_field = field
                 if changed:
@@ -1515,6 +1580,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 world_from_camera = self._external_pose(ann.world_from_camera)
                 capture = None
                 if self._correction_topic:
+                    if self._pose_graph_blocked or self._pending_pose_provenance is not None:
+                        raise CaptureNotPlaced("waiting for the saved/matching pose graph")
                     session, applied, delta = matched_transform(
                         self._correction_field, cloud_stamp, msg.odometry_frame,
                         explicit_transform(msg.world_from_odometry))
@@ -1552,7 +1619,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 observation = Observation(stamp=stamp, pose=StampedPose(stamp, world_from_camera),
                                           intrinsics=intr, frame_id=self._next_frame_id, rgb=rgb, depth=depth,
                                           detections=detections, detections_evaluated=msg.detections_evaluated,
-                                          camera_id=ann.header.frame_id)
+                                          camera_id=ann.header.frame_id, geometry_weight=weight)
             except CaptureNotPlaced as exc:
                 self.get_logger().warning(str(exc), throttle_duration_sec=5.)
                 return
@@ -1568,6 +1635,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
                     if self._last_capture_session is not None and capture[1] != self._last_capture_session:
                         self.pipeline._camera_tracks.clear()
                         self.pipeline._source_tracks.clear()
+                        for instance in self.pipeline.object_map.objects.values():
+                            instance.motion_tracks.clear()
                     self._last_capture_session = capture[1]
                     observation.capture_id = self._capture_registry.register(*capture)
                 self._last_input_stamp = stamp
@@ -1984,7 +2053,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         node_ids = set(result.scene_graph.node_ids) if result.scene_graph else set()
         node_ids.intersection_update(by_id)
         return [by_id[i] for i in sorted(node_ids)
-                if self._include_history or by_id[i].status != ObjectStatus.DISAPPEARED]
+                if self._include_history or by_id[i].status in (ObjectStatus.ACTIVE, ObjectStatus.OCCLUDED)]
 
     def _publish_result(self, result: FrameResult, header: Header) -> None:
         header = Header(stamp=header.stamp, frame_id=self.world_frame)
@@ -2000,7 +2069,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         # a single copy: a Python row per point took 140 ms for a room-sized
         # map and over a second for a building (doc/audit-2026-09.md, P1).
         objects = [obj for obj in result.objects
-                   if self._include_history or obj.status != ObjectStatus.DISAPPEARED]
+                   if self._include_history or obj.status not in (ObjectStatus.DISAPPEARED, ObjectStatus.UNLOCALIZED)]
         counts = [obj.points_world.shape[0] for obj in objects]
         # The cloud is latched; republish it only when its content changed (P6).
         signature = tuple((obj.instance_id, obj.label, n,
@@ -2070,7 +2139,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
             label_marker.scale.z = 0.15
             label_marker.color = ColorRGBA(r=1.0, g=1.0, b=1.0, a=1.0)
             status = obj.status.value
-            if obj.status == ObjectStatus.OCCLUDED:
+            if obj.status == ObjectStatus.UNLOCALIZED:
+                status = "last-known (unlocalized)"
+            elif obj.status == ObjectStatus.OCCLUDED:
                 measured = obj.geometry_stamp if obj.geometry_stamp is not None else obj.latest_stamp
                 status = f"occluded {max(now - measured, 0.0):.0f}s"
             confidence = ""

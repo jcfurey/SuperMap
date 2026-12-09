@@ -16,6 +16,9 @@ class ObjectStatus(str, Enum):
     OCCLUDED = "occluded"
     """Not currently observed but not yet confirmed removed (Sec. IV-B.1 re-activation)."""
 
+    UNLOCALIZED = "unlocalized"
+    """Recognized identity with a last-known location, but no trusted current 3D body."""
+
     DISAPPEARED = "disappeared"
     """Confirmed removed: geometric evidence contradicts continued existence (Eq. 9)."""
 
@@ -122,6 +125,8 @@ class Observation:
     """Optical stream identity; empty preserves single-camera tracking semantics."""
     capture_id: int = -1
     """In-memory pose graph provenance of the LiDAR observation; -1 is unanchored."""
+    geometry_weight: float = 1.0
+    """Reliability of the camera's instance mask for geometry membership/fusion."""
 
 
 @dataclass
@@ -193,6 +198,13 @@ class ObjectInstance:
     """Completed detector observations that did not match this object; geometry-only frames do not count."""
     geometry_stamp: float | None = None
     """Last accepted 3D measurement; a 2D-only match must not refresh geometry age."""
+    geometry_hits: int = 0
+    """Independent accepted 3D measurements of the current body, not 2D hits."""
+    geometry_match_stamps: list[float] = field(default_factory=list)
+    is_moving: bool = False
+    """Adaptive moving-body state; always-dynamic classes are configured separately."""
+    motion_tracks: dict = field(default_factory=dict)
+    """Transient per-camera measurement motion evidence, cleared on pose corrections."""
     existence_log_odds: float = 0.0
     """Log-odds that this instance is a real object (ObjectMap existence_*): raised
     by score-weighted detections, lowered by frames in which the detector could
