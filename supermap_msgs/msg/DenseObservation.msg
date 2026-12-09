@@ -1,0 +1,7 @@
+# One authoritative cloud and a bounded set of matched camera annotations.
+# The explicit cloud pose and each camera pose share the declared world frame.
+sensor_msgs/PointCloud2 cloud
+string world_frame
+geometry_msgs/Transform world_from_cloud
+CameraAnnotations[] cameras
+float32[] camera_weights

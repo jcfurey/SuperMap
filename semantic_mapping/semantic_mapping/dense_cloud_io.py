@@ -554,7 +554,7 @@ def annotate_pointcloud_message(msg, result: CloudResult):
                        row_step=msg.width*new_step, data=payload.tobytes(), is_dense=bool(result.valid.all()))
 
 
-def voxel_map_message(result: CloudResult, header):
+def voxel_map_message(result: CloudResult, header, *, colorize: bool = False):
     """A world-frame voxel map alongside the complete dense input-cloud output."""
     from sensor_msgs.msg import PointField
     from sensor_msgs_py import point_cloud2
@@ -567,9 +567,24 @@ def voxel_map_message(result: CloudResult, header):
                PointField(name="label_source", offset=24, datatype=PointField.UINT32, count=1)]
     dtype = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("region_id", "<i4"),
                       ("semantic_id", "<i4"), ("semantic_confidence", "<f4"), ("label_source", "<u4")])
+    if colorize:
+        fields.append(PointField(name="rgb",offset=28,datatype=PointField.FLOAT32,count=1))
+        dtype=np.dtype(dtype.descr+[("rgb","<f4")])
     records = np.empty(len(result.map_points_world), dtype=dtype)
     for axis, name in enumerate(("x", "y", "z")):
         records[name] = result.map_points_world[:, axis]
     records["region_id"], records["semantic_id"] = result.map_region_ids, result.map_semantic_ids
     records["semantic_confidence"], records["label_source"] = result.map_confidence, result.map_label_source
-    return point_cloud2.create_cloud(header, fields, records, point_step=28)
+    if colorize:
+        from semantic_mapping.ros_node_utils import stable_label_color
+        groups={"terrain":(189,105,125),"vegetation":(31,104,59),"buildings":(190,142,94),
+                "sky":(35,171,168),"road":(189,105,125),"gravel":(189,105,125),
+                "grass":(31,104,59)}
+        palette=np.full(max(result.labels,default=0)+1,0x545b65,np.uint32)
+        for ident,label in result.labels.items():
+            if ident==0:continue
+            rgb=groups.get(label)
+            if rgb is None:rgb=tuple(int(x*255) for x in stable_label_color(label))
+            palette[ident]=(rgb[0]<<16)|(rgb[1]<<8)|rgb[2]
+        records["rgb"]=palette[result.map_semantic_ids].view(np.float32)
+    return point_cloud2.create_cloud(header, fields, records, point_step=dtype.itemsize)

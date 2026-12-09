@@ -6,12 +6,14 @@
     # scan: union registered scans into a persistent world-voxel map.
     input_mode: snapshot
     cloud_topic: points
+    observation_topic: ""  # atomic DenseObservation, replaces separate cloud and camera inputs
     world_frame: map
     output_cloud_topic: supermap/dense_cloud     # input cloud + label fields, per processed cloud
     voxel_map_topic: supermap/voxel_map          # latched
     regions_topic: supermap/regions              # supermap_msgs/RegionArray, latched
     regions_json_topic: ""                       # optional JSON metadata + counters
     publish_voxel_map: true
+    colorize_voxel_map: false  # optional packed RGB field; semantic IDs are retained
     publish_period_s: 1.0  # throttle for voxel map / regions (runtime-settable); 0 = every update
 
     # TF: wait briefly, then hold clouds whose TF has not arrived yet.

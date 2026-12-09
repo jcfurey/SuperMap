@@ -390,3 +390,17 @@ def test_region_array_msg_matches_metadata():
         np.testing.assert_allclose(center, (lo+hi)/2)
         np.testing.assert_allclose([region.bbox.size.x, region.bbox.size.y, region.bbox.size.z], hi-lo)
         assert dict(zip(region.labels, region.label_voxel_counts)) == meta["label_voxel_counts"]
+
+
+def test_voxel_map_optional_rgb_preserves_semantic_ids():
+    pytest.importorskip("sensor_msgs.msg")
+    from std_msgs.msg import Header
+    from semantic_mapping.dense_cloud_io import _records
+    pipeline=DenseCloudPipeline(DenseCloudConfig(min_region_voxels=1))
+    pipeline.update(np.array([[0.,0.,2.],[1.,0.,2.]]),1.,return_result=False)
+    pipeline.labels[1]="terrain"
+    pipeline.semantic[0]=1
+    result=pipeline.result()
+    record=_records(voxel_map_message(result,Header(frame_id="map"),colorize=True))
+    np.testing.assert_array_equal(record["semantic_id"].reshape(-1),[1,0])
+    np.testing.assert_array_equal(record["rgb"].reshape(-1).view(np.uint32),[0xbd697d,0x545b65])

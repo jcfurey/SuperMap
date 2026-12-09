@@ -13,6 +13,7 @@ find_package(action_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MaskDetection.msg"
   "msg/CameraAnnotations.msg"
+  "msg/DenseObservation.msg"
   "msg/Region.msg"
   "msg/RegionArray.msg"
   "srv/SaveMap.srv"

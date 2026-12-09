@@ -58,3 +58,33 @@ def test_unsupported_boxes_are_removed():
     tracker = MapBoxTracker()
     assert tracker.update(1.,[make_box([0,0,0,1,1,1])])
     assert tracker.update(1.1,[]) == []
+
+
+def test_persistent_camera_batch_preserves_unseen_and_older_evidence():
+    from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline, CameraLabels
+    from semantic_mapping.types import Detection2D, CameraIntrinsics
+    from semantic_mapping.multi_camera import annotate_cameras
+
+    config = DenseCloudConfig(input_mode="scan",voxel_size=.1,allow_yoloe_labels=True,
+                              ground_exclusion=False,mask_depth_gap=0.)
+    pipeline = DenseCloudPipeline(config)
+    intr = CameraIntrinsics(2.,2.,2.,2.,5,5)
+    pose = np.eye(4)
+    mask = np.ones((5,5),bool)
+    def annotation(t,label):
+        return CameraLabels(t,intr,pose,[Detection2D(np.array([0,0,5,5]),label,.9,mask)],source="yoloe")
+    pipeline.update(np.array([[0.,0.,2.]]),1.,pose,return_result=False)
+    annotate_cameras(pipeline,[(annotation(1.,"gravel"),1.)],preserve_previous=True)
+    gravel = next(i for i,v in pipeline.labels.items() if v=="gravel")
+    assert pipeline.semantic[0]==gravel
+    pipeline.update(np.array([[1.,0.,2.]]),1.1,pose,return_result=False)
+    annotate_cameras(pipeline,[(annotation(1.1,"grass"),1.)],preserve_previous=True)
+    grass = next(i for i,v in pipeline.labels.items() if v=="grass")
+    np.testing.assert_array_equal(pipeline.semantic,[gravel,grass])
+    # An older image may still be geometrically usable, but cannot overwrite
+    # newer evidence. Geometry-only updates must also retain both labels.
+    annotate_cameras(pipeline,[(annotation(1.05,"gravel"),1.)],preserve_previous=True)
+    np.testing.assert_array_equal(pipeline.semantic,[gravel,grass])
+    pipeline.update(np.array([[2.,0.,2.]]),1.2,pose,return_result=False)
+    annotate_cameras(pipeline,[],preserve_previous=True)
+    np.testing.assert_array_equal(pipeline.semantic,[gravel,grass,0])

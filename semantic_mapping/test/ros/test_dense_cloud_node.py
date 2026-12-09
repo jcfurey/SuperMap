@@ -289,3 +289,40 @@ def test_diagnostics_report_counters(dense_node):
     values = {item.key: item.value for item in status.values}
     assert values["clouds_processed"] == "1" and values["tf_failures"] == "1"
     assert status.level == DiagnosticStatus.WARN
+
+
+@pytest.mark.parametrize("mode",["scan","snapshot"])
+def test_matched_dense_observations_preserve_labels_and_use_explicit_pose(make_dense_node,mode):
+    from geometry_msgs.msg import Transform
+    from sensor_msgs.msg import CameraInfo
+    from supermap_msgs.msg import DenseObservation
+    from semantic_mapping.dense_cloud_io import annotations_to_msg
+    from semantic_mapping.types import Detection2D
+    node=make_dense_node("-p","observation_topic:=test/matched","-p",f"input_mode:={mode}",
+                         "-p","allow_yoloe_labels:=true")
+    assert node.observation_sub is not None and node.cloud_sub is None
+    pose=Transform();pose.rotation.w=1.;pose.translation.x=10.
+    h=Header(frame_id="camera",stamp=stamp_msg(1.))
+    info=CameraInfo(header=h,width=5,height=5,
+                    k=[2.,0.,2.,0.,2.,2.,0.,0.,1.],
+                    r=[1.,0.,0.,0.,1.,0.,0.,0.,1.],
+                    p=[2.,0.,2.,0.,0.,2.,2.,0.,0.,0.,1.,0.])
+    det=Detection2D(np.array([0.,0.,5.,5.]),"gravel",.9,np.ones((5,5),bool))
+    msg=annotations_to_msg(h,info,[det],model="test",source="yoloe")
+    msg.has_world_from_camera=True;msg.world_frame="map";msg.world_from_camera=pose
+    observation=DenseObservation(cloud=cloud([[0.,0.,2.]],frame="lidar"),world_frame="map",
+                                 world_from_cloud=pose,cameras=[msg],camera_weights=[1.])
+    bad=DenseObservation(cloud=observation.cloud,world_frame="map")
+    bad.world_from_cloud.rotation.w=0.
+    node._on_observation(bad)
+    assert count(node,"clouds_rejected")==1 and not len(node.pipeline.cells)
+    node._on_observation(observation)
+    assert count(node,"clouds_processed")==1
+    assert count(node,"annotations_applied")==1
+    np.testing.assert_allclose(node.pipeline.points,[[10.,0.,2.]])
+    assert node.pipeline.semantic.tolist()==[1]
+    node._on_observation(observation)  # duplicate must not change state
+    assert count(node,"clouds_rejected")==2
+    next_cloud=cloud([[0.,0.,2.],[1.,0.,2.]],stamp=2.,frame="lidar")
+    node._on_observation(DenseObservation(cloud=next_cloud,world_frame="map",world_from_cloud=pose))
+    np.testing.assert_array_equal(node.pipeline.semantic,[1,0])

@@ -577,3 +577,20 @@ scan's geometry is authoritative, and pose/time discontinuities reset history.
 No past XYZ geometry is appended. A continuous, calibrated pose source
 (e.g. DELIRIOM odometry) is required for retention; without registration the
 helper falls back to an independent snapshot.
+
+### Matched multi-camera dense observations
+
+The native `dense_cloud_mapping_node` accepts an optional
+`observation_topic` (`supermap_msgs/DenseObservation`). Setting it replaces
+the separate asynchronous cloud and camera subscriptions. Each observation
+carries the authoritative cloud, explicit pose in `world_frame`, an array
+of individually calibrated timestamp-matched CameraAnnotations, and camera
+reliability weights. This lets a synchronizer share detector outputs with
+multiple consumers rather than loading another model in the mapper. The
+native mapper validates the complete observation, updates the geometric graph,
+and performs visibility-tested weighted camera voting, retaining previous
+world-voxel labels where no new evidence exists. Both `scan` and `snapshot`
+input modes work with this interface; duplicates and stale/unmatched cameras
+are rejected. An empty camera array is a geometry-only update.
+`colorize_voxel_map:=true` appends a packed semantic RGB field while preserving
+the region, label, confidence, and evidence fields.

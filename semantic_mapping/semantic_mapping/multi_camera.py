@@ -40,14 +40,33 @@ class CameraEvidence:
     pixel_projection: tuple
 
 
-def annotate_cameras(pipeline, cameras):
+def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
     """Fuse multiple calibrated camera annotations on an already built surface graph.
 
     Each camera is independently projected by DenseCloudPipeline.annotate,
     including depth and foreground occlusion checks. Vote in voxel space
     rather than letting the last camera silently overwrite all previous ones.
     cameras: sequence of (CameraLabels, reliability weight).
+    preserve_previous: retain unseen or more recent world-voxel evidence
+    from prior snapshots/scans; use for persistent mapping, not fresh scans.
     """
+    cameras = list(cameras)
+    if not cameras:
+        return [], np.zeros(len(pipeline.cells),np.uint32)
+    if len(cameras)>32 or any(not np.isfinite(w) or not 0 < w <= 1 for _,w in cameras):
+        raise ValueError("Expected at most 32 cameras with reliability in (0,1]")
+    for camera,_ in cameras:
+        camera.validate(allow_yoloe=pipeline.config.allow_yoloe_labels)
+        if abs(camera.stamp-pipeline.stamp)>pipeline.config.max_camera_time_delta:
+            raise ValueError("Camera annotation is not synchronized with the latest cloud")
+    previous = (pipeline.semantic.copy(), pipeline.confidence.copy(), pipeline.label_stamp.copy()) \
+        if preserve_previous else None
+    # Check all labels before clearing any retained state.
+    names = set(pipeline.labels.values())
+    names.update(d.label for camera,_ in cameras for d in camera.detections
+                 if d.score>=pipeline.config.min_camera_score)
+    if len(names)>pipeline.config.max_labels:
+        raise ValueError("label vocabulary is full")
     evidence = []
     stamps = []
     for camera,weight in cameras:
@@ -60,8 +79,6 @@ def annotate_cameras(pipeline, cameras):
         evidence.append(CameraEvidence(pipeline.semantic.copy(),pipeline.confidence.copy(),
                                        pipeline._visible.copy(),camera.stamp,pipeline.pixel_projection))
         stamps.append(pipeline.label_stamp.copy())
-    if not evidence:
-        return evidence,np.zeros(len(pipeline.cells),np.uint32)
     ids = np.stack([e.semantic for e in evidence])
     confidence = np.stack([e.confidence for e in evidence])
     reliability = np.asarray([weight for _,weight in cameras],np.float32)[:,None]
@@ -70,6 +87,13 @@ def annotate_cameras(pipeline, cameras):
     pipeline.semantic = chosen
     pipeline.confidence = np.max(np.where(agrees,confidence,0.),axis=0)
     pipeline.label_stamp = np.max(np.where(agrees,np.stack(stamps),-np.inf),axis=0)
+    if previous is not None:
+        old_semantic,old_confidence,old_stamp=previous
+        keep=(chosen==0)|(pipeline.label_stamp<old_stamp)
+        pipeline.semantic[keep]=old_semantic[keep]
+        pipeline.confidence[keep]=old_confidence[keep]
+        pipeline.label_stamp[keep]=old_stamp[keep]
+        sources[keep]=0
     pipeline._visible = np.logical_or.reduce([e.visible for e in evidence])
     pipeline._last_camera = max(e.stamp for e in evidence)
     return evidence,sources

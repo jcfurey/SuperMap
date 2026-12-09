@@ -38,10 +38,11 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, PointCloud2
 from std_msgs.msg import Header, String
-from supermap_msgs.msg import CameraAnnotations, RegionArray
+from supermap_msgs.msg import CameraAnnotations, RegionArray, DenseObservation
 import tf2_ros
 
-from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline
+from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline, rigid_transform
+from semantic_mapping.multi_camera import annotate_cameras
 from semantic_mapping.dense_cloud_io import (
     ANNOTATION_FIELDS, AnnotationLimits, annotate_pointcloud_message, camera_labels_from_dict,
     camera_labels_from_msg, check_rectified_camera_info, dumps_json, full_pointcloud_xyz,
@@ -163,7 +164,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         self.tf_listener = None
         self._platform = None
         self.cloud_pub = self.map_pub = self.regions_pub = self.regions_json_pub = None
-        self.cloud_sub = self.annotation_sub = self.manual_annotation_sub = self.info_sub = None
+        self.cloud_sub = self.annotation_sub = self.manual_annotation_sub = self.info_sub = self.observation_sub = None
         self._tf_timer = self._publish_timer = None
         self.add_on_set_parameters_callback(self._on_set_parameters)
         self._diagnostics = diagnostic_updater.Updater(self, period=1.0)
@@ -180,6 +181,8 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             declare(self, item.name, value, description, read_only=item.name not in _RUNTIME_CONFIG,
                     range=value_range, dynamic_typing=isinstance(value, list))
         declare(self, "cloud_topic", "points", "Input PointCloud2 (any frame with TF to world_frame)")
+        declare(self, "observation_topic", "",
+                "Atomic DenseObservation input; when set replaces separate cloud/annotation inputs")
         declare(self, "world_frame", "map", "Fixed frame of the voxel map")
         declare(self, "camera_annotations_topic", "supermap/camera_annotations",
                 "Typed supermap_msgs/CameraAnnotations input; empty disables")
@@ -191,6 +194,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         declare(self, "voxel_map_topic", "supermap/voxel_map", "World-frame voxel map (latched)")
         declare(self, "regions_topic", "supermap/regions", "supermap_msgs/RegionArray (latched)")
         declare(self, "regions_json_topic", "", "Optional JSON region metadata + stats; empty disables")
+        declare(self, "colorize_voxel_map", False, "Append stable semantic RGB to the native voxel-map output")
         declare(self, "publish_voxel_map", True, "Publish the voxel map", read_only=False)
         declare(self, "publish_period_s", 1.0,
                 "Minimum period between voxel-map/region publications (s); 0 publishes on every update",
@@ -294,27 +298,32 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         json_topic = str(self._param("regions_json_topic"))
         self.regions_json_pub = (self.create_lifecycle_publisher(String, json_topic, state_qos)
                                  if json_topic else None)
-        self.cloud_sub = self.create_subscription(PointCloud2, cloud_topic, self._on_cloud, qos_profile_sensor_data,
-                                                  callback_group=self._cloud_group)
-        queue = self._pending_annotations.maxlen
+        observation = str(self._param("observation_topic"))
         annotations = str(self._param("camera_annotations_topic"))
-        self.annotation_sub = (self.create_subscription(CameraAnnotations, annotations, self._on_camera_annotations,
-                                                        min(queue, 64), callback_group=self._annotation_group)
-                               if annotations else None)
         manual = str(self._param("manual_annotations_topic"))
-        self.manual_annotation_sub = (self.create_subscription(String, manual, self._on_annotations, min(queue, 64),
-                                                               callback_group=self._annotation_group)
-                                      if manual else None)
-        info = str(self._param("camera_info_topic"))
-        self.info_sub = (self.create_subscription(CameraInfo, info, self._on_camera_info, qos_profile_sensor_data,
-                                                  callback_group=self._info_group)
-                         if info else None)
+        if observation:
+            self.observation_sub = self.create_subscription(
+                DenseObservation, observation, self._on_observation, QoSProfile(depth=2),
+                callback_group=self._cloud_group)
+        else:
+            self.cloud_sub = self.create_subscription(PointCloud2, cloud_topic, self._on_cloud,
+                                                      qos_profile_sensor_data, callback_group=self._cloud_group)
+            queue = self._pending_annotations.maxlen
+            self.annotation_sub = (self.create_subscription(CameraAnnotations, annotations, self._on_camera_annotations,
+                                                            min(queue, 64), callback_group=self._annotation_group)
+                                   if annotations else None)
+            self.manual_annotation_sub = (self.create_subscription(String, manual, self._on_annotations, min(queue, 64),
+                                                                   callback_group=self._annotation_group)
+                                          if manual else None)
+            info = str(self._param("camera_info_topic"))
+            self.info_sub = (self.create_subscription(CameraInfo, info, self._on_camera_info, qos_profile_sensor_data,
+                                                     callback_group=self._info_group) if info else None)
         self._tf_timer = self.create_timer(0.05, self._retry_tf_queue, callback_group=self._cloud_group)
         self._publish_timer = self.create_timer(0.1, self._on_publish_timer, callback_group=self._publish_group)
         self._entities_ready = True
         self.get_logger().info(
-            f"Full-cloud {config.input_mode} mapping configured; typed annotations on "
-            f"{annotations or '(disabled)'}, manual JSON on {manual or '(disabled)'}; "
+            f"Full-cloud {config.input_mode} mapping configured; atomic observations on {observation or '(disabled)'}; typed annotations on "
+            f"{(annotations if not observation else '') or '(disabled)'}, manual JSON on {(manual if not observation else '') or '(disabled)'}; "
             f"allow_yoloe_labels={config.allow_yoloe_labels}; no models are loaded in the cloud node")
 
     def on_activate(self, state) -> TransitionCallbackReturn:
@@ -336,7 +345,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
     def _teardown(self) -> None:
         self._active = False
         self._entities_ready = False
-        for name in ("cloud_sub", "annotation_sub", "manual_annotation_sub", "info_sub"):
+        for name in ("cloud_sub", "annotation_sub", "manual_annotation_sub", "info_sub", "observation_sub"):
             sub = getattr(self, name)
             if sub is not None:
                 self.destroy_subscription(sub)
@@ -390,6 +399,84 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                                                                 timeout=self._tf_timeout))
 
     # ---------------------------------------------------------------- clouds
+    @staticmethod
+    def _explicit_pose(t):
+        q=np.array([t.rotation.x,t.rotation.y,t.rotation.z,t.rotation.w],dtype=np.float64)
+        p=np.array([t.translation.x,t.translation.y,t.translation.z],dtype=np.float64)
+        if not np.isfinite(q).all() or not np.isfinite(p).all() or abs(np.linalg.norm(q)-1.)>1e-3:
+            raise ValueError("dense observation requires a finite unit-quaternion pose")
+        return rigid_transform(_transform_msg_to_se3(t))
+
+    def _on_observation(self, observation):
+        """Atomic, explicitly registered multi-camera observation.
+
+        The synchronizer owns matching, not the transport arrival order.
+        Validate/decode the complete batch before modifying the map; a
+        geometry-only observation is valid and never erases old labels.
+        """
+        if not self._active or self.pipeline is None:
+            self._stats.add("clouds_dropped_inactive")
+            return
+        started=time.perf_counter()
+        message=observation.cloud
+        with self._pipeline_lock:
+            try:
+                if observation.world_frame!=self.world_frame or not message.header.frame_id:
+                    raise ValueError("dense observation is in a different world frame")
+                stamp=stamp_to_seconds(message.header.stamp)
+                if not math.isfinite(stamp) or stamp<=self.pipeline.stamp:
+                    raise ValueError("duplicate or out-of-order dense observation")
+                if set(ANNOTATION_FIELDS)&{item.name for item in message.fields}:
+                    raise ValueError("incoming cloud already has segmentation fields")
+                transform=self._explicit_pose(observation.world_from_cloud)
+                if len(observation.cameras)!=len(observation.camera_weights) or len(observation.cameras)>8:
+                    raise ValueError("invalid camera batch size")
+                cameras=[]
+                frames=set()
+                for msg,weight in zip(observation.cameras,observation.camera_weights):
+                    if (not msg.has_world_from_camera or msg.world_frame!=self.world_frame
+                        or not msg.header.frame_id or msg.header.frame_id in frames
+                        or msg.camera_info.header!=msg.header
+                        or not math.isfinite(weight) or not 0<weight<=1
+                        or abs(stamp_to_seconds(msg.header.stamp)-stamp)>self.pipeline.config.max_camera_time_delta):
+                        raise ValueError("invalid, duplicate or stale camera in dense observation")
+                    frames.add(msg.header.frame_id)
+                    self._check_capture(msg.header.frame_id,stamp_to_seconds(msg.header.stamp),msg.source)
+                    if 4*sum(len(d.mask_runs) for d in msg.detections)>self._max_annotation_bytes:
+                        raise ValueError("camera annotation exceeds byte limit")
+                    camera=camera_labels_from_msg(msg,T_world_from_camera=self._explicit_pose(msg.world_from_camera),
+                                                 allow_yoloe=self.pipeline.config.allow_yoloe_labels,
+                                                 limits=self._limits)
+                    if self._platform.enabled:
+                        platform=self._platform.mask(self.tf_buffer,msg.header.frame_id,
+                                                     Time.from_msg(msg.header.stamp),camera.intrinsics,
+                                                     timeout=self._tf_timeout)
+                        camera.detections,dropped=exclude_platform(camera.detections,platform,self._platform.max_overlap)
+                        self._stats.add("platform_detections",dropped)
+                    cameras.append((camera,weight))
+                names=set(self.pipeline.labels.values())
+                names.update(d.label for camera,_ in cameras for d in camera.detections
+                             if d.score>=self.pipeline.config.min_camera_score)
+                if len(names)>self.pipeline.config.max_labels:
+                    raise ValueError("label vocabulary full")
+                self.pipeline.update(full_pointcloud_xyz(message),stamp,transform,return_result=False)
+                annotate_cameras(self.pipeline,cameras,preserve_previous=True)
+                result=self.pipeline.result()
+            except Exception as exc:  # malformed input or capacity must not kill the executor
+                self._stats.add("clouds_rejected")
+                self.get_logger().warning(f"Dense observation rejected: {exc}",throttle_duration_sec=_THROTTLE)
+                return
+            self._stats.add("clouds_processed")
+            self._stats.add("annotations_received",len(cameras))
+            self._stats.add("annotations_applied",len(cameras))
+            self._stats.set("last_dirty_voxels",self.pipeline.last_segmentation["dirty_voxels"])
+            self._last_cloud=message
+            self._last_annotation_model=",".join(sorted({msg.model for msg in observation.cameras}))
+            self._last_processing_seconds=time.perf_counter()-started
+            self._stats.set("processing_seconds",self._last_processing_seconds)
+            self._publish_cloud(result,message)
+            self._mark_dirty(result,message)
+
     def _on_cloud(self, message):
         if not self._active or self.pipeline is None:
             self._stats.add("clouds_dropped_inactive")
@@ -685,7 +772,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                 self._publish_cloud(result, last_cloud)
             header = Header(stamp=last_cloud.header.stamp, frame_id=self.world_frame)
             if bool(self._param("publish_voxel_map")) and self.map_pub is not None:
-                self.map_pub.publish(voxel_map_message(result, header))
+                self.map_pub.publish(voxel_map_message(result, header,colorize=bool(self._param("colorize_voxel_map"))))
             if self.regions_pub is not None:
                 self.regions_pub.publish(region_array_msg(result, header))
             if self.regions_json_pub is not None:

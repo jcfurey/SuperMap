@@ -19,7 +19,7 @@ from launch_ros.substitutions import FindPackageShare
 
 # Launch argument -> node parameter, passed only when the argument is non-empty
 # so an unset argument never shadows the YAML.
-OPTIONAL_PARAMETERS = ("cloud_topic", "world_frame", "input_mode", "camera_annotations_topic",
+OPTIONAL_PARAMETERS = ("observation_topic", "cloud_topic", "world_frame", "input_mode", "camera_annotations_topic",
                        "manual_annotations_topic")
 
 
@@ -64,6 +64,7 @@ def generate_launch_description() -> LaunchDescription:
             "config", default_value=PathJoinSubstitution([share, "config", "dense_cloud.yaml"]),
             description="Parameter YAML (keyed /** so it applies under any namespace)."),
         DeclareLaunchArgument("log_level", default_value="info", description="Node log level."),
+        DeclareLaunchArgument("observation_topic", default_value="", description="Atomic matched DenseObservation input"),
         DeclareLaunchArgument("cloud_topic", default_value="", description="Override cloud_topic (empty: YAML)."),
         DeclareLaunchArgument("world_frame", default_value="", description="Override world_frame (empty: YAML)."),
         DeclareLaunchArgument("input_mode", default_value="", description="Override input_mode: snapshot | scan."),
