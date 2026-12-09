@@ -38,11 +38,12 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, PointCloud2
 from std_msgs.msg import Header, String
-from supermap_msgs.msg import CameraAnnotations, RegionArray, DenseObservation
+from supermap_msgs.msg import CameraAnnotations, RegionArray, DenseObservation, PoseGraphCorrection
 import tf2_ros
 
 from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline, rigid_transform
 from semantic_mapping.multi_camera import annotate_cameras
+from semantic_mapping.pose_graph import CorrectionField, CaptureRegistry, CaptureNotPlaced, explicit_transform, matched_transform
 from semantic_mapping.dense_cloud_io import (
     ANNOTATION_FIELDS, AnnotationLimits, annotate_pointcloud_message, camera_labels_from_dict,
     camera_labels_from_msg, check_rectified_camera_info, dumps_json, full_pointcloud_xyz,
@@ -166,6 +167,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         self.cloud_pub = self.map_pub = self.regions_pub = self.regions_json_pub = None
         self.cloud_sub = self.annotation_sub = self.manual_annotation_sub = self.info_sub = self.observation_sub = None
         self._tf_timer = self._publish_timer = None
+        self.correction_sub = None
         self.add_on_set_parameters_callback(self._on_set_parameters)
         self._diagnostics = diagnostic_updater.Updater(self, period=1.0)
         self._diagnostics.setHardwareID(self.get_fully_qualified_name())
@@ -184,6 +186,12 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         declare(self, "observation_topic", "",
                 "Atomic DenseObservation input; when set replaces separate cloud/annotation inputs")
         declare(self, "world_frame", "map", "Fixed frame of the voxel map")
+        declare(self, "pose_correction_topic", "",
+                "Optional keyframe correction field; requires atomic scan observations in map frame")
+        declare(self, "pose_correction_translation_tol", .03,
+                "Coalesce sub-voxel corrections until this translation change (m)", range=(0., 1.))
+        declare(self, "pose_correction_rotation_tol", .0005,
+                "Coalesce small correction rotations (matrix norm)", range=(0., .1))
         declare(self, "camera_annotations_topic", "supermap/camera_annotations",
                 "Typed supermap_msgs/CameraAnnotations input; empty disables")
         declare(self, "manual_annotations_topic", "",
@@ -276,6 +284,12 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         self._tf_timeout = Duration(seconds=float(self._param("tf_timeout_s")))
         self._tf_max_wait = float(self._param("tf_max_wait_s"))
         self.pipeline = DenseCloudPipeline(config)
+        self._correction_topic = str(self._param("pose_correction_topic"))
+        if self._correction_topic and (config.input_mode != "scan" or not self._param("observation_topic")):
+            raise ValueError("pose graph corrections require atomic scan mode")
+        self._correction_field = None
+        self._capture_registry = CaptureRegistry()
+        self._applied_revision = 0
         self._pending_annotations = deque(maxlen=int(self._param("camera_annotation_queue_size")))
         self._tf_waiting = deque(maxlen=int(self._param("tf_queue_size")))
         # A dedicated listener thread keeps TF current while clouds are segmented.
@@ -318,6 +332,10 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             info = str(self._param("camera_info_topic"))
             self.info_sub = (self.create_subscription(CameraInfo, info, self._on_camera_info, qos_profile_sensor_data,
                                                      callback_group=self._info_group) if info else None)
+        if self._correction_topic:
+            self.correction_sub = self.create_subscription(
+                PoseGraphCorrection, self._correction_topic, self._on_pose_correction, state_qos,
+                callback_group=self._cloud_group)
         self._tf_timer = self.create_timer(0.05, self._retry_tf_queue, callback_group=self._cloud_group)
         self._publish_timer = self.create_timer(0.1, self._on_publish_timer, callback_group=self._publish_group)
         self._entities_ready = True
@@ -345,7 +363,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
     def _teardown(self) -> None:
         self._active = False
         self._entities_ready = False
-        for name in ("cloud_sub", "annotation_sub", "manual_annotation_sub", "info_sub", "observation_sub"):
+        for name in ("cloud_sub", "annotation_sub", "manual_annotation_sub", "info_sub", "observation_sub", "correction_sub"):
             sub = getattr(self, name)
             if sub is not None:
                 self.destroy_subscription(sub)
@@ -407,6 +425,37 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             raise ValueError("dense observation requires a finite unit-quaternion pose")
         return rigid_transform(_transform_msg_to_se3(t))
 
+    def _on_pose_correction(self, msg):
+        if not self._active or self.pipeline is None:
+            return
+        try:
+            field = CorrectionField.from_msg(msg)
+            if field.world_frame != self.world_frame:
+                raise ValueError("pose graph world frame mismatch")
+            with self._pipeline_lock:
+                if self._correction_field is None or field.revision > self._correction_field.revision:
+                    self._correction_field = field
+                    self._stats.set("pose_graph_revision", field.revision)
+        except Exception as exc:
+            self.get_logger().warning(f"Pose graph correction rejected: {exc}", throttle_duration_sec=_THROTTLE)
+
+    def _apply_pose_corrections(self):
+        """Caller holds pipeline lock. At most one correction rebuild per dense update."""
+        field = self._correction_field
+        if field is None or field.revision <= self._applied_revision:
+            return
+        delta, replacements = self._capture_registry.plan(
+            field, self.pipeline.used_captures(),
+            translation_tol=float(self._param("pose_correction_translation_tol")),
+            rotation_tol=float(self._param("pose_correction_rotation_tol")))
+        if self.pipeline.apply_pose_corrections(delta):
+            self._stats.add("pose_graph_rebuilds")
+            self._stats.add("pose_graph_corrected_captures", len(delta))
+            if self._last_cloud is not None:
+                self._mark_dirty(self.pipeline.result(), self._last_cloud)
+        self._capture_registry.commit(replacements, self.pipeline.used_captures())
+        self._applied_revision = field.revision
+
     def _on_observation(self, observation):
         """Atomic, explicitly registered multi-camera observation.
 
@@ -429,6 +478,14 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                 if set(ANNOTATION_FIELDS)&{item.name for item in message.fields}:
                     raise ValueError("incoming cloud already has segmentation fields")
                 transform=self._explicit_pose(observation.world_from_cloud)
+                correction = np.eye(4)
+                capture = None
+                if self._correction_topic:
+                    session, applied, correction = matched_transform(
+                        self._correction_field, stamp, observation.odometry_frame,
+                        explicit_transform(observation.world_from_odometry))
+                    transform = correction @ transform
+                    capture = (stamp, session, applied)
                 if len(observation.cameras)!=len(observation.camera_weights) or len(observation.cameras)>8:
                     raise ValueError("invalid camera batch size")
                 cameras=[]
@@ -444,7 +501,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                     self._check_capture(msg.header.frame_id,stamp_to_seconds(msg.header.stamp),msg.source)
                     if 4*sum(len(d.mask_runs) for d in msg.detections)>self._max_annotation_bytes:
                         raise ValueError("camera annotation exceeds byte limit")
-                    camera=camera_labels_from_msg(msg,T_world_from_camera=self._explicit_pose(msg.world_from_camera),
+                    camera=camera_labels_from_msg(msg,T_world_from_camera=correction @ self._explicit_pose(msg.world_from_camera),
                                                  allow_yoloe=self.pipeline.config.allow_yoloe_labels,
                                                  limits=self._limits)
                     if self._platform.enabled:
@@ -459,9 +516,17 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                              if d.score>=self.pipeline.config.min_camera_score)
                 if len(names)>self.pipeline.config.max_labels:
                     raise ValueError("label vocabulary full")
-                self.pipeline.update(full_pointcloud_xyz(message),stamp,transform,return_result=False)
+                self._apply_pose_corrections()
+                capture_id = self._capture_registry.register(*capture) if capture is not None else -1
+                self.pipeline.update(full_pointcloud_xyz(message),stamp,transform,return_result=False,
+                                     capture_id=capture_id)
+                self._capture_registry.commit({}, self.pipeline.used_captures())
                 annotate_cameras(self.pipeline,cameras,preserve_previous=True)
                 result=self.pipeline.result()
+            except CaptureNotPlaced as exc:
+                self._stats.add("clouds_waiting_for_pose_graph")
+                self.get_logger().warning(str(exc), throttle_duration_sec=_THROTTLE)
+                return
             except Exception as exc:  # malformed input or capacity must not kill the executor
                 self._stats.add("clouds_rejected")
                 self.get_logger().warning(f"Dense observation rejected: {exc}",throttle_duration_sec=_THROTTLE)
@@ -756,6 +821,14 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         if not self._active:
             return
         if time.monotonic()-self._last_publish >= float(self._param("publish_period_s")):
+            if self._pipeline_lock.acquire(blocking=False):
+                try:
+                    if self.pipeline is not None:
+                        self._apply_pose_corrections()
+                except Exception as exc:
+                    self.get_logger().warning(f"Pose correction rebuild failed: {exc}", throttle_duration_sec=_THROTTLE)
+                finally:
+                    self._pipeline_lock.release()
             self._publish_state()
 
     def _publish_state(self):

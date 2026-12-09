@@ -210,9 +210,14 @@ def record_trajectory_sample(
         status_changed = last_status != instance.status.value
         if not moved and not status_changed:
             return
+    if len(instance.trajectory_capture) != len(instance.trajectory):
+        instance.trajectory_capture = [-1] * len(instance.trajectory)
     instance.trajectory.append(sample)
+    instance.trajectory_capture.append(instance.box_capture)
     if len(instance.trajectory) > max_length:
-        del instance.trajectory[: len(instance.trajectory) - max_length]
+        excess = len(instance.trajectory) - max_length
+        del instance.trajectory[:excess]
+        del instance.trajectory_capture[:excess]
 
 
 def build_scene_graph(

@@ -326,3 +326,29 @@ def test_matched_dense_observations_preserve_labels_and_use_explicit_pose(make_d
     next_cloud=cloud([[0.,0.,2.],[1.,0.,2.]],stamp=2.,frame="lidar")
     node._on_observation(DenseObservation(cloud=next_cloud,world_frame="map",world_from_cloud=pose))
     np.testing.assert_array_equal(node.pipeline.semantic,[1,0])
+
+
+def test_atomic_scan_pose_graph_revision_moves_history_and_new_scan(make_dense_node):
+    from geometry_msgs.msg import Transform
+    from supermap_msgs.msg import DenseObservation
+    from .test_external_object_observation import correction_message
+    node = make_dense_node("-p", "observation_topic:=/external", "-p", "pose_correction_topic:=/corrections")
+    identity = Transform()
+    identity.rotation.w = 1.
+    node._on_pose_correction(correction_message(1, [0., 0.]))
+    for t, x in ((1., 1.), (2., 3.)):
+        node._on_observation(DenseObservation(cloud=cloud([[x, 0., 1.]], t),
+            world_frame="map", world_from_cloud=identity, odometry_frame="odom",
+            world_from_odometry=identity))
+    np.testing.assert_allclose(node.pipeline.points[:, 0], [1., 3.])
+    node._on_pose_correction(correction_message(2, [4., 5.]))
+    with node._pipeline_lock:
+        node._apply_pose_corrections()
+    np.testing.assert_allclose(node.pipeline.points[:, 0], [5., 8.])
+    assert count(node, "pose_graph_rebuilds") == 1
+    node._on_pose_correction(correction_message(1, [0., 0.]))
+    node._on_observation(DenseObservation(cloud=cloud([[5., 0., 1.]], 3.),
+        world_frame="map", world_from_cloud=identity, odometry_frame="odom",
+        world_from_odometry=identity))
+    np.testing.assert_allclose(node.pipeline.points[:, 0], [5., 8., 10.])
+    assert count(node, "pose_graph_rebuilds") == 1

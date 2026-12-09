@@ -66,14 +66,19 @@ from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2
 from sensor_msgs_py import point_cloud2 as pc2
 from std_msgs.msg import ColorRGBA, Header, String
 from supermap_msgs.action import GroundInstruction
-from supermap_msgs.msg import CameraAnnotations
+from supermap_msgs.msg import CameraAnnotations, ObjectObservation, PoseGraphCorrection
 from supermap_msgs.srv import LoadMap, SaveMap
 from vision_msgs.msg import Detection3D, Detection3DArray, ObjectHypothesisWithPose
 from visualization_msgs.msg import Marker, MarkerArray
 
 from semantic_mapping.detectors import build_detector
+from semantic_mapping.dense_cloud import rigid_transform
+from semantic_mapping.dense_cloud_io import (
+    AnnotationLimits, camera_labels_from_msg, decode_mask_runs, _transform_msg_to_se3,
+)
 from semantic_mapping.geometry_utils import invert_se3, occlusion_grid_for, rasterize_depth, transform_points
 from semantic_mapping.pipeline import FrameResult, PipelineConfig, SemanticMappingPipeline
+from semantic_mapping.pose_graph import CorrectionField, CaptureRegistry, CaptureNotPlaced, explicit_transform, matched_transform
 from semantic_mapping.platform_mask import exclude_platform
 from semantic_mapping.runtime import advance_schedule as _advance_schedule, rate_due as _rate_due
 from semantic_mapping.ros_msgs import (
@@ -397,6 +402,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
           "Images are rectified (image_proc image_rect): project with CameraInfo P and ignore D. "
           "false: images are raw and CameraInfo D must be zero; K is used.")
 
+        d("external_observation_topic", "", "Atomic capture-matched object observations; bypass local detector and sync.")
+        d("external_associations_topic", "", "Optional JSON record of camera-to-global object associations.")
+        d("pose_correction_topic", "", "Optional correction field for capture-provenance object observations.")
         d("obj_points_topic", "obj_points", "Label-coloured object points (latched).")
         d("obj_boxes_topic", "obj_boxes", "RViz MarkerArray of object boxes and labels (latched).")
         d("objects_topic", "objects", "vision_msgs/Detection3DArray of mapped objects (latched).")
@@ -604,22 +612,30 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self.depth_scale = float(self._param("depth_scale"))
         self._apply_tunables({name: self._param(name) for name in _TUNABLE})
 
+        self._external_observation_topic = self._param_str("external_observation_topic")
+        self._correction_topic = self._param_str("pose_correction_topic")
+        if self._correction_topic and not self._external_observation_topic:
+            raise ValueError("pose graph correction requires external object observations")
+        self._correction_field = None
+        self._capture_registry = CaptureRegistry()
+        self._pose_graph_rebuilds = 0
+        self._pose_graph_corrected_captures = 0
         detector_name = self._param_str("detector", "offline")
-        self.prompts = self._load_prompts(self._param_str("prompts_file", "config/prompts.yaml"),
-                                          required=detector_name != "offline")
-        if detector_name != "offline" and not self.prompts:
+        self.prompts = ([] if self._external_observation_topic else self._load_prompts(
+            self._param_str("prompts_file", "config/prompts.yaml"), required=detector_name != "offline"))
+        if not self._external_observation_topic and detector_name != "offline" and not self.prompts:
             raise ValueError(f"detector '{detector_name}' needs a non-empty prompt vocabulary (prompts_file)")
-        self._dense_annotation_model = self._configure_dense_annotations()
+        self._dense_annotation_model = None if self._external_observation_topic else self._configure_dense_annotations()
 
         self.pipeline = SemanticMappingPipeline(self._build_pipeline_config())
-        self.detector = build_detector(detector_name, **self._detector_kwargs())
+        self.detector = None if self._external_observation_topic else build_detector(detector_name, **self._detector_kwargs())
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         # The robot's own body in the image (hood, blade, sensor mounts) is
         # neither an object nor a view of what lies behind it.
-        self._platform = PlatformMaskSource(self)
-        self._platform_max_overlap = self._platform.max_overlap
+        self._platform = None if self._external_observation_topic else PlatformMaskSource(self)
+        self._platform_max_overlap = self._platform.max_overlap if self._platform else .5
 
         self._scan_history = _ScanRing(int(self._param("pointcloud_accumulate_scans")))
         self._splat_radius_m = float(self._param("pointcloud_splat_radius_m"))
@@ -698,12 +714,13 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 post_callback=self._on_time_jump)
         self._setup_diagnostics()
 
-        self._detector_thread = threading.Thread(
-            target=self._detector_loop, args=(self._stop_event, self._detection_jobs, self._detection_results),
-            name="detector", daemon=True)
+        if not self._external_observation_topic:
+            self._detector_thread = threading.Thread(
+                target=self._detector_loop, args=(self._stop_event, self._detection_jobs, self._detection_results),
+                name="detector", daemon=True)
+            self._detector_thread.start()
         self._grounding_thread = threading.Thread(
             target=self._grounding_loop, args=(self._stop_event, self._grounding_jobs), name="grounding", daemon=True)
-        self._detector_thread.start()
         self._grounding_thread.start()
         self._configured = True
 
@@ -875,30 +892,46 @@ class SemanticMappingNode(AutostartLifecycleNode):
     def _setup_io(self) -> None:
         qos = self._sensor_qos()
         group = self._sensor_group
-        rgb_type = CompressedImage if bool(self._param("rgb_compressed")) else Image
-        rgb_sub = Subscriber(self, rgb_type, self._param_str("rgb_topic"), qos_profile=qos, callback_group=group)
-        info_sub = Subscriber(self, CameraInfo, self._param_str("camera_info_topic"), qos_profile=qos,
-                              callback_group=group)
-        if self.depth_from_image:
-            depth_sub = Subscriber(self, Image, self._param_str("depth_topic"), qos_profile=qos,
-                                   callback_group=group)
+        if self._external_observation_topic:
+            self._sensor_subscribers = []
+            self._sync = None
+            self._subscriptions_owned.append(self.create_subscription(
+                ObjectObservation, self._external_observation_topic, self._on_external_observation,
+                QoSProfile(depth=2), callback_group=group))
+            self.get_logger().info("External capture-matched object observations; local detector disabled")
         else:
-            depth_sub = Subscriber(self, PointCloud2, self._param_str("pointcloud_topic"), qos_profile=qos,
-                                   callback_group=group)
-        self._sensor_subscribers = [rgb_sub, info_sub, depth_sub]
-        if bool(self._param("sync_odometry")):
-            self._sensor_subscribers.append(Subscriber(
-                self, Odometry, self._param_str("odometry_topic"), qos_profile=qos, callback_group=group))
-        else:
-            self.get_logger().info("Odometry synchronization disabled; camera poses still come from TF")
-        self._subscriptions_owned.extend(s.sub for s in self._sensor_subscribers)
+            rgb_type = CompressedImage if bool(self._param("rgb_compressed")) else Image
+            rgb_sub = Subscriber(self, rgb_type, self._param_str("rgb_topic"), qos_profile=qos, callback_group=group)
+            info_sub = Subscriber(self, CameraInfo, self._param_str("camera_info_topic"), qos_profile=qos,
+                                  callback_group=group)
+            if self.depth_from_image:
+                depth_sub = Subscriber(self, Image, self._param_str("depth_topic"), qos_profile=qos,
+                                       callback_group=group)
+            else:
+                depth_sub = Subscriber(self, PointCloud2, self._param_str("pointcloud_topic"), qos_profile=qos,
+                                       callback_group=group)
+            self._sensor_subscribers = [rgb_sub, info_sub, depth_sub]
+            if bool(self._param("sync_odometry")):
+                self._sensor_subscribers.append(Subscriber(
+                    self, Odometry, self._param_str("odometry_topic"), qos_profile=qos, callback_group=group))
+            else:
+                self.get_logger().info("Odometry synchronization disabled; camera poses still come from TF")
+            self._subscriptions_owned.extend(s.sub for s in self._sensor_subscribers)
 
-        self._sync = ApproximateTimeSynchronizer(
-            self._sensor_subscribers,
-            queue_size=int(self._param("sync_queue_size")),
-            slop=float(self._param("sync_slop_sec")),
-        )
-        self._sync.registerCallback(self._on_synced_frame)
+            self._sync = ApproximateTimeSynchronizer(
+                self._sensor_subscribers,
+                queue_size=int(self._param("sync_queue_size")),
+                slop=float(self._param("sync_slop_sec")),
+            )
+            self._sync.registerCallback(self._on_synced_frame)
+
+        if self._correction_topic:
+            self._subscriptions_owned.append(self.create_subscription(
+                PoseGraphCorrection, self._correction_topic, self._on_pose_correction,
+                _MAP_QOS, callback_group=group))
+        self._external_associations_pub = (
+            self._publisher(String, "external_associations_topic", 10)
+            if self._external_observation_topic and self._param_str("external_associations_topic") else None)
 
         self.obj_points_pub = self._publisher(PointCloud2, "obj_points_topic", _MAP_QOS)
         self.obj_boxes_pub = self._publisher(MarkerArray, "obj_boxes_topic", _MAP_QOS)
@@ -978,6 +1011,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
         stat.add("grounding_outstanding", str(self._grounding_outstanding))
         pipeline = getattr(self, "pipeline", None)
         stat.add("instances", str(len(pipeline.object_map.objects) if pipeline is not None else 0))
+        if self._correction_topic:
+            stat.add("pose_graph_revision", str(self._correction_field.revision if self._correction_field else 0))
+            stat.add("pose_graph_rebuilds", str(self._pose_graph_rebuilds))
+            stat.add("pose_graph_corrected_captures", str(self._pose_graph_corrected_captures))
         if pipeline is not None and (pipeline.object_map.size_limits or any(pipeline.object_map.stats.values())):
             for key, value in pipeline.object_map.stats.items():
                 stat.add(key, str(value))
@@ -1011,12 +1048,17 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._tf_waiting.clear()
         self._scan_history.clear()
         self._last_input_stamp = self._last_detector_stamp = self._last_publish_stamp = -float("inf")
+        self._last_external_cloud_stamp = -float("inf")
+        self._last_capture_session = None
 
     def _restart_clock_epoch(self) -> None:
         """Time went backwards: forget queued input and let the pipeline accept the new
         epoch, rebasing the map's stamps the same way it does after a map load. Caller holds the lock."""
         self._reset_input_state()
         self.pipeline.begin_new_epoch()
+        self.pipeline.clear_pose_provenance()
+        self._capture_registry = CaptureRegistry()
+        self._correction_field = None
 
     def _on_time_jump(self, jump) -> None:
         """Clock moved backwards (e.g. ``ros2 bag play --loop``): restart input bookkeeping (C8)."""
@@ -1040,6 +1082,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
     def _load_map(self, path: str) -> str:
         with self._lock:
             header = self.pipeline.load(path)
+            self.pipeline.clear_pose_provenance()
+            self._capture_registry = CaptureRegistry()
             self._last_result = None  # the next frame re-derives the graph from the restored map
             self._reset_input_state()
             self._published_marker_ids = set()
@@ -1410,6 +1454,150 @@ class SemanticMappingNode(AutostartLifecycleNode):
         return result
 
     # ---------------------------------------------------------------- callback
+    @staticmethod
+    def _external_pose(transform) -> np.ndarray:
+        q = np.array([transform.rotation.x, transform.rotation.y,
+                      transform.rotation.z, transform.rotation.w])
+        p = np.array([transform.translation.x, transform.translation.y, transform.translation.z])
+        if not np.isfinite(q).all() or not np.isfinite(p).all() or abs(np.linalg.norm(q)-1.) > 1e-3:
+            raise ValueError("external observation requires an explicit finite unit quaternion")
+        return rigid_transform(_transform_msg_to_se3(transform))
+
+    def _on_pose_correction(self, msg: PoseGraphCorrection) -> None:
+        """Correct already-fused geometry, boxes and history under the normal map lock."""
+        with self._lock:
+            if not self._active:
+                return
+            try:
+                field = CorrectionField.from_msg(msg)
+                if field.world_frame != self.world_frame:
+                    raise ValueError("pose graph world frame mismatch")
+                if self._correction_field is not None and field.revision <= self._correction_field.revision:
+                    return
+                delta, replacements = self._capture_registry.plan(
+                    field, self.pipeline.used_captures(), translation_tol=.005, rotation_tol=.0001)
+                changed = self.pipeline.apply_pose_corrections(delta)
+                self._capture_registry.commit(replacements, self.pipeline.used_captures())
+                self._correction_field = field
+                if changed:
+                    self._pose_graph_rebuilds += 1
+                    self._pose_graph_corrected_captures += len(delta)
+                    if self._last_result is not None:
+                        self._last_result.scene_graph = self.pipeline.build_graph()
+                        self._cloud_signature = None
+                        self._publish_result(self._last_result, msg.header)
+            except Exception as exc:
+                self._count_failure("pose graph correction", exc)
+
+    def _on_external_observation(self, msg: ObjectObservation) -> None:
+        """Reuse direct, capture-matched masks and real LiDAR returns without local inference."""
+        with self._lock:
+            if not self._active:
+                return
+            try:
+                ann = msg.camera
+                if (not ann.header.frame_id or not msg.cloud.header.frame_id
+                        or msg.world_frame != self.world_frame or ann.world_frame != self.world_frame
+                        or not ann.has_world_from_camera or ann.header != ann.camera_info.header
+                        or ann.header != msg.image.header):
+                    raise ValueError("external observation frame/calibration mismatch")
+                stamp = _stamp_to_seconds(ann.header.stamp)
+                cloud_stamp = _stamp_to_seconds(msg.cloud.header.stamp)
+                if abs(stamp - cloud_stamp) > .18:
+                    raise ValueError("external image and cloud capture times differ by more than 180 ms")
+                weight = float(msg.camera_weight)
+                if not math.isfinite(weight) or not 0 < weight <= 1:
+                    raise ValueError("camera_weight must be finite in (0, 1]")
+                if stamp <= self._last_input_stamp or cloud_stamp <= self._last_external_cloud_stamp:
+                    self._count("out_of_order")
+                    return
+                world_from_cloud = self._external_pose(msg.world_from_cloud)
+                world_from_camera = self._external_pose(ann.world_from_camera)
+                capture = None
+                if self._correction_topic:
+                    session, applied, delta = matched_transform(
+                        self._correction_field, cloud_stamp, msg.odometry_frame,
+                        explicit_transform(msg.world_from_odometry))
+                    world_from_cloud = delta @ world_from_cloud
+                    world_from_camera = delta @ world_from_camera
+                    capture = (cloud_stamp, session, applied)
+                limits = AnnotationLimits(max_total_mask_pixels=64 * 1024 * 1024)
+                camera = camera_labels_from_msg(ann, T_world_from_camera=world_from_camera,
+                                                allow_yoloe=True, limits=limits)
+                intr = camera.intrinsics
+                points = transform_points(invert_se3(world_from_camera) @ world_from_cloud,
+                                          pointcloud_to_xyz(msg.cloud))
+                depth = rasterize_depth(points, intr.K, intr.width, intr.height,
+                                        splat_radius_m=self._splat_radius_m, splat_max_px=self._splat_max_px,
+                                        occlusion_gap_m=self._occlusion_gap_m,
+                                        occlusion_grid_px=self._occlusion_grid_px)
+                platform = None
+                detections = camera.detections
+                if len(msg.camera_track_ids):
+                    if len(msg.camera_track_ids) != len(detections):
+                        raise ValueError("camera_track_ids must align with masks")
+                    ids = [int(i) for i in msg.camera_track_ids if i >= 0]
+                    if len(set(ids)) != len(ids):
+                        raise ValueError("duplicate source-camera track ID")
+                    for detection, track_id in zip(detections, msg.camera_track_ids):
+                        detection.track_id = int(track_id) if track_id >= 0 else None
+                if len(msg.platform_mask_runs):
+                    platform = decode_mask_runs(msg.platform_mask_runs, intr.width * intr.height, limits).reshape(
+                        intr.height, intr.width)
+                    depth[platform] = 0.
+                    detections, _ = exclude_platform(detections, platform, self._platform_max_overlap)
+                for detection in detections:
+                    detection.score *= weight
+                rgb = self._decode_rgb(msg.image, intr) if msg.appearance_allowed else None
+                observation = Observation(stamp=stamp, pose=StampedPose(stamp, world_from_camera),
+                                          intrinsics=intr, frame_id=self._next_frame_id, rgb=rgb, depth=depth,
+                                          detections=detections, detections_evaluated=msg.detections_evaluated,
+                                          camera_id=ann.header.frame_id)
+            except CaptureNotPlaced as exc:
+                self.get_logger().warning(str(exc), throttle_duration_sec=5.)
+                return
+            except Exception as exc:
+                self._count("invalid_input")
+                self._count_failure("external observation validation", exc)
+                return
+            try:
+                if capture is not None:
+                    # A placed new odometry session can re-identify globally
+                    # by corrected 3D geometry, but its pixels do not continue
+                    # an earlier session's Kalman/source tracklets.
+                    if self._last_capture_session is not None and capture[1] != self._last_capture_session:
+                        self.pipeline._camera_tracks.clear()
+                        self.pipeline._source_tracks.clear()
+                    self._last_capture_session = capture[1]
+                    observation.capture_id = self._capture_registry.register(*capture)
+                self._last_input_stamp = stamp
+                self._last_external_cloud_stamp = cloud_stamp
+                self._next_frame_id += 1
+                if msg.detections_evaluated:
+                    self._tick("detector")
+                    with self._stats_lock:
+                        self._stats["detections"] += 1
+                result = self._process_and_publish(observation, ann.header)
+                self._capture_registry.commit({}, self.pipeline.used_captures())
+                self._publish_annotated_image(observation, result, ann.header, platform)
+                self._publish_semantic_image(observation, result, ann.header)
+                if self._external_associations_pub is not None:
+                    self._external_associations_pub.publish(String(data=json.dumps({
+                        "stamp": stamp, "camera": ann.header.frame_id,
+                        "cloud_stamp": _stamp_to_seconds(msg.cloud.header.stamp),
+                        "camera_tracks": len(self.pipeline._camera_tracks),
+                        "instances": len(result.objects),
+                        "pose_graph_revision": self._correction_field.revision if self._correction_field else 0,
+                        "pose_graph_rebuilds": self._pose_graph_rebuilds,
+                        "pose_graph_corrected_captures": self._pose_graph_corrected_captures,
+                        "detections": [{"label": d.label, "id": i, "score": float(d.score), "source_track": d.track_id,
+                                        "points": len(self.pipeline.object_map.objects[i].points_world)
+                                        if i in self.pipeline.object_map.objects else 0}
+                                       for d, i in zip(detections, result.detection_instance_ids)],
+                    })))
+            except Exception as exc:
+                self._count_failure("external observation fusion", exc)
+
     def _on_synced_frame(self, rgb_msg, info_msg: CameraInfo, depth_msg, odom_msg: Odometry | None = None) -> None:
         # odom_msg's own pose fields are not read directly: a well-behaved
         # SLAM backbone also broadcasts the same pose as a dynamic TF

@@ -315,14 +315,30 @@ class ObjectMap:
             instance.existence_log_odds = min(
                 instance.existence_log_odds + self.existence_hit_gain * float(score), self.existence_max_log_odds)
 
+    capture_id = -1
+
+    @staticmethod
+    def _captures(instance: ObjectInstance) -> np.ndarray:
+        n = len(instance.points_world)
+        return (instance.point_capture if len(instance.point_capture) == n
+                else np.full(n, -1, dtype=np.int64))
+
+    @staticmethod
+    def _trajectory_captures(instance: ObjectInstance) -> list[int]:
+        return (instance.trajectory_capture if len(instance.trajectory_capture) == len(instance.trajectory)
+                else [-1] * len(instance.trajectory))
+
     def _subset_points(self, instance: ObjectInstance, keep: np.ndarray) -> None:
         if self.tracks_support:
             instance.point_support = self._support(instance)[keep]
+        instance.point_capture = self._captures(instance)[keep]
         instance.points_world = instance.points_world[keep]
         instance.point_log_odds = instance.point_log_odds[keep]
         instance.point_membership = instance.point_membership[keep]
         if instance.points_world.shape[0] > 0:
             instance.bbox3d = self._instance_bbox(instance)
+            instance.box_corners = None
+            instance.box_capture = int(instance.point_capture.max(initial=-1))
 
     def _fuse_points(self, instance: ObjectInstance, new_points_world: np.ndarray) -> None:
         """Union new points into the instance, keeping per-point arrays aligned.
@@ -338,6 +354,8 @@ class ObjectMap:
         n_new = new_points_world.shape[0]
         if self.tracks_support:
             instance.point_support = np.concatenate([self._support(instance), np.ones(n_new)])
+        instance.point_capture = np.concatenate([self._captures(instance),
+                                                 np.full(n_new, self.capture_id, np.int64)])
         instance.points_world = np.concatenate([instance.points_world, new_points_world], axis=0)
         instance.point_log_odds = np.concatenate([instance.point_log_odds, np.zeros(n_new)])
         instance.point_membership = np.concatenate([instance.point_membership, np.zeros(n_new)])
@@ -578,6 +596,8 @@ class ObjectMap:
             instance_id=instance_id,
             label_belief=sf.new_belief(label, score),
             points_world=fused_points,
+            point_capture=np.full(n, self.capture_id, np.int64),
+            box_capture=self.capture_id if n else -1,
             point_log_odds=np.zeros(n, dtype=np.float64),
             point_membership=np.zeros(n, dtype=np.float64),
             point_support=np.ones(n) if self.tracks_support else np.zeros(0),
@@ -653,6 +673,7 @@ class ObjectMap:
             # in its current volume. Missing depth must not erase the last
             # supported geometry, and identity/semantic evidence stay intact.
             instance.points_world = np.zeros((0, 3), dtype=np.float64)
+            instance.point_capture = np.zeros(0, dtype=np.int64)
             instance.point_log_odds = np.zeros(0)
             instance.point_membership = np.zeros(0)
             instance.point_support = np.zeros(0)
@@ -696,6 +717,7 @@ class ObjectMap:
         """
         if relocated or instance.points_world.shape[0] == 0:
             instance.points_world = np.zeros((0, 3), dtype=np.float64)
+            instance.point_capture = np.zeros(0, dtype=np.int64)
             instance.point_log_odds = np.zeros(0, dtype=np.float64)
             instance.point_membership = np.zeros(0, dtype=np.float64)
             instance.point_support = np.zeros(0)
@@ -891,15 +913,18 @@ class ObjectMap:
             # Preserve the oldest ID without reviving an older body position.
             newest = max((keep, drop), key=lambda o: (o.geometry_stamp if o.geometry_stamp is not None else -np.inf,
                                                      len(o.points_world)))
-            for name in ('points_world', 'point_log_odds', 'point_membership', 'point_support', 'bbox3d'):
+            for name in ('points_world', 'point_log_odds', 'point_membership', 'point_support', 'bbox3d', 'point_capture'):
                 setattr(keep, name, getattr(newest, name).copy())
             keep.geometry_stamp = newest.geometry_stamp
+            keep.box_capture = newest.box_capture
+            keep.box_corners = None if newest.box_corners is None else newest.box_corners.copy()
         else:
             # Keep both instances' per-point evidence, then dedupe; `keep`
             # comes first so its points win shared voxels.
             support = None
             if self.tracks_support:
                 support = np.concatenate([self._support(keep), self._support(drop)])
+            keep.point_capture = np.concatenate([self._captures(keep), self._captures(drop)])
             keep.points_world = np.concatenate([keep.points_world, drop.points_world], axis=0)
             keep.point_log_odds = np.concatenate([keep.point_log_odds, drop.point_log_odds])
             keep.point_membership = np.concatenate([keep.point_membership, drop.point_membership])
@@ -1077,6 +1102,9 @@ class ObjectMap:
     def _absorb_relocated(self, keep: ObjectInstance, moved: ObjectInstance) -> None:
         """``keep`` (retired) takes over ``moved``'s geometry and tracking state."""
         keep.points_world = moved.points_world
+        keep.point_capture = moved.point_capture
+        keep.box_capture = moved.box_capture
+        keep.box_corners = moved.box_corners
         keep.point_log_odds = moved.point_log_odds
         keep.point_membership = moved.point_membership
         keep.point_support = moved.point_support
@@ -1102,10 +1130,16 @@ class ObjectMap:
             keep.embedding_count += moved.embedding_count
         # History: where it was until it went missing, a gap, then where it turned up.
         left_at = moved.first_seen_stamp
-        before = [s for s in keep.trajectory if s[0] < left_at and s[2] != ObjectStatus.DISAPPEARED.value]
-        last_center = before[-1][1] if before else keep.trajectory[-1][1] if keep.trajectory else keep.center
-        keep.trajectory = before + [(left_at, np.array(last_center, dtype=np.float64), ObjectStatus.DISAPPEARED.value)] \
-            + [s for s in moved.trajectory if s[0] >= left_at]
+        before = [(s, cap) for s, cap in zip(keep.trajectory, self._trajectory_captures(keep))
+                  if s[0] < left_at and s[2] != ObjectStatus.DISAPPEARED.value]
+        previous = list(zip(keep.trajectory, self._trajectory_captures(keep)))
+        last = before[-1] if before else previous[-1] if previous else (
+            (left_at, keep.center, ObjectStatus.DISAPPEARED.value), keep.box_capture)
+        history = before + [((left_at, np.array(last[0][1], dtype=np.float64),
+                              ObjectStatus.DISAPPEARED.value), last[1])] + [
+            (s, cap) for s, cap in zip(moved.trajectory, self._trajectory_captures(moved)) if s[0] >= left_at]
+        keep.trajectory = [s for s, _ in history]
+        keep.trajectory_capture = [cap for _, cap in history]
         del self.objects[moved.instance_id]
 
     def compact_disappeared(self, grace_period_frames: int = 60, max_retired: int = 1000) -> list[int]:
@@ -1125,6 +1159,7 @@ class ObjectMap:
             instance.frames_since_seen += 1
             if instance.frames_since_seen > grace_period_frames and instance.points_world.shape[0] > 0:
                 instance.points_world = np.zeros((0, 3), dtype=np.float64)
+                instance.point_capture = np.zeros(0, dtype=np.int64)
                 instance.point_log_odds = np.zeros(0, dtype=np.float64)
                 instance.point_membership = np.zeros(0, dtype=np.float64)
                 instance.point_support = np.zeros(0)

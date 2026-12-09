@@ -426,6 +426,8 @@ class SemanticMappingPipeline:
         )
         self._frame_index = 0
         self._last_stamp: float | None = None
+        self._camera_tracks: dict[tuple[int, str], tuple[tracking.TrackKalmanState, float]] = {}
+        self._source_tracks: dict[tuple[str, int], tuple[int, float]] = {}
         self._rebase_loaded_stamps = False
         self.embedder = build_embedder(
             self.config.appearance_embedder, device=self.config.embedder_device,
@@ -472,6 +474,8 @@ class SemanticMappingPipeline:
         described in :meth:`load`.
         """
         self._last_stamp = None
+        self._camera_tracks.clear()
+        self._source_tracks.clear()
         self._rebase_loaded_stamps = True
 
     def _rebase_stamps_for(self, stamp: float) -> None:
@@ -754,6 +758,74 @@ class SemanticMappingPipeline:
         self.object_map.stats["depth_split_matches"] += association.split_depth_inconsistent(
             result, det_boxes3d, objects, self.config.match_max_gap_m)
 
+    def used_captures(self):
+        """Provenance referenced by current geometry, retained boxes and history."""
+        used = set()
+        for obj in self.object_map.objects.values():
+            used.update(np.unique(obj.point_capture).tolist())
+            used.add(obj.box_capture)
+            used.update(obj.trajectory_capture)
+        return used
+
+    def clear_pose_provenance(self):
+        """Do not connect a restored/previous clock epoch to a new SLAM graph."""
+        self.object_map.capture_id = -1
+        for obj in self.object_map.objects.values():
+            obj.point_capture = np.zeros(0, dtype=np.int64)
+            obj.box_capture = -1
+            obj.box_corners = None
+            obj.trajectory_capture = []
+
+    def apply_pose_corrections(self, deltas):
+        """Reproject each acquired point and temporal location without changing ID/evidence."""
+        from semantic_mapping.pose_graph import apply_point_deltas
+        if not deltas:
+            return False
+        updates = []
+        for obj in self.object_map.objects.values():
+            points, moved = apply_point_deltas(obj.points_world, obj.point_capture, deltas)
+            box, corners = obj.bbox3d, obj.box_corners
+            changed = moved
+            if moved:
+                box = self.object_map._instance_bbox(dataclasses.replace(obj, points_world=points))
+                corners = None
+            elif not len(points) and obj.box_capture in deltas:
+                # Keep oriented corners after compaction: repeatedly rotating
+                # an axis-aligned bounding box would inflate it on each loop.
+                if corners is None:
+                    lo, hi = box[:3], box[3:]
+                    corners = np.array([[x, y, z] for x in (lo[0], hi[0])
+                                        for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+                corners = transform_points(deltas[obj.box_capture], corners)
+                box = np.r_[corners.min(axis=0), corners.max(axis=0)]
+                changed = True
+            trajectory = obj.trajectory
+            if obj.trajectory and len(obj.trajectory_capture) == len(obj.trajectory):
+                hist, history_changed = apply_point_deltas(
+                    np.array([c for _, c, _ in obj.trajectory]), obj.trajectory_capture, deltas)
+                if history_changed:
+                    trajectory = [(t, center, status) for (t, _, status), center in zip(obj.trajectory, hist)]
+                    changed = True
+            if changed:
+                updates.append((obj, points, box, corners, trajectory))
+        for obj, points, box, corners, trajectory in updates:
+            obj.points_world, obj.bbox3d, obj.box_corners, obj.trajectory = points, box, corners, trajectory
+        if updates:
+            self.object_map.discard_prepared_evidence()
+        return bool(updates)
+
+    def build_graph(self):
+        """Rebuild spatial relations after a graph correction, with no synthetic observation."""
+        return sg.build_scene_graph(
+            list(self.object_map.objects.values()),
+            cluster_radius=self.config.scene_graph_cluster_radius,
+            z_tolerance=self.config.scene_graph_z_tolerance,
+            xy_iou_threshold=self.config.scene_graph_xy_iou_threshold,
+            beside_max_distance=self.config.scene_graph_beside_max_distance,
+            support_classes=self.config.scene_graph_support_classes,
+            on_min_footprint_fraction=self.config.scene_graph_on_min_footprint_fraction,
+        )
+
     def process_frame(self, observation: Observation) -> FrameResult:
         """Run one full P(I_t, M_t, P_t | M_t-1, Q_t) update step (Eq. 2), given
         that pose P_t was already estimated upstream (Sec. IV-A) and is
@@ -767,6 +839,7 @@ class SemanticMappingPipeline:
         for detection in observation.detections:
             detection.validate_mask(image_shape)
         # Everything above validates; state changes start here.
+        self.object_map.capture_id = observation.capture_id
         self._rebase_stamps_for(observation.stamp)
         self._last_stamp = observation.stamp
         self._frame_index += 1
@@ -817,27 +890,41 @@ class SemanticMappingPipeline:
             boxes = np.array([o.bbox3d for o in live_objects], dtype=np.float64).reshape(-1, 6)
             in_view = ~has_points | self.object_map.boxes_in_view(
                 boxes, K, T_world_from_cam, (image_size[1], image_size[0]))
+        stream = observation.camera_id
+        # Image coordinates are local to one calibrated camera. Only the
+        # world geometry is shared across cameras; never compare foreign
+        # pixel tracks, even when their bounding rectangles happen to agree.
+        local = [(self._camera_tracks.get((obj.instance_id, stream)) if stream
+                  else (obj.track, obj.latest_stamp)) for obj in live_objects]
+        if stream:
+            local = [entry if entry is not None and observation.stamp - entry[1] <= 3.0
+                     else None for entry in local]
+            for i, obj in enumerate(live_objects):
+                if (obj.instance_id, stream) not in self._camera_tracks and not len(obj.points_world):
+                    in_view[i] = False
         visible_indices = [i for i, flag in enumerate(in_view) if flag]
+        local_indices = [i for i in visible_indices if local[i] is not None]
 
         predicted_tracks: list[tracking.TrackKalmanState] = []
         predicted_bboxes: list[np.ndarray] = []
-        for obj, flag in zip(live_objects, in_view):
-            if not flag:
-                predicted_tracks.append(obj.track)
-                predicted_bboxes.append(tracking.current_bbox(obj.track))
+        for obj, flag, entry in zip(live_objects, in_view, local):
+            if entry is None:
+                predicted_tracks.append(obj.track)  # placeholder, never a 2D association candidate
+                predicted_bboxes.append(np.zeros(4))
                 continue
-            # obj.track is the state at the last match (latest_stamp); a
-            # prediction is never stored, so each frame predicts once over
-            # the whole gap instead of compounding one prediction per frame.
-            dt = max(observation.stamp - obj.latest_stamp, 1e-3)
+            track, latest_stamp = entry
+            if not flag:
+                predicted_tracks.append(track)
+                predicted_bboxes.append(tracking.current_bbox(track))
+                continue
+            dt = max(observation.stamp - latest_stamp, 1e-3)
             predicted = tracking.predict(
-                obj.track, dt, K=K, T_world_from_cam=T_world_from_cam,
+                track, dt, K=K, T_world_from_cam=T_world_from_cam,
                 object_centroid_world=obj.center if len(obj.points_world) else None,
                 object_bbox3d_world=obj.bbox3d if obj.points_world.shape[0] > 0 else None,
                 image_size=image_size, size_prior_weight=cfg.size_prior_weight,
             )
             predicted_tracks.append(predicted)
-            # Detections never extend past the frame, so score the prediction's visible part.
             bbox = tracking.current_bbox(predicted)
             visible = clip_bbox_to_image(bbox, *image_size)
             predicted_bboxes.append(bbox if visible is None else visible)
@@ -859,15 +946,43 @@ class SemanticMappingPipeline:
         detection_bboxes = [d.bbox for d in detections]
         detection_labels = [d.label for d in detections]
         track_beliefs = [o.label_belief for o in live_objects]
-        high = [i for i, d in enumerate(detections) if d.score >= cfg.high_score_threshold]
-        low = [i for i, d in enumerate(detections) if d.score < cfg.high_score_threshold]
+        high = ([i for i, d in enumerate(detections) if d.score >= cfg.high_score_threshold]
+                if not stream or observation.detections_evaluated else [])
+        high_set = set(high)
+        low = [i for i in range(len(detections)) if i not in high_set]
+
+        # The controller's optical-flow stabilizer has observed the intervening
+        # images even when object mapping is subsampled. Use its local ID as
+        # a same-camera association hint, still subject to 3D and label gates.
+        hinted = association.AssociationResult()
+        if stream and cfg.use_2d_tracker:
+            by_id = {obj.instance_id: i for i, obj in enumerate(live_objects)}
+            used = set()
+            for j, d in enumerate(detections):
+                entry = self._source_tracks.get((stream, d.track_id))
+                if entry is None or observation.stamp - entry[1] > 3.0:
+                    continue
+                i = by_id.get(entry[0])
+                if i is None or i not in local_indices or i in used:
+                    continue
+                if not association.labels_compatible(d.label, live_objects[i].label_belief,
+                                                     cfg.label_compatibility_min_mass):
+                    continue
+                hinted.matches.append((i, j))
+                used.add(i)
+            self._refuse_oversized(hinted, live_objects, detections, det_points)
+            self._split_depth_inconsistent(hinted, live_objects, det_boxes3d)
+        hinted_tracks = {i for i, _ in hinted.matches}
+        hinted_detections = {j for _, j in hinted.matches}
 
         if cfg.use_2d_tracker:
             # Stage 1: 2D, high-confidence detections, gated by motion and label.
             stage1 = association.associate(
                 predicted_tracks, predicted_bboxes, detection_bboxes,
-                iou_threshold=cfg.association_iou_threshold, candidate_tracks=visible_indices,
-                candidate_detections=high, track_label_beliefs=track_beliefs, detection_labels=detection_labels,
+                iou_threshold=cfg.association_iou_threshold,
+                candidate_tracks=[i for i in local_indices if i not in hinted_tracks],
+                candidate_detections=[j for j in high if j not in hinted_detections],
+                track_label_beliefs=track_beliefs, detection_labels=detection_labels,
                 label_min_mass=cfg.label_compatibility_min_mass,
             )
             self._refuse_oversized(stage1, live_objects, detections, det_points)
@@ -876,7 +991,7 @@ class SemanticMappingPipeline:
             stage2 = association.associate(
                 predicted_tracks, predicted_bboxes, detection_bboxes,
                 iou_threshold=cfg.low_score_iou_threshold, use_mahalanobis_gate=False,
-                candidate_tracks=stage1.unmatched_tracks, candidate_detections=low,
+                candidate_tracks=stage1.unmatched_tracks, candidate_detections=[j for j in low if j not in hinted_detections],
                 track_label_beliefs=track_beliefs, detection_labels=detection_labels,
                 label_min_mass=cfg.label_compatibility_min_mass,
             )
@@ -887,13 +1002,29 @@ class SemanticMappingPipeline:
             stage1 = association.AssociationResult(unmatched_tracks=list(visible_indices), unmatched_detections=high)
             stage2 = association.AssociationResult(unmatched_tracks=list(visible_indices))
         # Stage 3: 3D-aware re-activation for high-confidence detections still unmatched.
+        used_2d = {t for t, _ in hinted.matches + stage1.matches + stage2.matches}
         stage3 = association.associate_3d(
             det_boxes3d, detection_labels, live_objects,
             iou_threshold=cfg.reactivation_iou_threshold, containment_margin=cfg.reactivation_margin_m,
-            candidate_objects=stage2.unmatched_tracks, candidate_detections=stage1.unmatched_detections,
+            candidate_objects=[i for i in visible_indices if i not in used_2d],
+            candidate_detections=stage1.unmatched_detections,
             label_min_mass=cfg.label_compatibility_min_mass,
         )
         self._refuse_oversized(stage3, live_objects, detections, det_points)
+        if stream and not observation.detections_evaluated and stage2.unmatched_detections:
+            # An experimental camera can corroborate a known 3D instance
+            # with weak, label-compatible evidence, never spawn one from it.
+            weak = association.associate_3d(
+                det_boxes3d, detection_labels, live_objects,
+                iou_threshold=cfg.reactivation_iou_threshold,
+                containment_margin=cfg.reactivation_margin_m,
+                candidate_objects=stage3.unmatched_tracks,
+                candidate_detections=stage2.unmatched_detections,
+                label_min_mass=cfg.label_compatibility_min_mass,
+            )
+            self._refuse_oversized(weak, live_objects, detections, det_points)
+            stage3.matches.extend(weak.matches)
+            stage3.unmatched_tracks = weak.unmatched_tracks
         # Every in-view live instance receives this frame's evidence below
         # (matched, re-activated or unmatched); classify all their points at
         # once. Association does not change them, and the last two stages
@@ -943,9 +1074,11 @@ class SemanticMappingPipeline:
         t_associate = time.perf_counter()
 
         detection_instance_ids = [-1] * len(detections)
-        for track_idx, det_idx in stage1.matches + stage2.matches + relabel.matches + unlifted.matches:
+        matches_2d = hinted.matches + stage1.matches + stage2.matches + relabel.matches + unlifted.matches
+        for track_idx, det_idx in matches_2d:
             detection = detections[det_idx]
-            updated_track = tracking.update(predicted_tracks[track_idx], detection.bbox)
+            updated_track = (tracking.update(predicted_tracks[track_idx], detection.bbox)
+                             if local[track_idx] is not None else tracking.init_track(detection.bbox))
             # Matched instances are all in view: pass the batched verdict on
             # instead of repeating the frustum test per instance.
             self.object_map.update_matched(
@@ -969,6 +1102,11 @@ class SemanticMappingPipeline:
                 live_objects[track_idx], K, T_world_from_cam, evidence_depth, in_view=bool(in_view[track_idx]),
                 detections_evaluated=observation.detections_evaluated)
         for track_idx in np.nonzero(~in_view)[0]:
+            obj = live_objects[track_idx]
+            if stream and not len(obj.points_world) and (obj.instance_id, stream) not in self._camera_tracks:
+                # Another optical stream cannot observe (or retire) an
+                # unlocalized image-only track.
+                continue
             self.object_map.update_unmatched(
                 live_objects[track_idx], K, T_world_from_cam, evidence_depth, in_view=False,
                 detections_evaluated=observation.detections_evaluated)
@@ -1007,7 +1145,10 @@ class SemanticMappingPipeline:
             detection_instance_ids[det_idx] = spawned.instance_id
 
         for obj in self.object_map.objects.values():
-            self.object_map.confirm_tentative(obj, cfg.min_hits_to_confirm)
+            # In multi-camera mode, a repeated 2D detection is still only an
+            # image track until actual depth establishes a world location.
+            if not stream or len(obj.points_world) or obj.geometry_stamp is not None:
+                self.object_map.confirm_tentative(obj, cfg.min_hits_to_confirm)
         merged = dict(
             (dropped, kept)
             for kept, dropped in self.object_map.merge_duplicates(
@@ -1015,13 +1156,19 @@ class SemanticMappingPipeline:
                 alternating_min_overlap=cfg.merge_alternating_min_overlap,
                 alternating_min_frames=cfg.merge_alternating_min_frames)
         )
-        detection_instance_ids = [merged.get(i, i) for i in detection_instance_ids]
+        def surviving_id(i, remaps):
+            while i in remaps and remaps[i] != i:
+                i = remaps[i]
+            return i
+
+        detection_instance_ids = [surviving_id(i, merged) for i in detection_instance_ids]
         for obj in self.object_map.objects.values():
             sg.record_trajectory_sample(obj, observation.stamp)
 
         # An object that moved before its old spot was confirmed empty got a
         # provisional ID meanwhile; now that the old instance has retired,
         # reconcile the two under the original ID (ObjectMap.reconcile_retired).
+        reconciled = {}
         if cfg.reid_enabled:
             newly_retired = [
                 o for o in self.object_map.objects.values()
@@ -1032,24 +1179,44 @@ class SemanticMappingPipeline:
                     (dropped, kept)
                     for kept, dropped in self.object_map.reconcile_retired(newly_retired, cfg.reid_min_similarity)
                 )
-                detection_instance_ids = [reconciled.get(i, i) for i in detection_instance_ids]
+                detection_instance_ids = [surviving_id(i, reconciled) for i in detection_instance_ids]
                 for kept in set(reconciled.values()):
                     obj = self.object_map.objects[kept]
                     self.object_map.confirm_tentative(obj, cfg.min_hits_to_confirm)
                     sg.record_trajectory_sample(obj, observation.stamp)
 
         self.object_map.compact_disappeared(cfg.disappeared_prune_grace_frames, cfg.max_retired_instances)
+        if stream:
+            # Native merges/re-identification can change the surviving ID.
+            # Move transient tracklets to that ID and keep their newest state.
+            remaps = {**merged, **reconciled}
+            tracks = {}
+            for (instance_id, camera), entry in self._camera_tracks.items():
+                instance_id = surviving_id(instance_id, remaps)
+                obj = self.object_map.objects.get(instance_id)
+                key = (instance_id, camera)
+                if obj is not None and obj.status != ObjectStatus.DISAPPEARED:
+                    if key not in tracks or tracks[key][1] < entry[1]:
+                        tracks[key] = entry
+            for instance_id in detection_instance_ids:
+                obj = self.object_map.objects.get(instance_id)
+                if obj is not None and obj.status != ObjectStatus.DISAPPEARED:
+                    tracks[(instance_id, stream)] = (obj.track, observation.stamp)
+            self._camera_tracks = tracks
+            sources = {}
+            for key, (instance_id, seen) in self._source_tracks.items():
+                if observation.stamp - seen > 3.0:
+                    continue
+                instance_id = surviving_id(instance_id, remaps)
+                if (instance_id, key[0]) in tracks:
+                    sources[key] = (instance_id, seen)
+            for detection, instance_id in zip(detections, detection_instance_ids):
+                if detection.track_id is not None and (instance_id, stream) in tracks:
+                    sources[(stream, detection.track_id)] = (instance_id, observation.stamp)
+            self._source_tracks = sources
         t_update = time.perf_counter()
 
-        graph = sg.build_scene_graph(
-            list(self.object_map.objects.values()),
-            cluster_radius=self.config.scene_graph_cluster_radius,
-            z_tolerance=self.config.scene_graph_z_tolerance,
-            xy_iou_threshold=self.config.scene_graph_xy_iou_threshold,
-            beside_max_distance=self.config.scene_graph_beside_max_distance,
-            support_classes=self.config.scene_graph_support_classes,
-            on_min_footprint_fraction=self.config.scene_graph_on_min_footprint_fraction,
-        )
+        graph = self.build_graph()
 
         t_graph = time.perf_counter()
 

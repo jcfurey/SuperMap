@@ -475,6 +475,8 @@ class DenseCloudPipeline:
         self.config = config or DenseCloudConfig()
         self.cells = np.empty((0, 3), np.int64)
         self.points = np.empty((0, 3), np.float64)
+        self.capture_ids = np.empty(0, np.int64)
+        self._input_capture_id = -1
         self.regions = np.empty(0, np.int32)
         self.semantic = np.empty(0, np.int32)
         self.confidence = np.empty(0, np.float32)
@@ -519,7 +521,7 @@ class DenseCloudPipeline:
         result[valid] = mapping[components[valid]]
         return result, next_region+len(missing)
 
-    def update(self, xyz: np.ndarray, stamp: float, T_world_from_cloud=None, *, return_result=True) -> CloudResult | None:
+    def update(self, xyz: np.ndarray, stamp: float, T_world_from_cloud=None, *, return_result=True, capture_id=-1) -> CloudResult | None:
         if not math.isfinite(stamp) or stamp < self.stamp:
             raise ValueError("cloud timestamps must be finite and nondecreasing; reset after a clock jump")
         xyz = np.asarray(xyz, dtype=np.float64)
@@ -546,6 +548,9 @@ class DenseCloudPipeline:
         new_points = np.empty((len(all_cells), 3), np.float64)
         new_points[new] = self.points[old]
         new_points[map_cell] = current_points[cloud_cell]
+        captures = np.full(len(all_cells), -1, np.int64)
+        captures[new] = self.capture_ids[old]
+        captures[map_cell] = capture_id
         old_regions = np.full(len(all_cells), -1, np.int32)
         old_regions[new] = self.regions[old]
         if self.config.incremental_segmentation:
@@ -568,6 +573,8 @@ class DenseCloudPipeline:
         input_map[finite] = to_map[inverse]
         # Commit only after validation, capacity checks, and segmentation succeed.
         self.cells, self.points, self.regions = all_cells, new_points, regions
+        self.capture_ids = captures
+        self._input_capture_id = capture_id
         self.semantic, self.confidence, self.label_stamp = semantic, confidence, label_stamp
         self._next_region, self.stamp = next_region, float(stamp)
         self._surface, self.last_segmentation = surface, segmentation
@@ -575,6 +582,60 @@ class DenseCloudPipeline:
         self._visible = np.zeros(len(points), dtype=bool)
         self._last_camera = None
         return self.result() if return_result else None
+
+    def used_captures(self):
+        """Captures backing the current voxel representatives and latest input."""
+        return np.unique(np.r_[self.capture_ids, self._input_capture_id])
+
+    def apply_pose_corrections(self, deltas) -> bool:
+        """Move historical voxel representatives in their own acquisition frame.
+
+        Rebuild the surface graph in the corrected map grid and retain direct
+        labels, confidence and capture provenance. If corrected representatives
+        collide, choose the best direct evidence, then newest label stamp.
+        No masks are re-inferred or counted as new evidence.
+        """
+        from semantic_mapping.pose_graph import apply_point_deltas
+        points, changed = apply_point_deltas(self.points, self.capture_ids, deltas)
+        raw_delta = deltas.get(self._input_capture_id)
+        if not changed and raw_delta is None:
+            return False
+        raw = self._input.copy()
+        finite = np.isfinite(raw).all(axis=1)
+        if raw_delta is not None:
+            raw[finite] = raw[finite] @ raw_delta[:3, :3].T + raw_delta[:3, 3]
+        scaled = np.floor(points / self.config.voxel_size)
+        if not np.isfinite(scaled).all() or (scaled.size and np.max(np.abs(scaled)) >= 2**62):
+            raise ValueError("corrected geometry exceeds voxel index range")
+        cells, inv = _unique_cells(scaled.astype(np.int64), return_inverse=True)
+        # The inverse maps each original voxel to its corrected cell. Select
+        # the strongest direct record rather than a propagated/default label.
+        if len(points):
+            order = np.lexsort((np.arange(len(points)), -self.label_stamp, -self.confidence, inv))
+            sorted_cells = inv[order]
+            winners = order[np.r_[True, np.diff(sorted_cells) != 0]]
+        else:
+            winners = np.empty(0, np.int64)
+        corrected = points[winners]
+        surface = build_surface_graph(corrected, self.config)
+        components = _surface_components(len(corrected), surface.rows, surface.cols, self.config)
+        regions, next_region = self._stable_regions(components, self.regions[winners])
+        input_cells, raw_inverse = _unique_cells(
+            np.floor(raw[finite] / self.config.voxel_size).astype(np.int64), return_inverse=True)
+        input_old, input_new = _cell_match(input_cells, cells)
+        to_map = np.full(len(input_cells), -1, np.int64)
+        to_map[input_old] = input_new
+        input_map = np.full(len(raw), -1, np.int64)
+        input_map[finite] = to_map[raw_inverse]
+        # All calculations succeed before replacing the map and its provenance.
+        self.cells, self.points, self.regions = cells, corrected, regions
+        self.capture_ids = self.capture_ids[winners]
+        self.semantic, self.confidence, self.label_stamp = (self.semantic[winners],
+            self.confidence[winners], self.label_stamp[winners])
+        self._surface, self._next_region = surface, next_region
+        self.last_segmentation = {"incremental": False, "dirty_voxels": len(corrected)}
+        self._input, self._input_map = raw, input_map
+        return True
 
     def annotate(self, camera: CameraLabels, *, return_result=True, record_projection=False) -> CloudResult | None:
         camera.validate(allow_yoloe=self.config.allow_yoloe_labels)

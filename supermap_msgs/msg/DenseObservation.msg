@@ -5,3 +5,7 @@ string world_frame
 geometry_msgs/Transform world_from_cloud
 CameraAnnotations[] cameras
 float32[] camera_weights
+# Optional: continuous odometry frame, and the correction used to express
+# the explicit cloud and camera poses in world_frame. Empty = no provenance.
+string odometry_frame
+geometry_msgs/Transform world_from_odometry

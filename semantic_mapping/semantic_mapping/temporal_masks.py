@@ -101,7 +101,8 @@ class TemporalMaskStabilizer:
         self._previous = None
         self._stamp = None
         self._tracks = []
-        self._next_id = 1
+        # Retire all old tracks at a cut without recycling their source IDs.
+        self._next_id = getattr(self, "_next_id", 1)
         self.stats = {"observed": 0, "held": 0, "rejected": 0}
 
     def prepare(self, image, detections):

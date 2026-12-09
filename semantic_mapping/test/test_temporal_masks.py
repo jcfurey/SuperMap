@@ -44,3 +44,12 @@ def test_specific_object_wins_over_overlapping_scene_mask():
     assert labels["car"].mask.sum()==car.mask.sum()
     assert not (labels["terrain"].mask & labels["car"].mask).any()
     assert labels["terrain"].mask.sum()+labels["car"].mask.sum()==96*128
+
+
+
+def test_track_numbers_are_not_reused_after_capture_cut():
+    tracker=TemporalMaskStabilizer()
+    image=np.zeros((96,128,3),np.uint8)
+    a=tracker.update(image,1.,[detection()])[0]
+    b=tracker.update(image,3.,[detection()])[0]
+    assert b.track_id>a.track_id

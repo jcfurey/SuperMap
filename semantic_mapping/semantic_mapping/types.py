@@ -118,6 +118,10 @@ class Observation:
     detections: list[Detection2D] = field(default_factory=list)
     detections_evaluated: bool = True
     """False on geometry-only frames or failed/timed-out inference; [] alone means a completed empty result."""
+    camera_id: str = ""
+    """Optical stream identity; empty preserves single-camera tracking semantics."""
+    capture_id: int = -1
+    """In-memory pose graph provenance of the LiDAR observation; -1 is unanchored."""
 
 
 @dataclass
@@ -202,6 +206,14 @@ class ObjectInstance:
     instance (object_map.MATCH_HISTORY of them): two co-located instances that
     take turns being detected and are never detected in the same frame are one
     object under a flickering label (ObjectMap.merge_duplicates)."""
+
+    # Transient acquisition provenance. It travels with the same point indices
+    # through pruning and voxel deduplication. Existing persisted maps load
+    # without anchors; session-aware persistence is a separate feature.
+    point_capture: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    box_capture: int = -1
+    box_corners: np.ndarray | None = None
+    trajectory_capture: list[int] = field(default_factory=list)
 
     @property
     def label(self) -> str:
