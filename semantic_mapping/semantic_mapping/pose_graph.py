@@ -224,6 +224,28 @@ class CaptureNotPlaced(ValueError):
     """Temporary lack of a trustworthy placement; not malformed sensor data."""
 
 
+def validate_scan_quality(observation):
+    """A timed, consistent producer-qualified capture may enter persistent fusion.
+
+    Legacy observations without the optional quality metadata retain their
+    existing contract. The motion bound is a displacement, not pose error.
+    """
+    if observation.has_scan_quality and (
+            not observation.registration_consistent
+            or not np.isfinite(observation.sensor_motion_bound)
+            or observation.sensor_motion_bound < 0):
+        raise CaptureNotPlaced("scan registration or acquisition timing is untrusted")
+
+
+def validate_capture_session(observation, field, cloud_session, camera_stamps):
+    """The graph revision must know the producer's actual odometry epoch."""
+    if not observation.has_scan_quality or field is None:
+        return
+    if (cloud_session != observation.odometry_session
+            or any(field.session_for(t) != cloud_session for t in camera_stamps)):
+        raise CaptureNotPlaced("capture crosses or awaits its declared odometry session")
+
+
 def matched_transform(field, stamp, odometry_frame, world_from_odometry):
     """Delta from the bundle's original explicit pose to the latest revision."""
     if field is None:

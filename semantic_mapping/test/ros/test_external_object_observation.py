@@ -167,3 +167,37 @@ def test_unlocalized_history_not_published_as_current_box(node_factory):
     assert node._displayed_objects(result) == []
     node._include_history = True
     assert node._displayed_objects(result) == [obj]
+
+
+def test_qualified_capture_waits_for_matching_registration_and_session(node_factory):
+    node = node_factory("-p", "external_observation_topic:=/external",
+                        "-p", "pose_correction_topic:=/corrections",
+                        "-p", "ground_exclusion:=false")
+    node._on_pose_correction(correction_message(1, [0., 0.]))
+    msg = message(2., "left")
+    msg.odometry_frame = "odom"
+    msg.world_from_odometry.rotation.w = 1.
+    msg.has_scan_quality = True
+    msg.registration_consistent = False
+    msg.sensor_motion_bound = .5
+    node._on_external_observation(msg)
+    assert not node.pipeline.object_map.objects
+    assert node._counters["captures_waiting_for_registration"] == 1
+    msg.registration_consistent = True
+    msg.sensor_motion_bound = -1.
+    node._on_external_observation(msg)
+    assert not node.pipeline.object_map.objects
+    msg.sensor_motion_bound = .5
+    msg.odometry_session = 1  # LIO has restarted; graph still has only epoch 0.
+    node._on_external_observation(msg)
+    assert not node.pipeline.object_map.objects
+    assert node._counters["captures_waiting_for_registration"] == 3
+    # Once the graph knows and places that actual epoch, same capture is valid.
+    updated = correction_message(2, [0., 2.])
+    updated.sessions = [0, 1]
+    updated.session_starts = [stamp_msg(.5), stamp_msg(1.5)]
+    updated.keyframes[1].session = 1
+    node._on_pose_correction(updated)
+    node._on_external_observation(msg)
+    assert node._last_result.detection_instance_ids == [1]
+    assert next(iter(node._capture_registry.captures.values())).session == 1

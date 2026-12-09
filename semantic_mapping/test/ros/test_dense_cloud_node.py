@@ -352,3 +352,28 @@ def test_atomic_scan_pose_graph_revision_moves_history_and_new_scan(make_dense_n
         world_from_odometry=identity))
     np.testing.assert_allclose(node.pipeline.points[:, 0], [5., 8., 10.])
     assert count(node, "pose_graph_rebuilds") == 1
+
+
+def test_qualified_dense_capture_does_not_fuse_untrusted_scan_or_wrong_epoch(make_dense_node):
+    from geometry_msgs.msg import Transform
+    from supermap_msgs.msg import DenseObservation
+    from .test_external_object_observation import correction_message
+    node = make_dense_node("-p", "observation_topic:=/external", "-p", "pose_correction_topic:=/corrections")
+    identity = Transform()
+    identity.rotation.w = 1.
+    node._on_pose_correction(correction_message(1, [0., 0.]))
+    sample = DenseObservation(cloud=cloud([[1., 0., 1.]], 2.),
+                              world_frame="map", world_from_cloud=identity, odometry_frame="odom",
+                              world_from_odometry=identity, has_scan_quality=True,
+                              registration_consistent=False, sensor_motion_bound=.3)
+    node._on_observation(sample)
+    assert not len(node.pipeline.cells)
+    sample.registration_consistent = True
+    sample.odometry_session = 1
+    node._on_observation(sample)
+    assert not len(node.pipeline.cells)
+    assert count(node, "clouds_waiting_for_pose_graph") == 2
+    sample.odometry_session = 0
+    node._on_observation(sample)
+    assert count(node, "clouds_processed") == 1
+    np.testing.assert_allclose(node.pipeline.points, [[1., 0., 1.]])

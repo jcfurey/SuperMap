@@ -78,7 +78,10 @@ from semantic_mapping.dense_cloud_io import (
 )
 from semantic_mapping.geometry_utils import invert_se3, occlusion_grid_for, rasterize_depth, transform_points
 from semantic_mapping.pipeline import FrameResult, PipelineConfig, SemanticMappingPipeline
-from semantic_mapping.pose_graph import CorrectionField, CaptureRegistry, CaptureNotPlaced, explicit_transform, matched_transform
+from semantic_mapping.pose_graph import (
+    CorrectionField, CaptureRegistry, CaptureNotPlaced, explicit_transform, matched_transform,
+    validate_scan_quality, validate_capture_session,
+)
 from semantic_mapping.platform_mask import exclude_platform
 from semantic_mapping.runtime import advance_schedule as _advance_schedule, rate_due as _rate_due
 from semantic_mapping.ros_msgs import (
@@ -677,7 +680,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._stats = self._empty_stats()
         self._stats_since = time.monotonic()
         self._counters = {"out_of_order": 0, "invalid_input": 0, "tf_failures": 0, "detector_timeouts": 0,
-                          "time_jumps": 0, "failures": 0, "platform_unavailable": 0, "platform_detections": 0}
+                          "time_jumps": 0, "failures": 0, "platform_unavailable": 0, "platform_detections": 0,
+                          "captures_waiting_for_registration": 0}
         self._failures_by_stage: dict[str, int] = {}
 
         self.map_save_path = self._param_str("map_save_path")
@@ -1570,6 +1574,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 cloud_stamp = _stamp_to_seconds(msg.cloud.header.stamp)
                 if abs(stamp - cloud_stamp) > .18:
                     raise ValueError("external image and cloud capture times differ by more than 180 ms")
+                validate_scan_quality(msg)
                 weight = float(msg.camera_weight)
                 if not math.isfinite(weight) or not 0 < weight <= 1:
                     raise ValueError("camera_weight must be finite in (0, 1]")
@@ -1585,6 +1590,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
                     session, applied, delta = matched_transform(
                         self._correction_field, cloud_stamp, msg.odometry_frame,
                         explicit_transform(msg.world_from_odometry))
+                    validate_capture_session(msg, self._correction_field, session, [stamp])
                     world_from_cloud = delta @ world_from_cloud
                     world_from_camera = delta @ world_from_camera
                     capture = (cloud_stamp, session, applied)
@@ -1621,6 +1627,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
                                           detections=detections, detections_evaluated=msg.detections_evaluated,
                                           camera_id=ann.header.frame_id, geometry_weight=weight)
             except CaptureNotPlaced as exc:
+                self._count("captures_waiting_for_registration")
                 self.get_logger().warning(str(exc), throttle_duration_sec=5.)
                 return
             except Exception as exc:
@@ -1654,6 +1661,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
                     self._external_associations_pub.publish(String(data=json.dumps({
                         "stamp": stamp, "camera": ann.header.frame_id,
                         "cloud_stamp": _stamp_to_seconds(msg.cloud.header.stamp),
+                        "has_scan_quality": msg.has_scan_quality,
+                        "odometry_session": int(msg.odometry_session) if msg.has_scan_quality else None,
+                        "sensor_motion_bound": float(msg.sensor_motion_bound) if msg.has_scan_quality else None,
                         "camera_tracks": len(self.pipeline._camera_tracks),
                         "instances": len(result.objects),
                         "pose_graph_revision": self._correction_field.revision if self._correction_field else 0,

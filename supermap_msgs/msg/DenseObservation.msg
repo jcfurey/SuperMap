@@ -9,3 +9,10 @@ float32[] camera_weights
 # the explicit cloud and camera poses in world_frame. Empty = no provenance.
 string odometry_frame
 geometry_msgs/Transform world_from_odometry
+# Optional authoritative scan-end registration quality. When available,
+# the cloud and camera poses must belong to this same odometry session.
+# A negative motion bound means acquisition timing was unavailable.
+bool has_scan_quality
+uint32 odometry_session
+bool registration_consistent
+float64 sensor_motion_bound -1.0

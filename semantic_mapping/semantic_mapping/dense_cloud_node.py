@@ -43,7 +43,10 @@ import tf2_ros
 
 from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline, rigid_transform
 from semantic_mapping.multi_camera import annotate_cameras
-from semantic_mapping.pose_graph import CorrectionField, CaptureRegistry, CaptureNotPlaced, explicit_transform, matched_transform
+from semantic_mapping.pose_graph import (
+    CorrectionField, CaptureRegistry, CaptureNotPlaced, explicit_transform, matched_transform,
+    validate_scan_quality, validate_capture_session,
+)
 from semantic_mapping.dense_cloud_io import (
     ANNOTATION_FIELDS, AnnotationLimits, annotate_pointcloud_message, camera_labels_from_dict,
     camera_labels_from_msg, check_rectified_camera_info, dumps_json, full_pointcloud_xyz,
@@ -479,6 +482,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             try:
                 if observation.world_frame!=self.world_frame or not message.header.frame_id:
                     raise ValueError("dense observation is in a different world frame")
+                validate_scan_quality(observation)
                 stamp=stamp_to_seconds(message.header.stamp)
                 if not math.isfinite(stamp) or stamp<=self.pipeline.stamp:
                     raise ValueError("duplicate or out-of-order dense observation")
@@ -493,6 +497,8 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                     session, applied, correction = matched_transform(
                         self._correction_field, stamp, observation.odometry_frame,
                         explicit_transform(observation.world_from_odometry))
+                    validate_capture_session(observation, self._correction_field, session,
+                                             [stamp_to_seconds(m.header.stamp) for m in observation.cameras])
                     transform = correction @ transform
                     capture = (stamp, session, applied)
                 if len(observation.cameras)!=len(observation.camera_weights) or len(observation.cameras)>8:
