@@ -2,8 +2,10 @@
 from dataclasses import dataclass
 import numpy as np
 
+from semantic_mapping import native
 
-def vote_labels(labels, weights, unknown=0):
+
+def vote_labels(labels, weights, unknown=0, *, use_native=True):
     """Weighted agreement over independent camera observations (K,N arrays).
 
     Unknown observations never vote. Ties are deterministic in camera order;
@@ -14,6 +16,13 @@ def vote_labels(labels, weights, unknown=0):
     if labels.ndim != 2 or weights.shape != labels.shape:
         raise ValueError("Expected matching camera-by-point label and weight arrays")
     k,n = labels.shape
+    kernels = native.annotation_kernels if use_native else None
+    # Preserve the general reference API and its reduction order for other
+    # dtypes or larger camera sets. The operational comparison has four views.
+    if (kernels is not None and hasattr(kernels, "vote_camera_labels_cpu") and k <= 4
+            and labels.dtype == np.int32 and isinstance(unknown, (int, np.integer))
+            and -(2**31) <= unknown < 2**31):
+        return kernels.vote_camera_labels_cpu(labels, weights, int(unknown))
     winner = np.full(n,unknown,np.int32)
     best = np.zeros(n,np.float32)
     sources = np.zeros(n,np.uint32)
@@ -82,7 +91,7 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
     ids = np.stack([e.semantic for e in evidence])
     confidence = np.stack([e.confidence for e in evidence])
     reliability = np.asarray([weight for _,weight in cameras],np.float32)[:,None]
-    chosen,_,sources = vote_labels(ids,confidence*reliability)
+    chosen,_,sources = vote_labels(ids,confidence*reliability,use_native=pipeline.config.native_kernels)
     agrees = (ids==chosen) & (ids>0)
     pipeline.semantic = chosen
     pipeline.confidence = np.max(np.where(agrees,confidence,0.),axis=0)

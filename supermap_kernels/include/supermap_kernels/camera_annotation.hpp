@@ -1,0 +1,32 @@
+#pragma once
+
+#include "supermap_kernels/pinhole_projection.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace supermap_kernels {
+
+// Original point indices, calibrated integer pixels and optical depth. Nearest
+// is the pre-footprint depth at that pixel, shared with other consumers. The
+// visible flag applies SuperMap's additional footprint and depth tolerance.
+struct CameraProjection {
+  std::vector<std::int64_t> index, v, u;
+  std::vector<double> depth, nearest;
+  std::vector<std::uint8_t> visible;
+};
+
+// Only nonnegative input_map entries participate. Optional measured camera
+// depth is applied by the caller (it is a separate sensor observation).
+CameraProjection project_annotation_cpu(const double* xyz, const std::int64_t* input_map,
+                                        std::size_t points, const PinholeCamera& camera,
+                                        double radius_m, std::int64_t max_px,
+                                        double tolerance, double gap_m);
+
+// Four-view weighted voting, matching the reference's float32 camera-order
+// summation and strict-greater tie rule. The caller owns output storage.
+void vote_camera_labels_cpu(const std::int32_t* labels, const float* weights,
+                            std::size_t cameras, std::size_t points, std::int32_t unknown,
+                            std::int32_t* winner, float* best, std::uint32_t* sources);
+
+}  // namespace supermap_kernels

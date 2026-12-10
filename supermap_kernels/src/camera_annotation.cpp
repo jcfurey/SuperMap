@@ -1,0 +1,96 @@
+#include "supermap_kernels/camera_annotation.hpp"
+#include "pinhole_math.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace supermap_kernels {
+
+CameraProjection project_annotation_cpu(const double* xyz, const std::int64_t* input_map,
+                                        std::size_t points, const PinholeCamera& camera,
+                                        double radius_m, std::int64_t max_px,
+                                        double tolerance, double gap_m) {
+  validate_pinhole_camera(camera);
+  const auto max = std::numeric_limits<std::size_t>::max();
+  if ((points && (!xyz || !input_map)) || points > max/(3*sizeof(double)) ||
+      !std::isfinite(radius_m) || radius_m < 0 || max_px < 0 ||
+      !std::isfinite(tolerance) || tolerance < 0 || !std::isfinite(gap_m) || gap_m < 0) {
+    throw std::invalid_argument("invalid annotation inputs or visibility configuration");
+  }
+  const std::int64_t width = camera.width, height = camera.height;
+  const auto pixels = static_cast<std::uint64_t>(width)*static_cast<std::uint64_t>(height);
+  if (pixels > max/sizeof(double)) throw std::invalid_argument("annotation image size overflow");
+  CameraProjection result;
+  for (std::size_t i = 0; i < points; ++i) {
+    if (input_map[i] < 0) continue;
+    std::int32_t u,v;
+    double depth;
+    detail::project_one(xyz+3*i, camera, u, v, depth);
+    if (u < 0) continue;
+    result.index.push_back(static_cast<std::int64_t>(i));
+    result.u.push_back(u); result.v.push_back(v); result.depth.push_back(depth);
+  }
+  const auto n = result.index.size();
+  if (n == 0) return result;
+  // One image buffer, instead of creating one nearest and one footprint image.
+  // First save each point's unsplatted nearest depth; then lower the same
+  // buffer with footprints (each includes the original centre pixel).
+  std::vector<double> image(static_cast<std::size_t>(pixels), std::numeric_limits<double>::infinity());
+  const auto pixel = [&](std::size_t i) { return static_cast<std::size_t>(result.v[i]*width+result.u[i]); };
+  for (std::size_t i = 0; i < n; ++i) image[pixel(i)] = std::min(image[pixel(i)], result.depth[i]);
+  result.nearest.resize(n); result.visible.resize(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    result.nearest[i] = image[pixel(i)];
+    result.visible[i] = result.depth[i] <= result.nearest[i]+tolerance;
+  }
+  if (radius_m > 0) {
+    const double scale = std::max(camera.fx,camera.fy)*radius_m;
+    const auto limit = std::min(max_px, std::max(width,height));
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto radius = static_cast<std::int64_t>(std::min(std::floor(scale/result.depth[i]+.5),static_cast<double>(limit)));
+      if (radius == 0) continue;  // centre already contributed to image
+      const auto x0 = std::max<std::int64_t>(result.u[i]-radius,0), x1 = std::min(result.u[i]+radius,width-1);
+      const auto y0 = std::max<std::int64_t>(result.v[i]-radius,0), y1 = std::min(result.v[i]+radius,height-1);
+      for (auto y = y0; y <= y1; ++y) {
+        auto* row = image.data()+y*width;
+        for (auto x = x0; x <= x1; ++x) row[x] = std::min(row[x],result.depth[i]);
+      }
+    }
+    const double gap = std::max(tolerance,gap_m);
+    for (std::size_t i = 0; i < n; ++i) result.visible[i] &= result.depth[i] <= image[pixel(i)]+gap;
+  }
+  return result;
+}
+
+void vote_camera_labels_cpu(const std::int32_t* labels, const float* weights,
+                            std::size_t cameras, std::size_t points, std::int32_t unknown,
+                            std::int32_t* winner, float* best, std::uint32_t* sources) {
+  if (cameras > 4 || points > std::numeric_limits<std::size_t>::max()/sizeof(float)/4 ||
+      (points && (!winner || !best || !sources || (cameras && (!labels || !weights))))) {
+    throw std::invalid_argument("invalid four-camera voting buffers");
+  }
+  for (std::size_t p = 0; p < points; ++p) {
+    std::int32_t chosen = unknown;
+    float score = 0.f;
+    std::uint32_t source = 0;
+    for (std::size_t i = 0; i < cameras; ++i) {
+      const auto label = labels[i*points+p];
+      if (label == unknown || !(weights[i*points+p] > 0)) continue;
+      float sum = 0.f;
+      std::uint32_t bits = 0;
+      for (std::size_t j = 0; j < cameras; ++j) {
+        const auto k = j*points+p;
+        if (labels[k] == label && weights[k] > 0) {
+          sum += weights[k];
+          bits |= std::uint32_t{1} << j;
+        }
+      }
+      if (sum > score) { chosen = label; score = sum; source = bits; }
+    }
+    winner[p] = chosen; best[p] = score; sources[p] = source;
+  }
+}
+
+}  // namespace supermap_kernels

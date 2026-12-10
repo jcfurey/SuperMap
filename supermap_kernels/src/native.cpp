@@ -15,6 +15,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include "supermap_kernels/mask_runs.hpp"
+#include "supermap_kernels/camera_annotation.hpp"
 #include "supermap_kernels/pinhole_projection.hpp"
 #ifdef SUPERMAP_HAS_CUDA
 #include "supermap_kernels/cuda_projection.hpp"
@@ -1031,6 +1032,75 @@ py::tuple decode_mask_spans(const py::array& input, py::ssize_t size, py::ssize_
   return py::make_tuple(mask, py::make_tuple(bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max));
 }
 
+// Transfer vector ownership to NumPy without copying the compact projection.
+template<typename T>
+py::array_t<T> vector_array(std::vector<T>&& values) {
+  if (values.empty()) return py::array_t<T>(0);
+  auto owned = std::make_unique<std::vector<T>>(std::move(values));
+  auto* raw = owned.get();
+  py::capsule owner(raw, [](void* p) { delete static_cast<std::vector<T>*>(p); });
+  owned.release();
+  return py::array_t<T>(static_cast<py::ssize_t>(raw->size()), raw->data(), owner);
+}
+
+py::tuple project_annotation_cpu(Points xyz, Indices input_map, Points pose,
+                                 double fx, double fy, double cx, double cy,
+                                 std::int32_t width, std::int32_t height,
+                                 double radius, Index max_px, double tolerance, double gap) {
+  if (xyz.ndim() != 2 || xyz.shape(1) != 3 || input_map.ndim() != 1 ||
+      input_map.shape(0) != xyz.shape(0) || pose.ndim() != 2 || pose.shape(0) != 4 || pose.shape(1) != 4) {
+    throw std::invalid_argument("expected Nx3 points, N input map indices and 4x4 pose");
+  }
+  const auto* t = pose.data();
+  for (int j = 0; j < 4; ++j) {
+    const double target = j==3 ? 1. : 0.;
+    if (!(std::abs(t[12+j]-target) <= 1e-8+1e-5*target)) {
+      throw std::invalid_argument("invalid homogeneous camera pose");
+    }
+  }
+  supermap_kernels::PinholeCamera camera{};
+  for (int row = 0; row < 3; ++row) {
+    for (int col = 0; col < 3; ++col) camera.rotation[3*row+col] = t[4*row+col];
+    camera.translation[row] = t[4*row+3];
+  }
+  camera.fx=fx; camera.fy=fy; camera.cx=cx; camera.cy=cy; camera.width=width; camera.height=height;
+  supermap_kernels::CameraProjection result;
+  const auto* points = xyz.data();
+  const auto* map = input_map.data();
+  const auto n = static_cast<std::size_t>(xyz.shape(0));
+  {
+    py::gil_scoped_release release;
+    result = supermap_kernels::project_annotation_cpu(points, map, n, camera, radius, max_px, tolerance, gap);
+  }
+  py::array_t<bool> visible(static_cast<py::ssize_t>(result.visible.size()));
+  if (!result.visible.empty()) std::copy(result.visible.begin(), result.visible.end(), visible.mutable_data());
+  return py::make_tuple(vector_array(std::move(result.index)), vector_array(std::move(result.v)),
+      vector_array(std::move(result.u)), vector_array(std::move(result.depth)),
+      vector_array(std::move(result.nearest)), visible);
+}
+
+py::tuple vote_camera_labels_cpu(Labels labels,
+                                 py::array_t<float, py::array::c_style | py::array::forcecast> weights,
+                                 std::int32_t unknown) {
+  if (labels.ndim() != 2 || weights.ndim() != 2 || labels.shape(0) != weights.shape(0) ||
+      labels.shape(1) != weights.shape(1) || labels.shape(0) > 4) {
+    throw std::invalid_argument("expected matching camera-by-point arrays (at most four cameras)");
+  }
+  const auto n = labels.shape(1);
+  py::array_t<std::int32_t> winner(n);
+  py::array_t<float> best(n);
+  py::array_t<std::uint32_t> sources(n);
+  const auto* ids = labels.data();
+  const auto* weight = weights.data();
+  auto* won = winner.mutable_data(); auto* score = best.mutable_data(); auto* source = sources.mutable_data();
+  const auto k = static_cast<std::size_t>(labels.shape(0));
+  {
+    py::gil_scoped_release release;
+    supermap_kernels::vote_camera_labels_cpu(ids, weight, k, static_cast<std::size_t>(n), unknown, won, score, source);
+  }
+  return py::make_tuple(winner,best,sources);
+}
+
 template<class Project>
 py::tuple project_pinhole_batch(Points xyz, Points poses, Points intrinsics, const py::array& image_sizes, Project project) {
   if (xyz.ndim() != 2 || xyz.shape(1) != 3 || poses.ndim() != 3 ||
@@ -1081,6 +1151,13 @@ PYBIND11_MODULE(_native, m) {
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
   m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
         "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");
+  m.def("project_annotation_cpu", &project_annotation_cpu, py::arg("points"), py::arg("input_map"),
+        py::arg("world_from_camera"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
+        py::arg("width"), py::arg("height"), py::arg("radius_m"), py::arg("max_px"),
+        py::arg("tolerance"), py::arg("gap_m"),
+        "Compact indexed projection, nearest pixel depth and footprint visibility in original scan order.");
+  m.def("vote_camera_labels_cpu", &vote_camera_labels_cpu, py::arg("labels"), py::arg("weights"), py::arg("unknown") = 0,
+        "Deterministic camera-order float32 voting for up to four cameras.");
   m.def("project_pinhole_cpu", [](Points xyz, Points poses, Points intrinsics, const py::array& image_sizes) {
     return project_pinhole_batch(xyz, poses, intrinsics, image_sizes, supermap_kernels::project_pinhole_cpu);
   }, py::arg("points"), py::arg("world_from_camera"), py::arg("intrinsics"), py::arg("image_sizes"),

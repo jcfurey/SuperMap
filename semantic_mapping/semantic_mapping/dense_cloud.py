@@ -644,41 +644,45 @@ class DenseCloudPipeline:
         if abs(camera.stamp-self.stamp) > self.config.max_camera_time_delta:
             raise ValueError("camera labels are stale or unsynchronized with the latest cloud")
         transform = np.asarray(camera.T_world_from_camera)
-        valid = np.flatnonzero(self._input_map >= 0)
-        # Inverse of a rigid world-from-camera transform, without mutating inputs.
-        cam = (self._input[valid]-transform[:3, 3]) @ transform[:3, :3]
-        front = cam[:, 2] > 1e-6
-        valid, cam = valid[front], cam[front]
         intr = camera.intrinsics
-        with np.errstate(over="ignore", invalid="ignore"):
-            u = np.round(intr.fx*cam[:, 0]/cam[:, 2]+intr.cx)
-            v = np.round(intr.fy*cam[:, 1]/cam[:, 2]+intr.cy)
-        # Pixel centres are integer coordinates (as for CameraInfo K/P and the
-        # object pipeline): round, not floor, which shifted every label half a
-        # pixel down and right, onto the ground below an object's base.
-        inside = (u >= 0) & (u < intr.width) & (v >= 0) & (v < intr.height)
-        valid, cam = valid[inside], cam[inside]
-        u, v = u[inside].astype(np.int64), v[inside].astype(np.int64)
-        pixel = v*intr.width+u
-        depth_buffer = np.full(intr.width*intr.height, np.inf)
-        np.minimum.at(depth_buffer, pixel, cam[:, 2])
-        # Optionally expose the calibrated, pre-splat projection to other
-        # segmentation consumers of this same scan. Each can still apply
-        # its own near-plane and pixel-depth visibility tolerance.
-        self.pixel_projection = ((valid, v, u, cam[:, 2].copy(), depth_buffer[pixel])
-                                 if record_projection else None)
-        visible = cam[:, 2] <= depth_buffer[pixel]+self.config.camera_depth_tolerance
-        # Sparse LiDAR leaves holes between foreground returns; a footprint
-        # z-buffer keeps background points behind them from looking visible.
-        splat = splat_depth_buffer(u, v, cam[:, 2], max(intr.fx, intr.fy), intr.width, intr.height,
-                                   self.config.camera_splat_radius, self.config.camera_max_splat_pixels)
-        visible &= cam[:, 2] <= splat[pixel]+max(self.config.camera_depth_tolerance,
+        kernels = native.annotation_kernels if self.config.native_kernels else None
+        if kernels is not None and hasattr(kernels, "project_annotation_cpu"):
+            valid, v, u, depth, nearest, visible = kernels.project_annotation_cpu(
+                self._input, self._input_map, transform, intr.fx, intr.fy, intr.cx, intr.cy,
+                intr.width, intr.height, self.config.camera_splat_radius, self.config.camera_max_splat_pixels,
+                self.config.camera_depth_tolerance, self.config.camera_splat_occlusion_gap)
+        else:
+            valid = np.flatnonzero(self._input_map >= 0)
+            # Inverse of a rigid world-from-camera transform, without mutating inputs.
+            cam = (self._input[valid]-transform[:3, 3]) @ transform[:3, :3]
+            front = cam[:, 2] > 1e-6
+            valid, cam = valid[front], cam[front]
+            with np.errstate(over="ignore", invalid="ignore"):
+                u = np.round(intr.fx*cam[:, 0]/cam[:, 2]+intr.cx)
+                v = np.round(intr.fy*cam[:, 1]/cam[:, 2]+intr.cy)
+            # Pixel centres are integer coordinates: round, not floor.
+            inside = (u >= 0) & (u < intr.width) & (v >= 0) & (v < intr.height)
+            valid, depth = valid[inside], cam[inside, 2]
+            u, v = u[inside].astype(np.int64), v[inside].astype(np.int64)
+            pixel = v*intr.width+u
+            depth_buffer = np.full(intr.width*intr.height, np.inf)
+            np.minimum.at(depth_buffer, pixel, depth)
+            nearest = depth_buffer[pixel]
+            visible = depth <= nearest+self.config.camera_depth_tolerance
+            # A footprint keeps background returns behind sparse foreground
+            # samples from looking visible to the displaced camera.
+            splat = splat_depth_buffer(u, v, depth, max(intr.fx, intr.fy), intr.width, intr.height,
+                                       self.config.camera_splat_radius, self.config.camera_max_splat_pixels)
+            visible &= depth <= splat[pixel]+max(self.config.camera_depth_tolerance,
                                                  self.config.camera_splat_occlusion_gap)
+        # Shared pre-splat projection for the other comparison consumers. Their
+        # near-plane and visibility policy remains separate from SuperMap's.
+        self.pixel_projection = ((valid, v, u, depth.copy(), nearest) if record_projection else None)
         if camera.depth is not None:
             measured = np.asarray(camera.depth)[v, u]
             visible &= (np.isfinite(measured) & (measured > 0)
-                        & (np.abs(cam[:, 2]-measured) <= self.config.camera_depth_tolerance))
-        valid, u, v, depth = valid[visible], u[visible], v[visible], cam[visible, 2]
+                        & (np.abs(depth-measured) <= self.config.camera_depth_tolerance))
+        valid, u, v, depth = valid[visible], u[visible], v[visible], depth[visible]
         visible_points = np.zeros(len(self._input), dtype=bool)
         visible_points[valid] = True
         point_label = np.zeros(len(valid), np.int32)

@@ -40,3 +40,8 @@ except ImportError:
 
 if CUDA_COMPILED:
     from supermap_kernels._native import CudaProjectionWorkspace  # noqa: F401
+
+try:
+    from supermap_kernels._native import project_annotation_cpu, vote_camera_labels_cpu  # noqa: F401
+except ImportError:
+    pass

@@ -22,6 +22,9 @@ void project_pinhole_cpu(const double* xyz, std::size_t points,
                          const PinholeCamera* cameras, std::size_t count,
                          std::int32_t* u, std::int32_t* v, double* depth);
 
+// Calibration preflight shared by projection and camera annotation.
+void validate_pinhole_camera(const PinholeCamera& camera);
+
 // Shared preflight used by CPU and CUDA before touching output buffers.
 std::size_t validate_projection(const double* xyz, std::size_t points,
                                 const PinholeCamera* cameras, std::size_t count,

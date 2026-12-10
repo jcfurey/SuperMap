@@ -501,6 +501,20 @@ thread team would cost more than it saves and compete with NumPy's BLAS threads.
 the fallback, and the dense result reports the backend in
 `stats["segmentation_backend"]`.
 
+**Native camera annotation.** The compact C++ projection/visibility path
+(`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
+runs by default with the compiled kernels. It filters the mapper's valid
+input points, emits original scan indices in order, saves pre-footprint
+nearest depths for shared consumers, then applies pixel and footprint
+occlusion using one depth image rather than two. Measured camera depth,
+mask/foreground/ground policy and map state retain their existing Python
+logic. The native four-camera vote kernel uses float32 sums in camera
+order, preserves first-camera ties and source bits, and falls back to the
+general reference vote for other dtypes or camera counts. Set
+`SUPERMAP_NATIVE_ANNOTATION=0` to independently restore the old projection
+and voting path without disabling the other compiled geometry kernels.
+Older installed extensions without these entry points also fall back.
+
 **Optional batched projection prototype.** The core library also exports
 `project_pinhole_cpu`; the Python binding accepts `(N, 3)` world coordinates,
 `(C, 4, 4)` world-from-camera poses, `(C, 4)` `[fx, fy, cx, cy]` intrinsics,

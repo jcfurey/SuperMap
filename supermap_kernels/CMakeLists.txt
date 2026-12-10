@@ -17,7 +17,7 @@ find_package(OpenMP COMPONENTS CXX)
 
 # Reusable pure C++ kernel library. Python and future ROS/native users
 # share implementations instead of translating the same loops twice.
-add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp)
+add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp)
 set_target_properties(supermap_kernel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(supermap_kernel_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -95,6 +95,9 @@ else()
     add_executable(test_pinhole_projection test/test_pinhole_projection.cpp)
     target_link_libraries(test_pinhole_projection PRIVATE supermap_kernel_core)
     add_test(NAME native_pinhole_projection COMMAND test_pinhole_projection)
+    add_executable(test_camera_annotation test/test_camera_annotation.cpp)
+    target_link_libraries(test_camera_annotation PRIVATE supermap_kernel_core)
+    add_test(NAME native_camera_annotation COMMAND test_camera_annotation)
   endif()
   ament_package()
 endif()

@@ -384,3 +384,58 @@ def test_batched_projection_rejects_invalid_inputs(projector):
         with pytest.raises(ValueError):
             projector(*args)
     np.testing.assert_array_equal(projector(points, poses, intrinsics, sizes)[0], np.full((1, 4), 3))
+
+
+@pytest.mark.parametrize("radius", [0., .05, .5])
+def test_compact_annotation_projection_parity(radius, monkeypatch):
+    if not hasattr(K, "project_annotation_cpu"):
+        pytest.skip("older native kernel build")
+    rng = np.random.default_rng(97)
+    points = rng.normal(size=(6000, 3)) * [3., 2., 5.]
+    points = np.vstack((points, [[0., 0., 1.], [0., 0., 2.], [.01, 0., 3.], [0., 0., -1.],
+                                 [0., 0., 1e-6], [np.nan, 0., 1.], [0., np.inf, 1.]]))
+    mapping = np.arange(len(points), dtype=np.int64)
+    mapping[::5] = -1  # rejected geometry cannot be an occluder
+    pose = np.eye(4)
+    angle = .42
+    pose[:3, :3] = [[np.cos(angle), 0, np.sin(angle)], [0, 1, 0], [-np.sin(angle), 0, np.cos(angle)]]
+    pose[:3, 3] = [.1, -.2, .3]
+    fx, fy, cx, cy, w, h = 110., 109., 80., 60., 160, 120
+    ref_u, ref_v, ref_z = _projection_reference(points, pose[None], np.array([[fx, fy, cx, cy]]), np.array([[w,h]]))
+    valid = np.flatnonzero((mapping >= 0) & (ref_u[0] >= 0))
+    u, v, z = ref_u[0,valid], ref_v[0,valid], ref_z[0,valid]
+    pixel = v*w+u
+    nearest = np.full(w*h, np.inf)
+    np.minimum.at(nearest,pixel,z)
+    monkeypatch.setattr(native,"kernels",None)
+    splat = geometry_utils.splat_depth_buffer(u,v,z,max(fx,fy),w,h,radius,8)
+    expected_visible = (z <= nearest[pixel]+.05) & (z <= splat[pixel]+.3)
+    actual = K.project_annotation_cpu(points,mapping,pose,fx,fy,cx,cy,w,h,radius,8,.05,.3)
+    for a,b in zip(actual[:3],(valid,v,u)):
+        np.testing.assert_array_equal(a,b)
+    np.testing.assert_allclose(actual[3],z,atol=1e-12,rtol=1e-12)
+    np.testing.assert_allclose(actual[4],nearest[pixel],atol=1e-12,rtol=1e-12)
+    np.testing.assert_array_equal(actual[5],expected_visible)
+    assert actual[5].dtype == np.bool_
+    empty = K.project_annotation_cpu(points,np.full_like(mapping,-1),pose,fx,fy,cx,cy,w,h,radius,8,.05,.3)
+    assert all(x.shape == (0,) for x in empty)
+
+
+@pytest.mark.parametrize("unknown", [-1,0])
+def test_four_camera_vote_native_matches_reference(unknown):
+    from semantic_mapping.multi_camera import vote_labels
+    if not hasattr(K,"vote_camera_labels_cpu"):
+        pytest.skip("older native kernel build")
+    rng = np.random.default_rng(33)
+    for k in range(5):
+        for n in (0,1,7,10000):
+            ids = rng.integers(-1,7,size=(k,n),dtype=np.int32)
+            weights = rng.uniform(-.1,1.,size=ids.shape).astype(np.float32)
+            if n >= 7 and k >= 2:
+                # Equal score, identical label, unknown, and non-finite weights.
+                ids[:2,:4] = [[1,2,unknown,3],[2,2,1,4]]
+                weights[:2,:4] = [[.5,.1,.99,np.nan],[.5,.2,.1,np.inf]]
+            expected = vote_labels(ids,weights,unknown,use_native=False)
+            actual = K.vote_camera_labels_cpu(ids,weights,unknown)
+            for a,b in zip(actual,expected):
+                np.testing.assert_array_equal(a,b)

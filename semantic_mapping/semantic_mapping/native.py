@@ -22,3 +22,6 @@ except ImportError:  # optional: everything falls back to NumPy/SciPy
 kernels = None
 if getattr(_module, "API_VERSION", None) == API_VERSION and os.environ.get("SUPERMAP_NATIVE_KERNELS", "1") != "0":
     kernels = _module
+
+# Independently ablate the annotation migration while retaining native geometry.
+annotation_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_ANNOTATION", "1") != "0" else None
