@@ -76,7 +76,7 @@ from semantic_mapping.dense_cloud import rigid_transform
 from semantic_mapping.dense_cloud_io import (
     AnnotationLimits, camera_labels_from_msg, decode_mask_runs, _transform_msg_to_se3,
 )
-from semantic_mapping import landmarks, native, object_records, oriented_boxes, persistent_obb
+from semantic_mapping import landmarks, native, object_records, oriented_boxes, persistent_obb, structural_landmarks
 from semantic_mapping.geometry_utils import invert_se3, occlusion_grid_for, rasterize_depth, transform_points
 from semantic_mapping.pipeline import FrameResult, PipelineConfig, SemanticMappingPipeline
 from semantic_mapping.pose_graph import (
@@ -418,6 +418,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
         d("obb_show_history", False, "Show explicitly historical, placed OBBs in persistent mode.")
         d("landmark_review", False, "Enable review-only independent scan landmark qualification; no pose feedback.")
         d("landmark_review_topic", "landmark_review", "Versioned diagnostic reference and disjoint held-out face measurements.")
+        d("structural_landmark_review",False,"Review one-sided structural planes and co-observed edges; no pose feedback.")
+        d("structural_review_topic","structural_landmark_review","Capture-local structural review diagnostics.")
+        for name,value in vars(structural_landmarks.StructuralPolicy()).items():
+            d("structural_"+name,value,"Structural review policy: "+name)
         for name,value in vars(landmarks.LandmarkPolicy()).items():
             d("landmark_"+name,list(value) if name=="static_labels" else value,"O4 review policy: "+name)
         for name,value in vars(persistent_obb.ObbTemporalPolicy()).items():
@@ -672,6 +676,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 for name in vars(landmarks.LandmarkPolicy())})
             self.pipeline.enable_landmark_review(policy)
             self.get_logger().info("O4 independent landmark review enabled; localization feedback disabled")
+        if bool(self._param("structural_landmark_review")):
+            self.pipeline.enable_structural_review(structural_landmarks.StructuralPolicy(**{
+                name:self._param("structural_"+name) for name in vars(structural_landmarks.StructuralPolicy())}))
+            self.get_logger().info("O4.1 structural plane/edge shadow review enabled")
         self._obb_marker_ids=set()
         self._obb_reset_pending=True
         self._obb_metrics={}
@@ -1006,6 +1014,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
                                 if self._object_box_mode=="normal_obb" else None)
         self.landmark_review_pub=(self._publisher(String,"landmark_review_topic",_MAP_QOS)
                                   if self.pipeline._landmark_tracker is not None else None)
+        self.structural_review_pub=(self._publisher(String,"structural_review_topic",_MAP_QOS)
+                                    if self.pipeline._structural_tracker is not None else None)
         self.objects_pub = self._publisher(Detection3DArray, "objects_topic", _MAP_QOS)
         self.annotated_image_pub = self._publisher(Image, "annotated_image_topic", _IMAGE_QOS)
         self.semantic_image_pub = (
@@ -1084,6 +1094,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
         if tracker is not None:
             for key,value in tracker.last_metrics.items():
                 stat.add("landmark_"+key,str(value))
+        tracker=getattr(getattr(self,"pipeline",None),"_structural_tracker",None)
+        if tracker is not None:
+            for key,value in tracker.last_metrics.items():
+                stat.add("structural_"+key,str(value))
         stat.add("pending_frames", str(len(self._pending_frames)))
         stat.add("frames_waiting_for_tf", str(len(self._tf_waiting)))
         stat.add("detector_busy", str(self._detector_in_flight is not None))
@@ -1170,6 +1184,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
             snapshot.object_map = copy.deepcopy(self.pipeline.object_map)
             if self.pipeline._landmark_tracker is not None:
                 snapshot._landmark_tracker=copy.deepcopy(self.pipeline._landmark_tracker)
+            if self.pipeline._structural_tracker is not None:
+                snapshot._structural_tracker=copy.deepcopy(self.pipeline._structural_tracker)
             metadata = {"world_frame": self.world_frame}
             if self._pending_pose_provenance is not None:
                 metadata["pose_provenance"] = copy.deepcopy(self._pending_pose_provenance)
@@ -1633,9 +1649,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
                         or self._pending_pose_provenance is not None and not
                         self._capture_registry.matches_graph(self._pending_pose_provenance, field)):
                     self._pose_graph_blocked = True
-                    tracker=self.pipeline._landmark_tracker
-                    if tracker is not None and tracker.revoke_all("graph_mismatch"):
-                        self._publish_landmark_review()
+                    changed_review=False
+                    for tracker in self.pipeline.review_trackers():
+                        changed_review=tracker.revoke_all("graph_mismatch") or changed_review
+                    if changed_review:self._publish_landmark_review()
                     raise ValueError("different pose graph; refusing to mix capture provenance")
                 self._pose_graph_blocked = False
                 if previous is not None and field.revision <= previous.revision:
@@ -1645,9 +1662,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 restored_obb=restoring and self.pipeline._obb_correction_changed
                 restored_landmark=restoring and self.pipeline._landmark_correction_changed
                 canonical_captures=self.pipeline.used_captures(include_landmarks=False)
-                tracker=self.pipeline._landmark_tracker
                 invalid_anchors=set()
-                if tracker is not None:
+                for tracker in self.pipeline.review_trackers():
                     for i in tracker.used_captures():
                         capture=self._capture_registry.captures.get(i)
                         if capture is None or field.session_for(capture.stamp)!=capture.session or capture.session not in field.keyframes:
@@ -2257,6 +2273,12 @@ class SemanticMappingNode(AutostartLifecycleNode):
                     self.pipeline._landmark_tracker.snapshot(),allow_nan=False)))
             except Exception as exc:
                 self.get_logger().warning(f"landmark review publication failed: {exc}",throttle_duration_sec=5.)
+        if getattr(self,"structural_review_pub",None) is not None:
+            try:
+                self.structural_review_pub.publish(String(data=json.dumps(
+                    self.pipeline._structural_tracker.snapshot(compact=True),allow_nan=False)))
+            except Exception as exc:
+                self.get_logger().warning(f"structural review publication failed: {exc}",throttle_duration_sec=5.)
 
     def _publish_object_points(self, result: FrameResult, header: Header) -> None:
         # One structured array for the whole map, serialized by create_cloud in

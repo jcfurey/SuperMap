@@ -655,6 +655,20 @@ qualification. O4 does not publish localization factors, estimate a
 robot pose, or change the AABB/OBB mapping path. Real revisit validation
 and uncertainty calibration are still required.
 
+**Structural landmark review (O4.1).** Add
+`structural_landmark_review:=true` in the O4 mode to review independently
+fitted one-sided structural planes and co-observed edges even when the
+associated object's OBB is provisional. Native reliable normals seed
+bounded source-frame plane consensus; measured tangent witnesses must
+overlap in separated views. Freeze reference geometry before a later
+independent return, and require physical adjacency of two planes in
+the same training/held-out scans for an edge. A plane exposes only one
+translationally observable direction; an edge exposes two, never an
+invented 3D center. Untrusted direct masks may report explicitly
+unqualified diagnostic plane fits, but cannot enter the reference
+registry. The compact review topic excludes bulk support witnesses;
+the map-save artifact retains them. No localization feedback.
+
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
 runs by default with the compiled kernels. It filters the mapper's valid

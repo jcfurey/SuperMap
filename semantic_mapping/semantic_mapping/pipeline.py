@@ -32,7 +32,7 @@ from semantic_mapping.geometry_utils import (
     parse_size_limits,
     transform_points,
 )
-from semantic_mapping import landmarks, persistent_obb
+from semantic_mapping import landmarks, persistent_obb, structural_landmarks
 from semantic_mapping.object_map import ObjectMap
 from semantic_mapping.types import Detection2D, ObjectInstance, ObjectStatus, Observation
 
@@ -468,6 +468,7 @@ class SemanticMappingPipeline:
         self._obb_tracker = None
         self._obb_correction_changed = False
         self._landmark_tracker = None
+        self._structural_tracker = None
         self._landmark_correction_changed = False
         self._frame_index = 0
         self._last_stamp: float | None = None
@@ -488,6 +489,15 @@ class SemanticMappingPipeline:
         self._landmark_tracker=landmarks.LandmarkTracker(policy,self._obb_tracker.normal_policy,
                                                          self._obb_tracker.context)
 
+    def enable_structural_review(self,policy):
+        if self._landmark_tracker is None:
+            raise ValueError("structural review requires the O4 qualified scan path")
+        self._structural_tracker=structural_landmarks.StructuralTracker(
+            policy,self._landmark_tracker.policy,self._obb_tracker.normal_policy,self._obb_tracker.context)
+
+    def review_trackers(self):
+        return tuple(t for t in (self._landmark_tracker,self._structural_tracker) if t is not None)
+
     # ------------------------------------------------------------ persistence
     def save(self, path: str | Path, metadata: dict | None = None) -> Path:
         """Write the current map M_t to a directory (see :mod:`semantic_mapping.persistence`)."""
@@ -496,6 +506,8 @@ class SemanticMappingPipeline:
             # Export a frozen review artifact, not a trusted resumable pose
             # factor. Loading a map deliberately starts the review afresh.
             metadata["landmark_review"]=self._landmark_tracker.snapshot()
+        if self._structural_tracker is not None:
+            metadata["structural_landmark_review"]=self._structural_tracker.snapshot()
         return persistence.save_map(self.object_map,path,metadata=metadata)
 
     def load(self, path: str | Path, resume: bool = True, validate_header=None) -> dict:
@@ -533,8 +545,8 @@ class SemanticMappingPipeline:
         described in :meth:`load`.
         """
         self._last_stamp = None
-        if self._landmark_tracker is not None:
-            self._landmark_tracker.clear()
+        for tracker in self.review_trackers():
+            tracker.clear()
         self._camera_tracks.clear()
         self._source_tracks.clear()
         for obj in self.object_map.objects.values():
@@ -832,8 +844,9 @@ class SemanticMappingPipeline:
             used.add(obj.box_capture)
             used.update(obj.trajectory_capture)
             used.update(persistent_obb.used_anchors(obj.obb_state))
-        if include_landmarks and self._landmark_tracker is not None:
-            used.update(self._landmark_tracker.used_captures())
+        if include_landmarks:
+            for tracker in self.review_trackers():
+                used.update(tracker.used_captures())
         return used
 
     def clear_pose_provenance(self):
@@ -850,19 +863,20 @@ class SemanticMappingPipeline:
             self._obb_tracker.clear()
             self._obb_tracker.context=persistent_obb.ObbContext(self._obb_tracker.context.world_frame)
 
-        if self._landmark_tracker is not None:
-            self._landmark_tracker.clear()
-            self._landmark_tracker.context=self._obb_tracker.context
+        for tracker in self.review_trackers():
+            tracker.clear()
+            tracker.context=self._obb_tracker.context
 
     def _correct_landmarks(self,deltas,context,invalid_anchors):
         self._landmark_correction_changed=False
-        if self._landmark_tracker is not None:
+        for tracker in self.review_trackers():
             try:
                 affected=set(deltas)|set(invalid_anchors)
-                self._landmark_correction_changed=self._landmark_tracker.correct(
-                    self.object_map,affected,context)
+                self._landmark_correction_changed=(tracker.correct(self.object_map,affected,context)
+                    or self._landmark_correction_changed)
             except Exception:
-                self._landmark_correction_changed=self._landmark_tracker.revoke_all("correction_review_error")
+                self._landmark_correction_changed=(tracker.revoke_all("correction_review_error")
+                    or self._landmark_correction_changed)
 
     def apply_pose_corrections(self, deltas, *, obb_context=None, landmark_invalid_anchors=()):
         """Reproject each acquired point and temporal location without changing ID/evidence."""
@@ -969,6 +983,8 @@ class SemanticMappingPipeline:
         self._rebase_stamps_for(observation.stamp)
         landmark_priors=(self._landmark_tracker.priors(self.object_map)
                          if self._landmark_tracker is not None else None)
+        structural_priors=(self._structural_tracker.priors(self.object_map)
+                           if self._structural_tracker is not None else None)
         self._last_stamp = observation.stamp
         self._frame_index += 1
         t_start = time.perf_counter()
@@ -1392,6 +1408,16 @@ class SemanticMappingPipeline:
                 self._landmark_tracker.revoke_all("review_error")
                 self._landmark_tracker.last_metrics={"errors":1}
         t_landmark=time.perf_counter()
+        if self._structural_tracker is not None:
+            try:
+                self._structural_tracker.update(self.object_map,observation,structural_priors,
+                    detection_instance_ids,fusion_points,set(merged)|set(merged.values())|
+                    set(reconciled)|set(reconciled.values()),self._obb_tracker.context,
+                    cfg.min_depth_m,cfg.max_depth_m or np.inf)
+            except Exception:
+                self._structural_tracker.revoke_all("review_error")
+                self._structural_tracker.last_metrics={"errors":1}
+        t_structural=time.perf_counter()
 
         return FrameResult(
             objects=list(self.object_map.objects.values()),
@@ -1406,9 +1432,11 @@ class SemanticMappingPipeline:
                 "associate": t_associate - t_backproject,
                 "map_update": t_update - t_associate,
                 "scene_graph": t_graph - t_update,
-                "total": t_landmark - t_start if self._landmark_tracker is not None else (
-                    t_obb - t_start if self._obb_tracker is not None else t_graph - t_start),
+                "total": t_structural - t_start if self._structural_tracker is not None else (
+                    t_landmark - t_start if self._landmark_tracker is not None else (
+                    t_obb - t_start if self._obb_tracker is not None else t_graph - t_start)),
                 **({"obb":t_obb-t_graph} if self._obb_tracker is not None else {}),
                 **({"landmark_review":t_landmark-t_obb} if self._landmark_tracker is not None else {}),
+                **({"structural_review":t_structural-t_landmark} if self._structural_tracker is not None else {}),
             },
         )

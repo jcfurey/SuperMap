@@ -166,6 +166,16 @@ def _rotation(yaw):
     return np.array([[c,-s,0.],[s,c,0.],[0.,0.,1.]])
 
 
+def valid_scan_context(scan):
+    T=scan.T_world_from_cloud
+    return (type(scan.stamp_ns) is int and scan.stamp_ns>=0 and bool(scan.frame)
+            and type(scan.session) is int and scan.session>=0 and T.shape==(4,4)
+            and np.isfinite(T).all()
+            and np.allclose(T[3],[0.,0.,0.,1.],rtol=0.,atol=1e-6)
+            and np.allclose(T[:3,:3].T@T[:3,:3],np.eye(3),rtol=0.,atol=1e-6)
+            and np.linalg.det(T[:3,:3])>0)
+
+
 def visible_return_indices(scan, intrinsics, min_depth=0., max_depth=math.inf):
     """Reproduce measured raster pixel selection, retaining source indices."""
     p=np.asarray(scan.points_camera, dtype=np.float64)
@@ -572,14 +582,7 @@ class LandmarkTracker:
         if (scan is None or not observation.detections_evaluated or not object_map.allow_mask_geometry
                 or observation.capture_id<0 or not context.graph_id):
             counts["no_qualified_direct_scan"]+=1
-        elif (type(scan.stamp_ns) is not int or scan.stamp_ns<0 or not scan.frame
-              or type(scan.session) is not int or scan.session<0
-              or scan.T_world_from_cloud.shape!=(4,4)
-              or not np.isfinite(scan.T_world_from_cloud).all()
-              or not np.allclose(scan.T_world_from_cloud[3],[0.,0.,0.,1.],rtol=0.,atol=1e-6)
-              or not np.allclose(scan.T_world_from_cloud[:3,:3].T@scan.T_world_from_cloud[:3,:3],
-                                 np.eye(3),rtol=0.,atol=1e-6)
-              or np.linalg.det(scan.T_world_from_cloud[:3,:3])<0):
+        elif not valid_scan_context(scan):
             counts["invalid_scan_context"]+=1
         elif (not math.isfinite(scan.motion_bound_m) or scan.motion_bound_m<0
                 or (policy.max_motion_bound_m>0 and scan.motion_bound_m>policy.max_motion_bound_m)):
