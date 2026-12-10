@@ -16,15 +16,20 @@
 #include <pybind11/pybind11.h>
 #include "supermap_kernels/mask_runs.hpp"
 #include "supermap_kernels/camera_annotation.hpp"
+#include "supermap_kernels/voxel_index.hpp"
+#include "spatial_grid.hpp"
+#include "surface_math.hpp"
 #include "supermap_kernels/pinhole_projection.hpp"
 #ifdef SUPERMAP_HAS_CUDA
 #include "supermap_kernels/cuda_projection.hpp"
 #include "supermap_kernels/cuda_annotation.hpp"
+#include "supermap_kernels/cuda_surface_graph.hpp"
 #endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -92,86 +97,33 @@ void check_coordinates(const double* p, Index n, double radius, const char* name
 
 // ----------------------------------------------------------------------------- grid
 
-struct Cell {
-  std::int64_t x, y, z;
-  bool operator==(const Cell& other) const { return x == other.x && y == other.y && z == other.z; }
-  bool operator<(const Cell& other) const {
-    return x != other.x ? x < other.x : (y != other.y ? y < other.y : z < other.z);
-  }
-};
+using supermap_kernels::detail::Cell;
+using supermap_kernels::detail::Grid;
+using supermap_kernels::detail::squared_distance;
+using supermap_kernels::detail::normal_from;
+using supermap_kernels::detail::keep_edge;
 
-struct CellHash {
-  std::size_t operator()(const Cell& c) const noexcept {
-    std::uint64_t h = static_cast<std::uint64_t>(c.x) * 0x9E3779B97F4A7C15ull;
-    h ^= static_cast<std::uint64_t>(c.y) + 0x7F4A7C159E3779B9ull + (h << 6) + (h >> 2);
-    h ^= static_cast<std::uint64_t>(c.z) + 0x94D049BB133111EBull + (h << 6) + (h >> 2);
-    h ^= h >> 31;
-    h *= 0xBF58476D1CE4E5B9ull;
-    h ^= h >> 27;
-    return static_cast<std::size_t>(h);
-  }
-};
-
-// Points bucketed into cubic cells slightly larger than the search radius, so
-// every point within the radius of a query lies in the query's cell or one of
-// its 26 neighbours. Points are stored cell by cell for sequential scans.
-class Grid {
- public:
-  Grid(const double* points, Index n, double radius) : cell_size_(radius * (1.0 + 1e-6)) {
-    if (!(radius > 0) || !std::isfinite(radius)) throw std::invalid_argument("radius must be finite and positive");
-    std::vector<std::pair<Cell, Index>> keyed(static_cast<std::size_t>(n));
-    for (Index i = 0; i < n; ++i) keyed[i] = {cell_of(points + 3 * i), i};
-    std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
-      return a.first == b.first ? a.second < b.second : a.first < b.first;
-    });
-    index_.resize(keyed.size());
-    coords_.resize(3 * keyed.size());
-    ranges_.reserve(keyed.size() / 4 + 1);
-    std::size_t start = 0;
-    for (std::size_t i = 0; i < keyed.size(); ++i) {
-      const Index source = keyed[i].second;
-      index_[i] = source;
-      for (int d = 0; d < 3; ++d) coords_[3 * i + d] = points[3 * source + d];
-      if (i + 1 == keyed.size() || !(keyed[i + 1].first == keyed[i].first)) {
-        ranges_.emplace(keyed[i].first, std::make_pair(start, i + 1));
-        start = i + 1;
-      }
-    }
-  }
-
-  Cell cell_of(const double* p) const {
-    return {static_cast<std::int64_t>(std::floor(p[0] / cell_size_)),
-            static_cast<std::int64_t>(std::floor(p[1] / cell_size_)),
-            static_cast<std::int64_t>(std::floor(p[2] / cell_size_))};
-  }
-
-  // Storage ranges of the 27 cells around ``cell`` that hold points.
-  void neighbourhood(const Cell& cell, std::vector<std::pair<std::size_t, std::size_t>>& out) const {
-    out.clear();
-    for (std::int64_t dx = -1; dx <= 1; ++dx)
-      for (std::int64_t dy = -1; dy <= 1; ++dy)
-        for (std::int64_t dz = -1; dz <= 1; ++dz) {
-          auto it = ranges_.find({cell.x + dx, cell.y + dy, cell.z + dz});
-          if (it != ranges_.end()) out.push_back(it->second);
-        }
-  }
-
-  const double* coords(std::size_t slot) const { return coords_.data() + 3 * slot; }
-  Index point_index(std::size_t slot) const { return index_[slot]; }
-
- private:
-  double cell_size_;
-  std::vector<Index> index_;
-  std::vector<double> coords_;
-  std::unordered_map<Cell, std::pair<std::size_t, std::size_t>, CellHash> ranges_;
-};
-
-inline double squared_distance(const double* a, const double* b) {
-  const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
-  return dx * dx + dy * dy + dz * dz;
-}
 
 using Neighbours = std::vector<std::pair<double, Index>>;
+using Ranges = std::vector<std::pair<std::size_t,std::size_t>>;
+
+// Same distance ordering and k-tie rule for grouped and arbitrary queries.
+void nearest_for_point(const Grid& grid,const double* q,const Ranges& ranges,double r2,
+                       std::size_t k,Neighbours& found) {
+  found.clear();
+  for (const auto& range:ranges) {
+    for (std::size_t slot=range.first;slot<range.second;++slot) {
+      const double d2=squared_distance(grid.coords(slot),q);
+      if (d2<r2) found.emplace_back(d2,grid.point_index(slot));
+    }
+  }
+  if (found.size()>k) {
+    std::nth_element(found.begin(),found.begin()+static_cast<std::ptrdiff_t>(k),found.end());
+    found.resize(k);
+  }
+  std::sort(found.begin(),found.end());
+}
+
 
 // Calls visit(i, neighbours) for every query position i in [0, m): the (at most)
 // k points with d^2 < r2 around points[index[i]], ordered by (d^2, point index).
@@ -201,19 +153,30 @@ void visit_nearest(const Grid& grid, const double* points, const Index* index, I
       for (std::size_t j = starts[g]; j < starts[g + 1]; ++j) {
         const Index i = queries[j].second;
         const double* q = points + 3 * index[i];
-        found.clear();
-        for (const auto& range : ranges) {
-          for (std::size_t slot = range.first; slot < range.second; ++slot) {
-            const double d2 = squared_distance(grid.coords(slot), q);
-            if (d2 < r2) found.emplace_back(d2, grid.point_index(slot));
-          }
-        }
-        if (found.size() > k) {
-          std::nth_element(found.begin(), found.begin() + static_cast<std::ptrdiff_t>(k), found.end());
-          found.resize(k);
-        }
-        std::sort(found.begin(), found.end());
+        nearest_for_point(grid,q,ranges,r2,k,found);
         visit(i, found);
+      }
+    }
+  }
+}
+
+// A fresh snapshot queries every stored point exactly once. Reuse the
+// already-sorted grid groups instead of constructing and sorting queries.
+// The callback's index is the ORIGINAL point index, not its storage slot.
+template<class Visit>
+void visit_all_nearest(const Grid& grid,double r2,std::size_t k,int threads,Visit visit) {
+  const auto& groups=grid.groups();
+#pragma omp parallel num_threads(threads)
+  {
+    Ranges ranges;
+    Neighbours found;
+#pragma omp for schedule(dynamic,8)
+    for (Index g=0;g<static_cast<Index>(groups.size());++g) {
+      const auto& group=groups[g];
+      grid.neighbourhood(group.cell,ranges);
+      for (auto i=group.begin;i<group.end;++i) {
+        nearest_for_point(grid,grid.coords(i),ranges,r2,k,found);
+        visit(grid.point_index(i),found);
       }
     }
   }
@@ -223,103 +186,7 @@ void visit_nearest(const Grid& grid, const double* points, const Index* index, I
 
 // Eigenvalues (ascending) and unit eigenvectors (columns of v) of a symmetric
 // 3x3 matrix by cyclic Jacobi rotations, accurate to machine precision.
-void symmetric_eigen3(const double m[3][3], double w[3], double v[3][3]) {
-  double a[3][3];
-  for (int i = 0; i < 3; ++i)
-    for (int j = 0; j < 3; ++j) {
-      a[i][j] = m[i][j];
-      v[i][j] = i == j ? 1.0 : 0.0;
-    }
-  static const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
-  const double scale = std::fabs(a[0][0]) + std::fabs(a[1][1]) + std::fabs(a[2][2]) + std::fabs(a[0][1]) +
-                       std::fabs(a[0][2]) + std::fabs(a[1][2]);
-  for (int sweep = 0; sweep < 64; ++sweep) {
-    // Rotations shrink the off-diagonal quadratically; stop at rounding level.
-    const double off = std::fabs(a[0][1]) + std::fabs(a[0][2]) + std::fabs(a[1][2]);
-    if (off <= 1e-15 * scale) break;
-    for (const auto& pq : pairs) {
-      const int p = pq[0], q = pq[1];
-      const double apq = a[p][q];
-      if (apq == 0.0) continue;
-      const double diff = a[q][q] - a[p][p];
-      if (sweep > 3 && std::fabs(apq) * 1e18 <= std::fabs(a[p][p]) && std::fabs(apq) * 1e18 <= std::fabs(a[q][q])) {
-        a[p][q] = a[q][p] = 0.0;  // negligible next to both diagonal entries
-        continue;
-      }
-      double t;
-      if (std::fabs(apq) * 1e18 <= std::fabs(diff)) {
-        t = apq / diff;
-      } else {
-        const double theta = 0.5 * diff / apq;
-        t = 1.0 / (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
-        if (theta < 0.0) t = -t;
-      }
-      const double c = 1.0 / std::sqrt(t * t + 1.0), s = t * c, tau = s / (1.0 + c);
-      a[p][p] -= t * apq;
-      a[q][q] += t * apq;
-      a[p][q] = a[q][p] = 0.0;
-      const int r = 3 - p - q;
-      const double arp = a[r][p], arq = a[r][q];
-      a[r][p] = a[p][r] = arp - s * (arq + tau * arp);
-      a[r][q] = a[q][r] = arq + s * (arp - tau * arq);
-      for (int i = 0; i < 3; ++i) {
-        const double vip = v[i][p], viq = v[i][q];
-        v[i][p] = vip - s * (viq + tau * vip);
-        v[i][q] = viq + s * (vip - tau * viq);
-      }
-    }
-  }
-  int order[3] = {0, 1, 2};
-  std::stable_sort(order, order + 3, [&](int x, int y) { return a[x][x] < a[y][y]; });
-  double vs[3][3];
-  for (int c = 0; c < 3; ++c) {
-    w[c] = a[order[c]][order[c]];
-    for (int i = 0; i < 3; ++i) vs[i][c] = v[i][order[c]];
-  }
-  for (int i = 0; i < 3; ++i)
-    for (int c = 0; c < 3; ++c) v[i][c] = vs[i][c];
-}
 
-// --------------------------------------------------------------------- kernels
-
-// PCA normal and planarity flag of one point from its neighbours (point
-// indices, nearest first; neighbour(j) gives the j-th), exactly as
-// semantic_mapping.dense_cloud._surface_normals computes them.
-template <class Neighbour>
-void normal_from(const double* p, std::size_t count, Neighbour neighbour, double* normal, bool* reliable) {
-  const double denominator = static_cast<double>(std::max<std::size_t>(count, 1));
-  double mean[3] = {0.0, 0.0, 0.0};
-  for (std::size_t j = 0; j < count; ++j)
-    for (int d = 0; d < 3; ++d) mean[d] += p[3 * neighbour(j) + d];
-  for (int d = 0; d < 3; ++d) mean[d] /= denominator;
-  double cov[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
-  for (std::size_t j = 0; j < count; ++j) {
-    double c[3];
-    for (int d = 0; d < 3; ++d) c[d] = p[3 * neighbour(j) + d] - mean[d];
-    for (int a = 0; a < 3; ++a)
-      for (int b = 0; b < 3; ++b) cov[a][b] += c[a] * c[b];
-  }
-  for (int a = 0; a < 3; ++a)
-    for (int b = 0; b < 3; ++b) cov[a][b] /= denominator;
-  double w[3], v[3][3];
-  symmetric_eigen3(cov, w, v);
-  for (int d = 0; d < 3; ++d) normal[d] = v[d][0];
-  *reliable = count >= 3 && w[1] > 1e-10 && w[0] <= 0.1 * std::max(w[0] + w[1] + w[2], 1e-12);
-}
-
-// Whether the graph keeps edge a-b (semantic_mapping.dense_cloud._surface_edges):
-// always unless both ends are planar, then only between aligned, coplanar normals.
-inline bool keep_edge(const double* p, const double* nv, const bool* rel, Index a, Index b, double cos_angle,
-                      double plane_tolerance) {
-  if (!(rel[a] && rel[b])) return true;
-  const double* na = nv + 3 * a;
-  const double* nb = nv + 3 * b;
-  const double delta[3] = {p[3 * b] - p[3 * a], p[3 * b + 1] - p[3 * a + 1], p[3 * b + 2] - p[3 * a + 2]};
-  const bool aligned = std::fabs(na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]) >= cos_angle;
-  const bool flat_a = std::fabs(na[0] * delta[0] + na[1] * delta[1] + na[2] * delta[2]) <= plane_tolerance;
-  const bool flat_b = std::fabs(nb[0] * delta[0] + nb[1] * delta[1] + nb[2] * delta[2]) <= plane_tolerance;
-  return aligned && flat_a && flat_b;
-}
 
 void check_radius(double radius) {
   if (!(radius > 0) || !std::isfinite(radius)) throw std::invalid_argument("radius must be finite and positive");
@@ -414,7 +281,11 @@ py::tuple surface_edges(Points points, Points normals, Flags reliable, Indices i
 // them); returns (normals, reliable, rows, cols) for all points.
 py::tuple surface_graph(Points points, Indices normal_index, Indices edge_index, double normal_radius,
                         double neighbor_radius, int max_neighbors, double cos_angle, double plane_tolerance,
-                        Points normals_in, Flags reliable_in, int workers) {
+                        Points normals_in, Flags reliable_in, int workers, bool reuse_grid=false, bool profile=false) {
+  using Clock=std::chrono::steady_clock;
+  const auto started=Clock::now();
+  const auto ms=[](auto duration){return std::chrono::duration<double,std::milli>(duration).count();};
+  double group_ms=0,grid_ms=0,neighbor_ms=0,normals_ms=0,edges_ms=0;
   const Index n = rows_of(points, "points");
   if (rows_of(normals_in, "normals") != n || reliable_in.ndim() != 1 || reliable_in.shape(0) != n) {
     throw std::invalid_argument("normals and reliable must have one row per point");
@@ -442,51 +313,74 @@ py::tuple surface_graph(Points points, Indices normal_index, Indices edge_index,
   std::vector<std::uint32_t> edge_counts(static_cast<std::size_t>(me), 0);
   {
     py::gil_scoped_release release;
-    // One neighbour list (point indices, nearest first) per distinct query point.
-    std::vector<Index> slot(static_cast<std::size_t>(n), -1), queries;
-    for (const Index* list : {nidx, eidx}) {
-      const Index count = list == nidx ? mn : me;
-      for (Index i = 0; i < count; ++i) {
-        if (slot[list[i]] < 0) {
-          slot[list[i]] = static_cast<Index>(queries.size());
-          queries.push_back(list[i]);
+    const auto grouping_start=Clock::now();
+    bool identity=reuse_grid && mn==n && me==n;
+    if (identity) for (Index i=0;i<n;++i) {
+      if (nidx[i]!=i || eidx[i]!=i) {identity=false;break;}
+    }
+    // One nearest list per distinct query. The full snapshot uses original
+    // point indices directly; partial/incremental calls preserve query order.
+    std::vector<Index> slot,queries;
+    if (!identity) {
+      slot.assign(static_cast<std::size_t>(n),-1);
+      const auto add_queries=[&](const Index* list,Index count) {
+        for (Index i=0;i<count;++i) if (slot[list[i]]<0) {
+          slot[list[i]]=static_cast<Index>(queries.size());queries.push_back(list[i]);
         }
-      }
+      };
+      add_queries(nidx,mn);add_queries(eidx,me);
     }
-    const Index q = static_cast<Index>(queries.size());
-    std::vector<std::int32_t> lists(static_cast<std::size_t>(q) * k);
-    std::vector<std::uint32_t> list_counts(static_cast<std::size_t>(q), 0);
-    const int threads = thread_count(workers, q, kParallelQueries);
-    if (q > 0) {
-      const Grid grid(p, n, radius);
-      visit_nearest(grid, p, queries.data(), q, radius * radius, k, threads, [&](Index i, const Neighbours& found) {
-        for (std::size_t j = 0; j < found.size(); ++j) lists[static_cast<std::size_t>(i) * k + j] = static_cast<std::int32_t>(found[j].second);
-        list_counts[i] = static_cast<std::uint32_t>(found.size());
-      });
+    const Index q=identity?n:static_cast<Index>(queries.size());
+    const auto query_slot=[&](Index a){return identity?a:slot[a];};
+    std::vector<std::int32_t> lists(static_cast<std::size_t>(q)*k);
+    std::vector<std::uint32_t> list_counts(static_cast<std::size_t>(q),0);
+    std::vector<std::uint32_t> normal_counts,edge_prefix;
+    if (reuse_grid) {normal_counts.resize(q);edge_prefix.resize(q);}
+    const int threads=thread_count(workers,q,kParallelQueries);
+    group_ms=ms(Clock::now()-grouping_start);
+    if (q>0) {
+      const auto grid_start=Clock::now();
+      const Grid grid(p,n,radius,identity);
+      const auto nearest_start=Clock::now();grid_ms=ms(nearest_start-grid_start);
+      const double normal_r2=normal_radius*normal_radius,edge_r2=neighbor_radius*neighbor_radius;
+      const auto save=[&](Index i,const Neighbours& found) {
+        std::uint32_t nc=0,ec=0;
+        for (std::size_t j=0;j<found.size();++j) {
+          lists[static_cast<std::size_t>(i)*k+j]=static_cast<std::int32_t>(found[j].second);
+          if (reuse_grid) {nc+=found[j].first<normal_r2;ec+=found[j].first<edge_r2;}
+        }
+        list_counts[i]=static_cast<std::uint32_t>(found.size());
+        if (reuse_grid) {normal_counts[i]=nc;edge_prefix[i]=ec;}
+      };
+      if (identity) visit_all_nearest(grid,radius*radius,k,threads,save);
+      else visit_nearest(grid,p,queries.data(),q,radius*radius,k,threads,save);
+      neighbor_ms=ms(Clock::now()-nearest_start);
     }
-    // The neighbours within r of a: the list's prefix with the same squared distances the search compared.
-    const auto within = [&](Index a, double r) {
-      const std::int32_t* list = lists.data() + static_cast<std::size_t>(slot[a]) * k;
-      const double r2 = r * r;
-      std::size_t c = 0;
-      while (c < list_counts[slot[a]]) {
-        const double* b = p + 3 * static_cast<Index>(list[c]);
-        const double dx = b[0] - p[3 * a], dy = b[1] - p[3 * a + 1], dz = b[2] - p[3 * a + 2];
-        if (!(dx * dx + dy * dy + dz * dz < r2)) break;
-        ++c;
+    // Fast backend saves both strict-radius prefix lengths during the search;
+    // reference uses the identical distance arithmetic after the search.
+    const auto within=[&](Index a,double r,bool normal) {
+      const auto i=query_slot(a);
+      const std::int32_t* list=lists.data()+static_cast<std::size_t>(i)*k;
+      std::size_t c=0;
+      if (reuse_grid) c=normal?normal_counts[i]:edge_prefix[i];
+      else {
+        const double r2=r*r;
+        while (c<list_counts[i] && squared_distance(p+3*static_cast<Index>(list[c]),p+3*a)<r2) ++c;
       }
-      return std::make_pair(list, c);
+      return std::make_pair(list,c);
     };
+    const auto normal_start=Clock::now();
 #pragma omp parallel for num_threads(threads) schedule(dynamic, 256)
     for (Index i = 0; i < mn; ++i) {
       const Index a = nidx[i];
-      const auto [list, count] = within(a, normal_radius);
+      const auto [list, count] = within(a, normal_radius,true);
       normal_from(p, count, [&](std::size_t j) { return static_cast<Index>(list[j]); }, out_n + 3 * a, out_r + a);
     }
+    const auto edge_start=Clock::now();normals_ms=ms(edge_start-normal_start);
 #pragma omp parallel for num_threads(threads) schedule(dynamic, 256)
     for (Index i = 0; i < me; ++i) {
       const Index a = eidx[i];
-      const auto [list, count] = within(a, neighbor_radius);
+      const auto [list, count] = within(a, neighbor_radius,false);
       std::uint32_t c = 0;
       for (std::size_t j = 0; j < count; ++j) {
         const Index b = list[j];
@@ -496,8 +390,17 @@ py::tuple surface_graph(Points points, Indices normal_index, Indices edge_index,
       }
       edge_counts[i] = c;
     }
+    edges_ms=ms(Clock::now()-edge_start);
   }
+  const auto collect_start=Clock::now();
   py::tuple edges = collect_edges(eidx, me, k, kept, edge_counts);
+  if (profile) {
+    py::dict dates;
+    dates["grouping_ms"]=group_ms;dates["grid_ms"]=grid_ms;dates["neighbors_ms"]=neighbor_ms;
+    dates["normals_ms"]=normals_ms;dates["edges_ms"]=edges_ms;dates["collect_ms"]=ms(Clock::now()-collect_start);
+    dates["wall_ms"]=ms(Clock::now()-started);
+    return py::make_tuple(normals,reliable,edges[0],edges[1],dates);
+  }
   return py::make_tuple(normals, reliable, edges[0], edges[1]);
 }
 
@@ -1044,6 +947,36 @@ py::array_t<T> vector_array(std::vector<T>&& values) {
   return py::array_t<T>(static_cast<py::ssize_t>(raw->size()), raw->data(), owner);
 }
 
+py::tuple prepare_voxel_scan(Points world, const py::array& cells, Points old_points,
+                              double voxel_size, bool accumulate, py::ssize_t capacity) {
+  if (world.ndim()!=2 || world.shape(1)!=3 || cells.ndim()!=2 || cells.shape(1)!=3 ||
+      !cells.dtype().is(py::dtype::of<std::int64_t>()) || old_points.ndim()!=2 || old_points.shape(1)!=3 ||
+      old_points.shape(0)!=cells.shape(0) || capacity<0) throw std::invalid_argument("expected Nx3 world and aligned old voxel arrays");
+  Indices old_cells(cells);
+  const auto* xyz=world.data(); const auto* c=old_cells.data();const auto* p=old_points.data();
+  const auto n=static_cast<std::size_t>(world.shape(0)), old=static_cast<std::size_t>(cells.shape(0));
+  supermap_kernels::VoxelScan r;
+  {py::gil_scoped_release release;r=supermap_kernels::prepare_voxel_scan(xyz,n,c,p,old,voxel_size,accumulate,capacity);}
+  auto result_cells=vector_array(std::move(r.cells));
+  auto result_points=vector_array(std::move(r.points));
+  const auto rows=result_cells.size()/3;
+  return py::make_tuple(result_cells.reshape({rows,static_cast<py::ssize_t>(3)}),
+      result_points.reshape({rows,static_cast<py::ssize_t>(3)}),vector_array(std::move(r.old_index)),
+      vector_array(std::move(r.new_index)),vector_array(std::move(r.current_map)),vector_array(std::move(r.input_map)));
+}
+
+py::tuple match_voxel_cells(const py::array& old,const py::array& current) {
+  if (old.ndim()!=2 || old.shape(1)!=3 || current.ndim()!=2 || current.shape(1)!=3 ||
+      !old.dtype().is(py::dtype::of<std::int64_t>()) || !current.dtype().is(py::dtype::of<std::int64_t>()))
+    throw std::invalid_argument("expected sorted Nx3 int64 voxel cells");
+  Indices a(old),b(current);
+  const auto* ap=a.data();const auto* bp=b.data();
+  const auto n=static_cast<std::size_t>(a.shape(0)),m=static_cast<std::size_t>(b.shape(0));
+  supermap_kernels::CellMatches result;
+  {py::gil_scoped_release release;result=supermap_kernels::match_voxel_cells(ap,n,bp,m);}
+  return py::make_tuple(vector_array(std::move(result.old_index)),vector_array(std::move(result.new_index)));
+}
+
 py::array encode_mask_spans(const py::array& mask) {
   if (mask.ndim()!=2 || !mask.dtype().is(py::dtype::of<bool>()))
     throw std::invalid_argument("expected HxW boolean mask");
@@ -1264,6 +1197,9 @@ PYBIND11_MODULE(_native, m) {
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
   m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
         "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");
+  m.def("prepare_voxel_scan",&prepare_voxel_scan,py::arg("world"),py::arg("old_cells"),py::arg("old_points"),
+        py::arg("voxel_size"),py::arg("accumulate"),py::arg("capacity"),"Deterministic voxel quantization, first-return representatives and sorted merge.");
+  m.def("match_voxel_cells",&match_voxel_cells,py::arg("old"),py::arg("current"),"Linear match of sorted unique voxel cells.");
   m.def("encode_mask_spans",&encode_mask_spans,py::arg("mask"),"Encode boolean image to canonical uint32 foreground spans.");
   m.def("canonical_mask_spans",&canonical_mask_spans,py::arg("runs"),py::arg("size"),
         "Validate and union arbitrary int64 runs into canonical uint32 spans.");
@@ -1316,6 +1252,23 @@ PYBIND11_MODULE(_native, m) {
         result["masks"]=t.masks;
         return result;
       });
+  py::class_<supermap_kernels::CudaSurfaceWorkspace>(m,"CudaSurfaceWorkspace")
+    .def(py::init<int>(),py::arg("device")=0)
+    .def("graph",[](supermap_kernels::CudaSurfaceWorkspace& workspace,Points points,double normal_radius,
+                     double neighbor_radius,int max_neighbors,double cosine,double tolerance){
+      const auto n=rows_of(points,"points");const auto* p=points.data();supermap_kernels::CudaSurfaceGraph r;
+      {py::gil_scoped_release release;r=workspace.graph(p,n,normal_radius,neighbor_radius,max_neighbors,cosine,tolerance);}
+      auto normals=vector_array(std::move(r.normals));py::array_t<bool> reliable(n);
+      if(n)std::copy(r.reliable.begin(),r.reliable.end(),reliable.mutable_data());
+      return py::make_tuple(normals.reshape({n,static_cast<Index>(3)}),reliable,vector_array(std::move(r.rows)),vector_array(std::move(r.cols)));
+    },py::arg("points"),py::arg("normal_radius"),py::arg("neighbor_radius"),py::arg("max_neighbors"),py::arg("cosine"),py::arg("plane_tolerance"))
+    .def_property_readonly("last_timing",[](const supermap_kernels::CudaSurfaceWorkspace& workspace){
+      const auto t=workspace.last_timing();py::dict d;
+      d["wall_ms"]=t.wall_ms;d["grid_ms"]=t.grid_ms;d["upload_ms"]=t.upload_ms;d["group_neighbors_ms"]=t.group_neighbors_ms;d["neighbors_ms"]=t.neighbors_ms;
+      d["normals_ms"]=t.normals_ms;d["edges_ms"]=t.edges_ms;d["compact_ms"]=t.compact_ms;d["count_readback_ms"]=t.count_readback_ms;
+      d["download_ms"]=t.download_ms;d["unpack_ms"]=t.unpack_ms;d["upload_bytes"]=t.upload_bytes;d["download_bytes"]=t.download_bytes;
+      d["device_capacity_bytes"]=t.device_capacity_bytes;return d;
+    });
   m.attr("CUDA_COMPILED") = true;
 #else
   m.def("cuda_projection_available", []() { return false; });
@@ -1331,6 +1284,7 @@ PYBIND11_MODULE(_native, m) {
   m.def("surface_graph", &surface_graph, py::arg("points"), py::arg("normal_index"), py::arg("edge_index"),
         py::arg("normal_radius"), py::arg("neighbor_radius"), py::arg("max_neighbors"), py::arg("cos_angle"),
         py::arg("plane_tolerance"), py::arg("normals"), py::arg("reliable"), py::arg("workers") = -1,
+        py::arg("reuse_grid") = false, py::arg("profile") = false,
         "Normals of points[normal_index] and edges from points[edge_index] from one neighbour search: "
         "(normals, reliable, rows, cols).");
   m.def("remap_edges", &remap_edges, py::arg("rows"), py::arg("cols"), py::arg("old_to_new"), py::arg("dirty"),
@@ -1357,5 +1311,6 @@ PYBIND11_MODULE(_native, m) {
         "Per-pixel nearest depth of square point footprints (semantic_mapping.geometry_utils.splat_depth_buffer).");
   m.attr("__version__") = "0.1.0";
   // Bumped whenever a signature or a result changes (semantic_mapping/native.py checks it).
+  m.attr("SURFACE_GRID_REUSE") = true;
   m.attr("API_VERSION") = 1;
 }

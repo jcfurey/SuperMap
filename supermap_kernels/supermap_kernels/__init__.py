@@ -61,3 +61,19 @@ try:
     from supermap_kernels._native import reduce_voxel_evidence  # noqa: F401
 except ImportError:
     pass
+
+try:
+    from supermap_kernels._native import prepare_voxel_scan, match_voxel_cells  # noqa: F401
+except ImportError:
+    pass
+
+try:
+    from supermap_kernels._native import SURFACE_GRID_REUSE  # noqa: F401
+except ImportError:
+    SURFACE_GRID_REUSE = False
+
+if CUDA_COMPILED:
+    try:
+        from supermap_kernels._native import CudaSurfaceWorkspace  # noqa: F401
+    except ImportError:
+        pass

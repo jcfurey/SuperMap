@@ -70,7 +70,7 @@ class RegisteredSnapshot:
             pipeline.labels = dict(self.labels)
             if self.previous is not None:
                 cells, regions, semantic, confidence, label_stamp, next_region = self.previous
-                old,new = _cell_match(cells,pipeline.cells)
+                old,new = _cell_match(cells,pipeline.cells,use_native=pipeline.config.native_kernels)
                 old_regions = np.full(len(pipeline.cells),-1,np.int32)
                 old_regions[new] = regions[old]
                 pipeline._next_region = next_region

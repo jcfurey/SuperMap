@@ -501,6 +501,25 @@ thread team would cost more than it saves and compete with NumPy's BLAS threads.
 the fallback, and the dense result reports the backend in
 `stats["segmentation_backend"]`.
 
+**Native voxel indexing and surface graph.** The core now exports
+`prepare_voxel_scan` and `match_voxel_cells` (`voxel_index.hpp`), which
+quantize authoritative world points, retain first-return representatives,
+merge sorted cells and produce original-point-to-map indices in one call.
+`SUPERMAP_NATIVE_VOXEL=0` independently restores the NumPy reference.
+The world transform and map evidence/region/correction policies are unchanged.
+The default native CPU graph reuses full-snapshot spatial groups and saved
+radius prefixes (`SUPERMAP_SURFACE_GRID_REUSE=0` restores the previous search).
+
+**Optional CUDA snapshot surface graph.** `CudaSurfaceWorkspace` in the
+optional CUDA target uses the shared sparse grid sort and device-side group
+lookup, deterministic nearest lists, FP64 Jacobi normals and compact ordered
+edges. The CPU/device arithmetic shares implementation. Select
+`SUPERMAP_SURFACE_BACKEND=cuda` for full snapshots with up to 32 neighbors;
+partial graphs, persistent scan mode and wider queries retain their original
+CPU path. The CPU backend remains the portable default. The public workspace
+accepts world voxel representatives and graph parameters; `.last_timing`
+reports host/device phases, explicit transfers and tracked device capacity.
+
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
 runs by default with the compiled kernels. It filters the mapper's valid

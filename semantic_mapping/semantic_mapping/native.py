@@ -51,3 +51,25 @@ def cuda_annotation_workspace():
 # Independent CUDA mask association ablation; initially opt-in.
 cuda_mask_association = (annotation_backend == "cuda" and annotation_kernels is not None
                          and os.environ.get("SUPERMAP_CUDA_MASK_ASSOCIATION", "0") == "1")
+
+# Native voxel indexing is independent of annotation and CUDA geometry.
+voxel_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_VOXEL", "1") != "0" else None
+
+surface_grid_reuse = os.environ.get("SUPERMAP_SURFACE_GRID_REUSE", "1") != "0"
+
+# Full snapshot CUDA surface graph is explicit; partial/persistent graph
+# updates retain the CPU path until their own device ownership is implemented.
+surface_backend = os.environ.get("SUPERMAP_SURFACE_BACKEND", "cpu").lower()
+if surface_backend not in ("cpu", "cuda"):
+    raise ValueError("SUPERMAP_SURFACE_BACKEND must be cpu or cuda")
+_surface_local = threading.local()
+
+
+def cuda_surface_workspace():
+    if surface_backend != "cuda" or os.environ.get("SUPERMAP_NATIVE_KERNELS", "1") == "0":
+        return None
+    if not hasattr(_surface_local,"workspace"):
+        if kernels is None or not hasattr(kernels,"CudaSurfaceWorkspace") or not kernels.cuda_projection_available():
+            raise RuntimeError("CUDA surface graph requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
+        _surface_local.workspace = kernels.CudaSurfaceWorkspace()
+    return _surface_local.workspace

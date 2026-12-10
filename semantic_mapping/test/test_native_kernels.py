@@ -563,3 +563,88 @@ def test_native_voxel_evidence_matches_conflict_and_score_reference():
     actual=K.reduce_voxel_evidence(np.array([3,3,1,1,1,2],np.int64),np.array([1,2,4,4,0,0],np.int32),
                                   np.array([.9,.9,.2,.7,.8,.6],np.float32),4)
     np.testing.assert_array_equal(actual[0],[1]);np.testing.assert_array_equal(actual[1],[4]);np.testing.assert_array_equal(actual[2],np.array([.7],np.float32))
+
+
+@pytest.mark.parametrize("accumulate", [False,True])
+@pytest.mark.parametrize("wide", [False,True])
+def test_native_voxel_index_exact_reference(accumulate,wide):
+    if not hasattr(K,"prepare_voxel_scan"):
+        pytest.skip("older native kernel build")
+    rng=np.random.default_rng(70)
+    xyz=rng.uniform(-10,10,(50000,3))
+    xyz[100:120]=xyz[:20]  # first return, not centroid or latest duplicate
+    xyz[:4]=[[0.,0.,0.],[-0.,0.,0.],[np.nan,0,0],[np.inf,0,0]]
+    if wide:
+        xyz[150:250,0]+=2**21
+        xyz[250:350,0]-=2**21
+    old=dc._prepare_voxel_scan_reference(xyz[::3],np.empty((0,3),np.int64),np.empty((0,3)),.25,False,100000)
+    expected=dc._prepare_voxel_scan_reference(xyz,old[0],old[1],.25,accumulate,100000)
+    actual=K.prepare_voxel_scan(xyz,old[0],old[1],.25,accumulate,100000)
+    for a,b in zip(actual,expected):np.testing.assert_array_equal(a,b)
+    np.testing.assert_array_equal(actual[1][actual[5][100:120]],expected[1][expected[5][100:120]])
+    for a,b in zip(K.match_voxel_cells(old[0],actual[0]),dc._cell_match(old[0],actual[0],use_native=False)):
+        np.testing.assert_array_equal(a,b)
+
+
+def test_native_voxel_index_empty_boundaries_and_rejection():
+    if not hasattr(K,"prepare_voxel_scan"):
+        pytest.skip("older native kernel build")
+    empty_cells=np.empty((0,3),np.int64);empty_points=np.empty((0,3))
+    x=np.array([-2**20,-1.,np.nextafter(-1.,-np.inf),np.nextafter(-1.,np.inf),-0.,0.,np.nextafter(1.,-np.inf),
+                1.,np.nextafter(1.,np.inf),2**20-1.,2**20],float)
+    xyz=np.column_stack([x,np.zeros(len(x)),np.zeros(len(x))])
+    for points in (np.empty((0,3)),np.full((5,3),np.nan),xyz):
+        a=K.prepare_voxel_scan(points,empty_cells,empty_points,1.,False,100)
+        b=dc._prepare_voxel_scan_reference(points,empty_cells,empty_points,1.,False,100)
+        for aa,bb in zip(a,b):np.testing.assert_array_equal(aa,bb)
+    with pytest.raises(ValueError,match="voxel index range"):
+        K.prepare_voxel_scan(np.array([[2.**62,0,0]]),empty_cells,empty_points,1.,False,100)
+    with pytest.raises(ValueError,match="no points were silently cropped"):
+        K.prepare_voxel_scan(xyz,empty_cells,empty_points,1.,False,1)
+    with pytest.raises(ValueError,match="sorted and unique"):
+        K.prepare_voxel_scan(xyz,np.array([[1,0,0],[0,0,0]],np.int64),np.zeros((2,3)),1.,True,100)
+
+
+@pytest.mark.parametrize("partial",[False,True])
+def test_reused_grid_surface_graph_is_bit_exact(partial):
+    if not getattr(K,"SURFACE_GRID_REUSE",False):
+        pytest.skip("older native kernel build")
+    rng=np.random.default_rng(11)
+    points=_room(12000,seed=8)
+    idx=np.arange(len(points),dtype=np.int64)
+    if partial:
+        normal_idx=np.sort(rng.choice(idx,len(idx)//3,replace=False))
+        edge_idx=np.sort(rng.choice(idx,len(idx)//2,replace=False))
+    else:
+        normal_idx=edge_idx=idx
+    normals=np.zeros_like(points);reliable=np.zeros(len(points),bool)
+    args=points,normal_idx,edge_idx,.6,.45,18,np.cos(np.radians(30.)),.08,normals,reliable,4
+    old=K.surface_graph(*args,reuse_grid=False)
+    new=K.surface_graph(*args,reuse_grid=True,profile=True)
+    for a,b in zip(old,new[:4]):np.testing.assert_array_equal(a,b)
+    assert all(v>=0 for v in new[4].values())
+
+
+@pytest.mark.parametrize("kind",["random","ties","surface"])
+def test_cuda_surface_full_graph_exact_cpu(kind):
+    if not getattr(K,"CUDA_COMPILED",False) or not hasattr(K,"CudaSurfaceWorkspace") or not K.cuda_projection_available():
+        pytest.skip("CUDA surface unavailable")
+    rng=np.random.default_rng(66)
+    if kind=="ties":
+        points=np.array([(x,y,z) for x in range(-4,5) for y in range(-4,5) for z in range(-2,3)],float)*.1
+        points=np.vstack((points,points[:10]))  # coincident coordinates/tied neighbors
+    elif kind=="surface":points=_room(12000,seed=44)
+    else:points=rng.uniform(-2,2,(10000,3))
+    workspace=K.CudaSurfaceWorkspace()
+    keep=None
+    for n in [1,len(points),17,0,len(points)]:
+        p=points[:n];idx=np.arange(n,dtype=np.int64)
+        args=.4,.3,24,np.cos(np.radians(30.)),.04
+        cpu=K.surface_graph(p,idx,idx,*args,np.zeros_like(p),np.zeros(n,bool),4,reuse_grid=True)
+        gpu=workspace.graph(p,*args)
+        for a,b in zip(cpu,gpu):np.testing.assert_array_equal(a,b)
+        if keep is None:keep=gpu[0],gpu[0].copy()
+        else:np.testing.assert_array_equal(*keep)
+    for invalid in [(np.array([[np.nan,0,1]]),.4,.3,24,.9,.04),
+                    (points,.4,.3,33,.9,.04),(points,-.4,.3,24,.9,.04)]:
+        with pytest.raises(ValueError):workspace.graph(*invalid)

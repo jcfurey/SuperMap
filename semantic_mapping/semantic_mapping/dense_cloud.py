@@ -210,10 +210,13 @@ def _unique_pairs(first, second, return_counts=False):
     return (pairs, keys[1]) if return_counts else pairs
 
 
-def _cell_match(old, new):
+def _cell_match(old, new, *, use_native=True):
     """Indices of identical cells in two lexicographically sorted unique arrays."""
     if not len(old) or not len(new):
         return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    kernels = native.voxel_kernels if use_native else None
+    if kernels is not None and hasattr(kernels, "match_voxel_cells"):
+        return kernels.match_voxel_cells(np.asarray(old,dtype=np.int64),np.asarray(new,dtype=np.int64))
     old_keys, new_keys = pack_voxel_keys(old), pack_voxel_keys(new)
     if old_keys is None or new_keys is None:
         old_keys, new_keys = _cell_keys(old), _cell_keys(new)
@@ -221,6 +224,49 @@ def _cell_match(old, new):
     current = np.flatnonzero(index < len(old_keys))
     current = current[old_keys[index[current]] == new_keys[current]]
     return index[current], current
+
+
+def _prepare_voxel_scan_reference(points, old_cells, old_points, voxel_size, accumulate, capacity):
+    """Reference sorting/representatives/merge; world coordinates are authoritative."""
+    finite = np.isfinite(points).all(axis=1)
+    scaled = np.floor(points[finite]/voxel_size)
+    if scaled.size and np.max(np.abs(scaled)) >= 2**62:
+        raise ValueError("cloud coordinates exceed voxel index range")
+    cells, representative, inverse = _unique_cells(scaled.astype(np.int64), return_index=True, return_inverse=True)
+    current_points = points[finite][representative]
+    if accumulate:
+        all_cells = _unique_cells(np.concatenate([old_cells, cells]))
+    else:
+        all_cells = cells
+    if len(all_cells) > capacity:
+        raise ValueError(f"map needs {len(all_cells)} voxels; max_map_voxels={capacity}; no points were silently cropped")
+    old, new = _cell_match(old_cells, all_cells, use_native=False)
+    cloud_cell, map_cell = _cell_match(cells, all_cells, use_native=False)
+    new_points = np.empty((len(all_cells), 3), np.float64)
+    new_points[new] = old_points[old]
+    new_points[map_cell] = current_points[cloud_cell]
+    to_map = np.empty(len(cells), np.int64)
+    to_map[cloud_cell] = map_cell
+    input_map = np.full(len(points), -1, np.int64)
+    input_map[finite] = to_map[inverse]
+    return all_cells,new_points,old,new,map_cell,input_map
+
+
+def transform_world_points(xyz, transform):
+    """Retain the exact NumPy world transform and original point order."""
+    points = xyz.copy()
+    finite = np.isfinite(points).all(axis=1)
+    points[finite] = points[finite] @ transform[:3, :3].T + transform[:3, 3]
+    return points
+
+
+def prepare_voxel_scan(points, old_cells, old_points, config):
+    """Index a scan without mutating old map state, including capacity failure."""
+    kernels = native.voxel_kernels if config.native_kernels else None
+    args = (points, old_cells, old_points, config.voxel_size, config.input_mode=="scan", config.max_map_voxels)
+    if kernels is not None and hasattr(kernels, "prepare_voxel_scan"):
+        return kernels.prepare_voxel_scan(*args)
+    return _prepare_voxel_scan_reference(*args)
 
 
 def _kernels(config):
@@ -315,15 +361,27 @@ def _native_surface_graph(kernels, points, normal_index, edge_index, normals, re
     """_surface_normals for ``normal_index`` then _surface_edges for ``edge_index``
     from one compiled neighbour search; ``normals``/``reliable`` hold every other
     point's values. Same results as the two calls."""
-    return kernels.surface_graph(points, normal_index, edge_index, config.normal_radius, config.neighbor_radius,
-                                 config.max_neighbors, math.cos(math.radians(config.normal_angle_deg)),
-                                 config.plane_tolerance, normals, reliable, config.workers)
+    args = (points, normal_index, edge_index, config.normal_radius, config.neighbor_radius,
+            config.max_neighbors, math.cos(math.radians(config.normal_angle_deg)),
+            config.plane_tolerance, normals, reliable, config.workers)
+    if getattr(kernels,"SURFACE_GRID_REUSE",False):
+        return kernels.surface_graph(*args,reuse_grid=native.surface_grid_reuse)
+    return kernels.surface_graph(*args)
 
 
 def build_surface_graph(points: np.ndarray, config: DenseCloudConfig) -> SurfaceGraph:
     n = len(points)
     if not n:
         return SurfaceGraph.empty()
+    # CUDA graph is a full-snapshot path. Wider neighborhoods and persistent
+    # scan updates retain their existing CPU semantics rather than truncate.
+    if (config.native_kernels and config.input_mode == "snapshot" and config.max_neighbors <= 32
+            and n <= np.iinfo(np.int32).max//32 and native.surface_backend == "cuda"):
+        workspace = native.cuda_surface_workspace()
+        if workspace is not None:
+            graph = workspace.graph(points,config.normal_radius,config.neighbor_radius,config.max_neighbors,
+                                    math.cos(math.radians(config.normal_angle_deg)),config.plane_tolerance)
+            return SurfaceGraph(points,*graph)
     index = np.arange(n)
     kernels = _kernels(config)
     if kernels is not None:
@@ -544,26 +602,9 @@ class DenseCloudPipeline:
         if xyz.ndim != 2 or xyz.shape[1] != 3:
             raise ValueError("cloud must have shape (N, 3)")
         transform = rigid_transform(np.eye(4) if T_world_from_cloud is None else T_world_from_cloud)
-        points = xyz.copy()
-        finite = np.isfinite(points).all(axis=1)
-        points[finite] = points[finite] @ transform[:3, :3].T + transform[:3, 3]
-        finite &= np.isfinite(points).all(axis=1)
-        scaled = np.floor(points[finite]/self.config.voxel_size)
-        if scaled.size and np.max(np.abs(scaled)) >= 2**62:
-            raise ValueError("cloud coordinates exceed voxel index range")
-        cells, representative, inverse = _unique_cells(scaled.astype(np.int64), return_index=True, return_inverse=True)
-        current_points = points[finite][representative]
-        if self.config.input_mode == "scan":
-            all_cells = _unique_cells(np.concatenate([self.cells, cells]))
-        else:
-            all_cells = cells
-        if len(all_cells) > self.config.max_map_voxels:
-            raise ValueError(f"map needs {len(all_cells)} voxels; max_map_voxels={self.config.max_map_voxels}; no points were silently cropped")
-        old, new = _cell_match(self.cells, all_cells)
-        cloud_cell, map_cell = _cell_match(cells, all_cells)
-        new_points = np.empty((len(all_cells), 3), np.float64)
-        new_points[new] = self.points[old]
-        new_points[map_cell] = current_points[cloud_cell]
+        points = transform_world_points(xyz,transform)
+        all_cells, new_points, old, new, map_cell, input_map = prepare_voxel_scan(
+            points, self.cells, self.points, self.config)
         captures = np.full(len(all_cells), -1, np.int64)
         captures[new] = self.capture_ids[old]
         captures[map_cell] = capture_id
@@ -583,10 +624,6 @@ class DenseCloudPipeline:
         if self.config.label_ttl_sec > 0:
             stale = stamp-label_stamp > self.config.label_ttl_sec
             semantic[stale], confidence[stale] = 0, 0
-        to_map = np.empty(len(cells), np.int64)
-        to_map[cloud_cell] = map_cell
-        input_map = np.full(len(points), -1, np.int64)
-        input_map[finite] = to_map[inverse]
         # Commit only after validation, capacity checks, and segmentation succeed.
         self.cells, self.points, self.regions = all_cells, new_points, regions
         self.capture_ids = captures
@@ -638,7 +675,7 @@ class DenseCloudPipeline:
         regions, next_region = self._stable_regions(components, self.regions[winners])
         input_cells, raw_inverse = _unique_cells(
             np.floor(raw[finite] / self.config.voxel_size).astype(np.int64), return_inverse=True)
-        input_old, input_new = _cell_match(input_cells, cells)
+        input_old, input_new = _cell_match(input_cells, cells, use_native=self.config.native_kernels)
         to_map = np.full(len(input_cells), -1, np.int64)
         to_map[input_old] = input_new
         input_map = np.full(len(raw), -1, np.int64)
