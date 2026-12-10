@@ -637,6 +637,24 @@ rigid correction to historical estimates; inconsistent history is unplaced.
 Resumed records require fresh measurements to become current. The observed
 center is not a canonical landmark center or a localization constraint.
 
+**Independent landmark review (O4).** With persistent `normal_obb`,
+external capture-matched observations and pose-graph corrections, set
+`landmark_review:=true` to collect review-only reference geometry. It
+selects actual visible original LiDAR returns inside direct mask
+interiors, reuses the C++ object-normal kernel, and requires stationary
+candidate identity and a previously confirmed OBB axis convention.
+Opposed planar faces must agree from separated acquisitions before
+freezing a center coordinate. Later disjoint views of both faces must
+corroborate it; unknown coordinates stay undefined, so a single plane
+or thin sign never becomes a fictitious 3D centroid. The review topic
+(`landmark_review_topic`) exports exact capture times, source-frame
+plane normals/offsets, reference/held-out anchors, observable axes,
+heuristic uncertainty budgets and explicit rejection/revocation reasons.
+Map saves include a diagnostic review artifact; restore does not restore
+qualification. O4 does not publish localization factors, estimate a
+robot pose, or change the AABB/OBB mapping path. Real revisit validation
+and uncertainty calibration are still required.
+
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
 runs by default with the compiled kernels. It filters the mapper's valid

@@ -76,7 +76,7 @@ from semantic_mapping.dense_cloud import rigid_transform
 from semantic_mapping.dense_cloud_io import (
     AnnotationLimits, camera_labels_from_msg, decode_mask_runs, _transform_msg_to_se3,
 )
-from semantic_mapping import native, object_records, oriented_boxes, persistent_obb
+from semantic_mapping import landmarks, native, object_records, oriented_boxes, persistent_obb
 from semantic_mapping.geometry_utils import invert_se3, occlusion_grid_for, rasterize_depth, transform_points
 from semantic_mapping.pipeline import FrameResult, PipelineConfig, SemanticMappingPipeline
 from semantic_mapping.pose_graph import (
@@ -416,6 +416,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
         d("obj_obb_details_topic", "object_obb_details", "Observed fit confidence, state, and measured-support JSON (latched).")
         d("obj_obb_typed_topic", "object_obb_current", "Current persistent observed OBB Detection3DArray (not localization landmarks).")
         d("obb_show_history", False, "Show explicitly historical, placed OBBs in persistent mode.")
+        d("landmark_review", False, "Enable review-only independent scan landmark qualification; no pose feedback.")
+        d("landmark_review_topic", "landmark_review", "Versioned diagnostic reference and disjoint held-out face measurements.")
+        for name,value in vars(landmarks.LandmarkPolicy()).items():
+            d("landmark_"+name,list(value) if name=="static_labels" else value,"O4 review policy: "+name)
         for name,value in vars(persistent_obb.ObbTemporalPolicy()).items():
             d("obb_"+name,value,"Persistent oriented box policy: "+name)
         for name, value in vars(oriented_boxes.ObbPolicy()).items():
@@ -660,6 +664,14 @@ class SemanticMappingNode(AutostartLifecycleNode):
             self.get_logger().info("Normal-aligned object boxes ("+self._object_box_mode+"): "+
                 ("native CPU" if oriented_boxes.backend() is not None else "reference CPU")+
                 "; fixed world-frame +Z, AABB association unchanged")
+        if bool(self._param("landmark_review")):
+            if self._object_box_mode!="normal_obb" or not self._external_observation_topic or not self._correction_topic:
+                raise ValueError("landmark_review requires normal_obb, external observations and pose graph corrections")
+            policy=landmarks.LandmarkPolicy(**{
+                name:tuple(self._param("landmark_"+name)) if name=="static_labels" else self._param("landmark_"+name)
+                for name in vars(landmarks.LandmarkPolicy())})
+            self.pipeline.enable_landmark_review(policy)
+            self.get_logger().info("O4 independent landmark review enabled; localization feedback disabled")
         self._obb_marker_ids=set()
         self._obb_reset_pending=True
         self._obb_metrics={}
@@ -992,6 +1004,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
                                     if self._object_box_mode!="aabb" else None)
         self.obj_obb_typed_pub=(self._publisher(Detection3DArray,"obj_obb_typed_topic",_MAP_QOS)
                                 if self._object_box_mode=="normal_obb" else None)
+        self.landmark_review_pub=(self._publisher(String,"landmark_review_topic",_MAP_QOS)
+                                  if self.pipeline._landmark_tracker is not None else None)
         self.objects_pub = self._publisher(Detection3DArray, "objects_topic", _MAP_QOS)
         self.annotated_image_pub = self._publisher(Image, "annotated_image_topic", _IMAGE_QOS)
         self.semantic_image_pub = (
@@ -1066,6 +1080,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
             stat.add(phase,f"{value:.3f}")
         for key, value in getattr(self, "_obb_metrics", {}).items():
             stat.add("obb_" + key, str(value))
+        tracker=getattr(getattr(self,"pipeline",None),"_landmark_tracker",None)
+        if tracker is not None:
+            for key,value in tracker.last_metrics.items():
+                stat.add("landmark_"+key,str(value))
         stat.add("pending_frames", str(len(self._pending_frames)))
         stat.add("frames_waiting_for_tf", str(len(self._tf_waiting)))
         stat.add("detector_busy", str(self._detector_in_flight is not None))
@@ -1131,6 +1149,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._correction_field = None
         self._pending_pose_provenance = None
         self._pose_graph_blocked = False
+        if self._active:
+            self._publish_landmark_review()
 
     def _on_time_jump(self, jump) -> None:
         """Clock moved backwards (e.g. ``ros2 bag play --loop``): restart input bookkeeping (C8)."""
@@ -1148,6 +1168,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
         with self._lock:
             snapshot = copy.copy(self.pipeline)
             snapshot.object_map = copy.deepcopy(self.pipeline.object_map)
+            if self.pipeline._landmark_tracker is not None:
+                snapshot._landmark_tracker=copy.deepcopy(self.pipeline._landmark_tracker)
             metadata = {"world_frame": self.world_frame}
             if self._pending_pose_provenance is not None:
                 metadata["pose_provenance"] = copy.deepcopy(self._pending_pose_provenance)
@@ -1210,6 +1232,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
             if self.obj_obb_typed_pub is not None:
                 self.obj_obb_typed_pub.publish(Detection3DArray(header=header))
         self.objects_pub.publish(Detection3DArray(header=header))
+        self._publish_landmark_review()
         self._marker_reset_pending = False
 
     def _on_save_map(self, request: SaveMap.Request, response: SaveMap.Response) -> SaveMap.Response:
@@ -1610,6 +1633,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
                         or self._pending_pose_provenance is not None and not
                         self._capture_registry.matches_graph(self._pending_pose_provenance, field)):
                     self._pose_graph_blocked = True
+                    tracker=self.pipeline._landmark_tracker
+                    if tracker is not None and tracker.revoke_all("graph_mismatch"):
+                        self._publish_landmark_review()
                     raise ValueError("different pose graph; refusing to mix capture provenance")
                 self._pose_graph_blocked = False
                 if previous is not None and field.revision <= previous.revision:
@@ -1617,21 +1643,37 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 restoring=self._pending_pose_provenance is not None
                 restored = self._restore_pose_provenance(field)
                 restored_obb=restoring and self.pipeline._obb_correction_changed
+                restored_landmark=restoring and self.pipeline._landmark_correction_changed
+                canonical_captures=self.pipeline.used_captures(include_landmarks=False)
+                tracker=self.pipeline._landmark_tracker
+                invalid_anchors=set()
+                if tracker is not None:
+                    for i in tracker.used_captures():
+                        capture=self._capture_registry.captures.get(i)
+                        if capture is None or field.session_for(capture.stamp)!=capture.session or capture.session not in field.keyframes:
+                            invalid_anchors.add(i)
                 delta, replacements = self._capture_registry.plan(
                     field, self.pipeline.used_captures(), translation_tol=.005, rotation_tol=.0001)
-                changed = self.pipeline.apply_pose_corrections(delta,obb_context=persistent_obb.ObbContext(
-                    field.world_frame,field.graph_id,int(field.revision))) or restored
+                # Retaining review-only anchors must not alter O3 or
+                # canonical correction decisions/counters.
+                canonical_delta={i:d for i,d in delta.items() if i in canonical_captures}
+                invalid_anchors.update(set(delta)-canonical_captures)
+                changed = self.pipeline.apply_pose_corrections(canonical_delta,obb_context=persistent_obb.ObbContext(
+                    field.world_frame,field.graph_id,int(field.revision)),landmark_invalid_anchors=invalid_anchors) or restored
+                landmark_changed=restored_landmark or self.pipeline._landmark_correction_changed
                 obb_changed=restored_obb or self.pipeline._obb_correction_changed
                 self._capture_registry.commit(replacements, self.pipeline.used_captures())
                 self._correction_field = field
                 if changed:
                     self._pose_graph_rebuilds += 1
-                    self._pose_graph_corrected_captures += len(delta)
+                    self._pose_graph_corrected_captures += len(canonical_delta)
                 if changed or obb_changed:
                     if self._last_result is not None:
                         self._last_result.scene_graph = self.pipeline.build_graph()
                         self._cloud_signature = None
                         self._publish_result(self._last_result, msg.header)
+                if changed or obb_changed or landmark_changed:
+                    self._publish_landmark_review()
             except Exception as exc:
                 self._count_failure("pose graph correction", exc)
 
@@ -1714,6 +1756,13 @@ class SemanticMappingNode(AutostartLifecycleNode):
                                           intrinsics=intr, frame_id=self._next_frame_id, rgb=rgb, depth=depth,
                                           detections=detections, detections_evaluated=msg.detections_evaluated,
                                           camera_id=ann.header.frame_id, geometry_weight=weight)
+                if (self.pipeline._landmark_tracker is not None and capture is not None
+                        and msg.has_scan_quality and msg.registration_consistent and msg.detections_evaluated):
+                    # Real source returns, not back-projected/fill-completed depth.
+                    observation.landmark_scan=landmarks.LandmarkScan(
+                        int(msg.cloud.header.stamp.sec)*10**9+int(msg.cloud.header.stamp.nanosec),
+                        msg.cloud.header.frame_id,int(capture[1]),world_from_cloud,
+                        homogeneous[:,:3],points,depth,float(msg.sensor_motion_bound))
             except CaptureNotPlaced as exc:
                 self._count("captures_waiting_for_registration")
                 self.get_logger().warning(str(exc), throttle_duration_sec=5.)
@@ -2062,6 +2111,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
     def _process_and_publish(self, observation: Observation, header: Header) -> FrameResult:
         result = self.pipeline.process_frame(observation)
         self._last_result = result
+        # Review measurements are tied to each admitted capture, not the
+        # slower map marker publication schedule.
+        self._publish_landmark_review()
         self._tick("mapping")
         with self._stats_lock:
             self._stats["frames"] += 1
@@ -2197,6 +2249,14 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 self.get_logger().warning(f"shadow OBB publication failed: {exc}", throttle_duration_sec=5.)
         # JSON consumers use semantic_mapping.serialization on demand. Do not
         # serialize the entire history here only to discard it at sensor rate.
+
+    def _publish_landmark_review(self):
+        if getattr(self,"landmark_review_pub",None) is not None:
+            try:
+                self.landmark_review_pub.publish(String(data=json.dumps(
+                    self.pipeline._landmark_tracker.snapshot(),allow_nan=False)))
+            except Exception as exc:
+                self.get_logger().warning(f"landmark review publication failed: {exc}",throttle_duration_sec=5.)
 
     def _publish_object_points(self, result: FrameResult, header: Header) -> None:
         # One structured array for the whole map, serialized by create_cloud in

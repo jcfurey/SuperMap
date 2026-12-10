@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from semantic_mapping.persistent_obb import ObbState
+    from semantic_mapping.landmarks import LandmarkScan
 
 from dataclasses import dataclass, field
 from enum import Enum
@@ -159,6 +160,8 @@ class Observation:
     """In-memory pose graph provenance of the LiDAR observation; -1 is unanchored."""
     geometry_weight: float = 1.0
     """Reliability of the camera's instance mask for geometry membership/fusion."""
+    landmark_scan: "LandmarkScan | None" = None
+    """Optional qualified original scan data for independent O4 geometry review."""
 
 
 @dataclass
