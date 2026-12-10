@@ -51,3 +51,13 @@ if CUDA_COMPILED:
         from supermap_kernels._native import CudaAnnotationWorkspace  # noqa: F401
     except ImportError:
         pass
+
+try:
+    from supermap_kernels._native import encode_mask_spans, canonical_mask_spans  # noqa: F401
+except ImportError:
+    pass
+
+try:
+    from supermap_kernels._native import reduce_voxel_evidence  # noqa: F401
+except ImportError:
+    pass

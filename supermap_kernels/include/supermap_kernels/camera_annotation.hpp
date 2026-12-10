@@ -14,6 +14,9 @@ struct CameraProjection {
   std::vector<std::int64_t> index, v, u;
   std::vector<double> depth, nearest;
   std::vector<std::uint8_t> visible;
+  // Optional packed per-return mask membership. Bit d refers to detection d.
+  std::vector<std::uint64_t> mask_bits;
+  bool has_mask_bits = false;
 };
 
 // Only nonnegative input_map entries participate. Optional measured camera
@@ -22,6 +25,16 @@ CameraProjection project_annotation_cpu(const double* xyz, const std::int64_t* i
                                         std::size_t points, const PinholeCamera& camera,
                                         double radius_m, std::int64_t max_px,
                                         double tolerance, double gap_m);
+
+// Unique, sorted voxel evidence after per-detection policy. Conflicting
+// classes in a voxel are discarded, agreeing scores reduce by maximum.
+struct VoxelEvidence {
+  std::vector<std::int64_t> voxel;
+  std::vector<std::int32_t> label;
+  std::vector<float> confidence;
+};
+VoxelEvidence reduce_voxel_evidence(const std::int64_t* map_index, const std::int32_t* labels,
+                                    const float* scores, std::size_t points, std::size_t voxels);
 
 // Four-view weighted voting, matching the reference's float32 camera-order
 // summation and strict-greater tie rule. The caller owns output storage.

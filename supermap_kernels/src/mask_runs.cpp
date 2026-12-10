@@ -1,6 +1,7 @@
 #include "supermap_kernels/mask_runs.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -79,6 +80,75 @@ MaskBounds decode_mask_runs(const std::int64_t* runs, std::size_t count,
     write(current);
   }
   return bounds;
+}
+
+std::vector<std::uint32_t> encode_mask_spans(const bool* mask, std::size_t size) {
+  if (size > std::numeric_limits<std::uint32_t>::max() || (size && !mask))
+    throw std::invalid_argument("mask exceeds packed uint32 image capacity");
+  std::vector<std::uint32_t> result;
+  std::size_t i=0;
+  if constexpr (sizeof(bool)==1) {
+    // Skip long homogeneous stretches eight bytes at a time. memcpy permits
+    // unaligned masks/crops and avoids aliasing or out-of-bound word loads.
+    // NumPy booleans treat every nonzero byte as true (including bool views).
+    const auto* bytes=reinterpret_cast<const unsigned char*>(mask);
+    constexpr std::uint64_t ones=0x0101010101010101ull, highs=0x8080808080808080ull;
+    const auto word=[&](std::size_t at){std::uint64_t w;std::memcpy(&w,bytes+at,sizeof(w));return w;};
+    while (i<size) {
+      while (size-i>=8 && word(i)==0) i+=8;
+      while (i<size && bytes[i]==0) ++i;
+      if (i==size) break;
+      const auto start=i;
+      while (size-i>=8) {
+        const auto w=word(i);
+        if ((w-ones)&~w&highs) break;  // at least one zero byte
+        i+=8;
+      }
+      while (i<size && bytes[i]!=0) ++i;
+      result.push_back(static_cast<std::uint32_t>(start));
+      result.push_back(static_cast<std::uint32_t>(i-start));
+    }
+  } else {
+    while (i<size) {
+      while (i<size && !mask[i]) ++i;
+      if (i==size) break;
+      const auto start=i;
+      while (i<size && mask[i]) ++i;
+      result.push_back(static_cast<std::uint32_t>(start));
+      result.push_back(static_cast<std::uint32_t>(i-start));
+    }
+  }
+  return result;
+}
+
+std::vector<std::uint32_t> canonical_mask_spans(const std::int64_t* runs, std::size_t count,
+                                               std::size_t size) {
+  if (size > std::numeric_limits<std::uint32_t>::max() || (count && !runs) ||
+      count > std::numeric_limits<std::size_t>::max()/2)
+    throw std::invalid_argument("invalid packed mask capacity");
+  using Span=std::pair<std::uint32_t,std::uint32_t>;
+  std::vector<Span> spans;
+  spans.reserve(count);
+  bool ordered=true;
+  for (std::size_t i=0;i<count;++i) {
+    const auto start=runs[2*i], length=runs[2*i+1];
+    if (start<0 || length<=0 || static_cast<std::uint64_t>(start)>size ||
+        static_cast<std::uint64_t>(length)>size-static_cast<std::size_t>(start))
+      throw std::invalid_argument("invalid packed mask span");
+    const auto begin=static_cast<std::uint32_t>(start), end=begin+static_cast<std::uint32_t>(length);
+    if (!spans.empty() && begin<spans.back().first) ordered=false;
+    spans.emplace_back(begin,end);
+  }
+  if (!ordered) std::sort(spans.begin(),spans.end());
+  std::vector<std::uint32_t> result;
+  for (const auto& span:spans) {
+    if (!result.empty()) {
+      const auto begin=result[result.size()-2], end=begin+result.back();
+      if (span.first<=end) {result.back()=std::max(end,span.second)-begin;continue;}
+    }
+    result.push_back(span.first); result.push_back(span.second-span.first);
+  }
+  return result;
 }
 
 }  // namespace supermap_kernels

@@ -31,5 +31,13 @@ int main() {
   }
   auto empty=gpu.project(nullptr,nullptr,0,cameras,2,.5,8,.05,.3);
   if (empty.size()!=2 || !empty[0].index.empty() || !empty[1].index.empty()) return 4;
+  // Full mask and empty mask preserve detection bit position, but only
+  // footprint-visible samples have membership. The other camera falls back.
+  const PackedCameraMasks masks[] = {{{0,81},{0,0,1}}, {}};
+  auto associated=gpu.project_with_masks(points,map,7,cameras,2,.5,8,.05,.3,masks);
+  if (!associated[0].has_mask_bits || associated[1].has_mask_bits) return 5;
+  for (std::size_t i=0;i<associated[0].index.size();++i)
+    if (associated[0].mask_bits[i]!=(associated[0].visible[i]?2u:0u)) return 6;
+  if (gpu.last_timing().mask_upload_bytes==0 || gpu.last_timing().masks!=2) return 7;
   return 0;
 }

@@ -84,6 +84,34 @@ class Detection2D:
             self.__dict__["_mask_bounds"] = cached
         return cached[1]
 
+    def packed_mask_runs(self) -> np.ndarray:
+        """Canonical uint32 foreground spans; cache only immutable mask arrays.
+
+        Mutable masks are encoded afresh so in-place edits never leave stale
+        wire or GPU membership data. Replacing the mask invalidates the cache.
+        """
+        from semantic_mapping.dense_cloud_io import packed_mask_runs_array
+
+        if self.mask is None:
+            raise ValueError("a segmentation mask is required")
+        cached = self.__dict__.get("_packed_mask_runs")
+        if not self.mask.flags.writeable and cached is not None and cached[0] is self.mask:
+            return cached[1]
+        runs = packed_mask_runs_array(self.mask)
+        if not self.mask.flags.writeable:
+            runs.setflags(write=False)
+            self.__dict__["_packed_mask_runs"] = (self.mask, runs)
+        else:
+            self.__dict__.pop("_packed_mask_runs", None)
+        return runs
+
+    def freeze_mask_runs(self):
+        """Freeze a finalized observation before sharing it across workers."""
+        if self.mask is None:
+            raise ValueError("a segmentation mask is required")
+        self.mask.setflags(write=False)
+        return self.packed_mask_runs()
+
     def validate_mask(self, image_shape: tuple[int, int]) -> None:
         """Masks must address pixels in the original image, not a resized model input."""
         if self.mask is not None:

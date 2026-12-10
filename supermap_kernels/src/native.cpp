@@ -1044,6 +1044,30 @@ py::array_t<T> vector_array(std::vector<T>&& values) {
   return py::array_t<T>(static_cast<py::ssize_t>(raw->size()), raw->data(), owner);
 }
 
+py::array encode_mask_spans(const py::array& mask) {
+  if (mask.ndim()!=2 || !mask.dtype().is(py::dtype::of<bool>()))
+    throw std::invalid_argument("expected HxW boolean mask");
+  Flags contiguous(mask);
+  std::vector<std::uint32_t> result;
+  const auto* data=contiguous.data();
+  const auto size=static_cast<std::size_t>(contiguous.size());
+  { py::gil_scoped_release release; result=supermap_kernels::encode_mask_spans(data,size); }
+  auto array=vector_array(std::move(result));
+  return array.reshape({array.size()/2,static_cast<py::ssize_t>(2)});
+}
+
+py::array canonical_mask_spans(const py::array& runs, py::ssize_t size) {
+  if (size<0 || runs.ndim()!=2 || runs.shape(1)!=2 || !runs.dtype().is(py::dtype::of<std::int64_t>()))
+    throw std::invalid_argument("expected int64 [start,length] spans and nonnegative image size");
+  Indices contiguous(runs);
+  std::vector<std::uint32_t> result;
+  const auto* data=contiguous.data();
+  const auto count=static_cast<std::size_t>(contiguous.shape(0));
+  { py::gil_scoped_release release; result=supermap_kernels::canonical_mask_spans(data,count,static_cast<std::size_t>(size)); }
+  auto array=vector_array(std::move(result));
+  return array.reshape({array.size()/2,static_cast<py::ssize_t>(2)});
+}
+
 supermap_kernels::PinholeCamera annotation_camera(const double* t, double fx, double fy, double cx, double cy,
                                                 std::int32_t width, std::int32_t height) {
   for (int j = 0; j < 4; ++j) {
@@ -1093,7 +1117,7 @@ py::tuple project_annotation_cpu(Points xyz, Indices input_map, Points pose,
 py::list project_annotation_cuda(supermap_kernels::CudaAnnotationWorkspace& workspace,
                                  Points xyz, Indices input_map, Points poses, Points intrinsics,
                                  const py::array& image_sizes, double radius, Index max_px,
-                                 double tolerance, double gap) {
+                                 double tolerance, double gap, const py::object& packed_masks) {
   if (xyz.ndim()!=2 || xyz.shape(1)!=3 || input_map.ndim()!=1 || input_map.shape(0)!=xyz.shape(0) ||
       poses.ndim()!=3 || poses.shape(1)!=4 || poses.shape(2)!=4 || poses.shape(0)>32 ||
       intrinsics.ndim()!=2 || intrinsics.shape(1)!=4 || intrinsics.shape(0)!=poses.shape(0) ||
@@ -1110,19 +1134,63 @@ py::list project_annotation_cuda(supermap_kernels::CudaAnnotationWorkspace& work
     const auto* size=sizes.data()+2*c;
     cameras.push_back(annotation_camera(poses.data()+16*c,intr[0],intr[1],intr[2],intr[3],size[0],size[1]));
   }
+  std::vector<supermap_kernels::PackedCameraMasks> masks;
+  if (!packed_masks.is_none()) {
+    const auto sequence=py::cast<py::sequence>(packed_masks);
+    if (static_cast<std::size_t>(sequence.size())!=count) throw std::invalid_argument("expected one mask layout per camera");
+    masks.resize(count);
+    for (std::size_t c=0;c<count;++c) {
+      const py::object entry=sequence[c];
+      if (entry.is_none()) continue;
+      const auto pair=py::cast<py::tuple>(entry);
+      if (pair.size()!=2) throw std::invalid_argument("expected (runs,offsets) packed mask tuple");
+      const auto runs=py::cast<py::array>(pair[0]), offsets=py::cast<py::array>(pair[1]);
+      if (runs.ndim()!=2 || runs.shape(1)!=2 || offsets.ndim()!=1 || offsets.size()<1 || offsets.size()>65 ||
+          !runs.dtype().is(py::dtype::of<std::uint32_t>()) || !offsets.dtype().is(py::dtype::of<std::uint32_t>()))
+        throw std::invalid_argument("expected uint32 Rx2 runs and D+1 offsets (D<=64)");
+      using Packed=py::array_t<std::uint32_t,py::array::c_style | py::array::forcecast>;
+      const Packed r(runs),o(offsets);
+      if (r.size()) masks[c].runs.assign(r.data(),r.data()+r.size());
+      masks[c].offsets.assign(o.data(),o.data()+o.size());
+    }
+  }
   const auto n=static_cast<std::size_t>(xyz.shape(0));
   const auto* points=xyz.data();
   const auto* map=input_map.data();
   std::vector<supermap_kernels::CameraProjection> projected;
   {
     py::gil_scoped_release release;
-    projected=workspace.project(points,map,n,cameras.data(),count,radius,max_px,tolerance,gap);
+    projected=workspace.project_with_masks(points,map,n,cameras.data(),count,radius,max_px,tolerance,gap,
+                                           masks.empty() ? nullptr : masks.data());
   }
   py::list result;
-  for (auto& camera : projected) result.append(compact_projection_tuple(std::move(camera)));
+  for (auto& camera : projected) {
+    if (packed_masks.is_none()) result.append(compact_projection_tuple(std::move(camera)));
+    else {
+      py::object bits=py::none();
+      if (camera.has_mask_bits) bits=vector_array(std::move(camera.mask_bits));
+      auto compact=compact_projection_tuple(std::move(camera));
+      py::tuple masked(7);
+      for (int i=0;i<6;++i) masked[i]=compact[i];
+      masked[6]=bits;
+      result.append(masked);
+    }
+  }
   return result;
 }
 #endif
+
+py::tuple reduce_voxel_evidence(Indices map, Labels labels,
+    py::array_t<float,py::array::c_style | py::array::forcecast> scores, py::ssize_t voxels) {
+  if (map.ndim()!=1 || labels.ndim()!=1 || scores.ndim()!=1 || map.size()!=labels.size() ||
+      map.size()!=scores.size() || voxels<0) throw std::invalid_argument("expected matching point-evidence arrays");
+  supermap_kernels::VoxelEvidence result;
+  const auto* m=map.data(); const auto* l=labels.data(); const auto* s=scores.data();
+  const auto n=static_cast<std::size_t>(map.size());
+  { py::gil_scoped_release release; result=supermap_kernels::reduce_voxel_evidence(m,l,s,n,voxels); }
+  return py::make_tuple(vector_array(std::move(result.voxel)),vector_array(std::move(result.label)),
+                        vector_array(std::move(result.confidence)));
+}
 
 py::tuple vote_camera_labels_cpu(Labels labels,
                                  py::array_t<float, py::array::c_style | py::array::forcecast> weights,
@@ -1196,11 +1264,16 @@ PYBIND11_MODULE(_native, m) {
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
   m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
         "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");
+  m.def("encode_mask_spans",&encode_mask_spans,py::arg("mask"),"Encode boolean image to canonical uint32 foreground spans.");
+  m.def("canonical_mask_spans",&canonical_mask_spans,py::arg("runs"),py::arg("size"),
+        "Validate and union arbitrary int64 runs into canonical uint32 spans.");
   m.def("project_annotation_cpu", &project_annotation_cpu, py::arg("points"), py::arg("input_map"),
         py::arg("world_from_camera"), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
         py::arg("width"), py::arg("height"), py::arg("radius_m"), py::arg("max_px"),
         py::arg("tolerance"), py::arg("gap_m"),
         "Compact indexed projection, nearest pixel depth and footprint visibility in original scan order.");
+  m.def("reduce_voxel_evidence",&reduce_voxel_evidence,py::arg("map_index"),py::arg("labels"),
+        py::arg("scores"),py::arg("voxel_count"),"Reject ambiguous voxels and reduce agreeing semantic scores.");
   m.def("vote_camera_labels_cpu", &vote_camera_labels_cpu, py::arg("labels"), py::arg("weights"), py::arg("unknown") = 0,
         "Deterministic camera-order float32 voting for up to four cameras.");
   m.def("project_pinhole_cpu", [](Points xyz, Points poses, Points intrinsics, const py::array& image_sizes) {
@@ -1229,7 +1302,8 @@ PYBIND11_MODULE(_native, m) {
       .def(py::init<int>(),py::arg("device")=0)
       .def("project",&project_annotation_cuda,py::arg("points"),py::arg("input_map"),
            py::arg("world_from_camera"),py::arg("intrinsics"),py::arg("image_sizes"),
-           py::arg("radius_m"),py::arg("max_px"),py::arg("tolerance"),py::arg("gap_m"))
+           py::arg("radius_m"),py::arg("max_px"),py::arg("tolerance"),py::arg("gap_m"),
+           py::arg("packed_masks")=py::none())
       .def_property_readonly("last_timing",[](const supermap_kernels::CudaAnnotationWorkspace& workspace) {
         const auto t=workspace.last_timing();
         py::dict result;
@@ -1238,6 +1312,8 @@ PYBIND11_MODULE(_native, m) {
         result["host_unpack_ms"]=t.host_unpack_ms; result["upload_bytes"]=t.upload_bytes;
         result["download_bytes"]=t.download_bytes; result["device_capacity_bytes"]=t.device_capacity_bytes;
         result["projected_points"]=t.projected_points;
+        result["mask_upload_bytes"]=t.mask_upload_bytes; result["mask_download_bytes"]=t.mask_download_bytes;
+        result["masks"]=t.masks;
         return result;
       });
   m.attr("CUDA_COMPILED") = true;

@@ -89,6 +89,82 @@ __global__ void apply_footprint(Sample* samples, const std::uint8_t* valid, std:
   }
 }
 
+// Query canonical, non-overlapping runs only for the compacted visible
+// returns. One 64-bit word carries all detection memberships, preserving
+// overlapping masks (the host still resolves ground/foreground/conflicts).
+__global__ void associate_masks(const Sample* samples, const int* selected_count,
+                                int width, const std::uint32_t* runs,
+                                const std::uint32_t* offsets, unsigned masks,
+                                std::uint64_t* membership) {
+  const auto n=static_cast<std::size_t>(*selected_count);
+  for (std::size_t i=blockIdx.x*static_cast<std::size_t>(blockDim.x)+threadIdx.x;
+       i<n;i+=static_cast<std::size_t>(blockDim.x)*gridDim.x) {
+    std::uint64_t bits=0;
+    if (samples[i].visible) {
+      const auto p=static_cast<std::uint32_t>(pixel(samples[i],width));
+      for (unsigned d=0;d<masks;++d) {
+        const auto first=offsets[d], end=offsets[d+1];
+        if (first==end || p<runs[2*static_cast<std::size_t>(first)] ||
+            p>=runs[2*static_cast<std::size_t>(end-1)]+runs[2*static_cast<std::size_t>(end-1)+1]) continue;
+        auto lo=first,hi=end;
+        while (lo<hi) {
+          const auto mid=lo+(hi-lo)/2;
+          if (runs[2*static_cast<std::size_t>(mid)]<=p) lo=mid+1;
+          else hi=mid;
+        }
+        if (lo>first) {
+          const auto k=2*static_cast<std::size_t>(lo-1);
+          if (p-runs[k]<runs[k+1]) bits|=std::uint64_t{1}<<d;
+        }
+      }
+    }
+    membership[i]=bits;
+  }
+}
+
+struct MaskBatch {
+  std::vector<std::uint32_t> runs, offsets;
+  std::vector<std::size_t> run_base,offset_base;
+  std::vector<unsigned> counts;
+  std::size_t masks=0;
+};
+
+MaskBatch validate_masks(const PackedCameraMasks* masks,const PinholeCamera* cameras,std::size_t count) {
+  MaskBatch batch;
+  batch.run_base.resize(count); batch.offset_base.resize(count); batch.counts.resize(count);
+  if (!masks) return batch;
+  for (std::size_t c=0;c<count;++c) {
+    const auto& input=masks[c];
+    if (input.offsets.empty()) {
+      if (!input.runs.empty()) throw std::invalid_argument("disabled camera mask array has runs");
+      continue;
+    }
+    const auto pixels=static_cast<std::uint64_t>(cameras[c].width)*cameras[c].height;
+    if (pixels>std::numeric_limits<std::uint32_t>::max() || input.offsets.size()>65 ||
+        input.runs.size()%2 || input.offsets.front()!=0 || input.offsets.back()!=input.runs.size()/2)
+      throw std::invalid_argument("invalid CUDA mask layout");
+    for (std::size_t d=0;d+1<input.offsets.size();++d) {
+      const auto first=input.offsets[d], end=input.offsets[d+1];
+      if (first>end || end>input.runs.size()/2) throw std::invalid_argument("invalid mask offsets");
+      std::uint64_t previous_end=0;
+      for (auto i=first;i<end;++i) {
+        const auto k=2*static_cast<std::size_t>(i);
+        const std::uint64_t start=input.runs[k],length=input.runs[k+1];
+        if (!length || start<previous_end || start>pixels || length>pixels-start)
+          throw std::invalid_argument("CUDA masks require sorted nonoverlapping in-image runs");
+        previous_end=start+length;
+      }
+    }
+    const auto n=static_cast<unsigned>(input.offsets.size()-1);
+    if (!n) continue;
+    batch.run_base[c]=batch.runs.size(); batch.offset_base[c]=batch.offsets.size(); batch.counts[c]=n;
+    batch.runs.insert(batch.runs.end(),input.runs.begin(),input.runs.end());
+    batch.offsets.insert(batch.offsets.end(),input.offsets.begin(),input.offsets.end());
+    batch.masks+=n;
+  }
+  return batch;
+}
+
 std::size_t image_pixels(const PinholeCamera& camera) {
   return static_cast<std::size_t>(camera.width)*static_cast<std::size_t>(camera.height);
 }
@@ -123,6 +199,7 @@ struct CudaAnnotationWorkspace::Impl {
     if (stream) cudaStreamSynchronize(stream);
     xyz.release(); map.release(); samples.release(); valid.release(); image.release();
     compact.release(); counts.release(); scratch.release(); host_counts.release(); host_samples.release();
+    mask_runs.release(); mask_offsets.release(); membership.release(); host_membership.release();
     for (auto event : events) if (event) cudaEventDestroy(event);
     if (stream) cudaStreamDestroy(stream);
     cudaSetDevice(previous);
@@ -130,7 +207,8 @@ struct CudaAnnotationWorkspace::Impl {
   std::size_t device_bytes() const {
     return xyz.capacity*sizeof(double)+map.capacity*sizeof(std::int64_t)+
       (samples.capacity+compact.capacity)*sizeof(Sample)+valid.capacity+image.capacity*sizeof(DepthBits)+
-      counts.capacity*sizeof(int)+scratch.capacity;
+      counts.capacity*sizeof(int)+scratch.capacity+
+      (mask_runs.capacity+mask_offsets.capacity)*sizeof(std::uint32_t)+membership.capacity*sizeof(std::uint64_t);
   }
   int device;
   cudaStream_t stream=nullptr;
@@ -141,6 +219,9 @@ struct CudaAnnotationWorkspace::Impl {
   DeviceBuffer<std::uint8_t> valid,scratch;
   DeviceBuffer<DepthBits> image;
   DeviceBuffer<int> counts;
+  DeviceBuffer<std::uint32_t> mask_runs,mask_offsets;
+  DeviceBuffer<std::uint64_t> membership;
+  PinnedBuffer<std::uint64_t> host_membership;
   PinnedBuffer<int> host_counts;
   PinnedBuffer<Sample> host_samples;
   mutable std::mutex mutex;
@@ -158,6 +239,13 @@ CudaAnnotationWorkspace::~CudaAnnotationWorkspace()=default;
 std::vector<CameraProjection> CudaAnnotationWorkspace::project(
     const double* xyz, const std::int64_t* input_map, std::size_t points, const PinholeCamera* cameras,
     std::size_t count, double radius_m, std::int64_t max_px, double tolerance, double gap_m) {
+  return project_with_masks(xyz,input_map,points,cameras,count,radius_m,max_px,tolerance,gap_m,nullptr);
+}
+
+std::vector<CameraProjection> CudaAnnotationWorkspace::project_with_masks(
+    const double* xyz, const std::int64_t* input_map, std::size_t points, const PinholeCamera* cameras,
+    std::size_t count, double radius_m, std::int64_t max_px, double tolerance, double gap_m,
+    const PackedCameraMasks* masks) {
   const auto started=std::chrono::steady_clock::now();
   const auto max=std::numeric_limits<std::size_t>::max();
   if (count>32 || points>static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
@@ -172,14 +260,20 @@ std::vector<CameraProjection> CudaAnnotationWorkspace::project(
     if (pixels>max/sizeof(DepthBits)) throw std::invalid_argument("CUDA annotation image size overflow");
     largest_image=std::max(largest_image,static_cast<std::size_t>(pixels));
   }
+  const auto mask_batch=validate_masks(masks,cameras,count);
   std::lock_guard<std::mutex> lock(impl_->mutex);
   auto& p=*impl_;
   p.timing={};
   std::vector<CameraProjection> result(count);
+  for (std::size_t c=0;c<count;++c) result[c].has_mask_bits=mask_batch.counts[c]>0;
   if (!count || !points) { p.timing.device_capacity_bytes=p.device_bytes(); return result; }
   DeviceGuard guard(p.device);
   p.xyz.ensure(3*points); p.map.ensure(points); p.samples.ensure(points); p.valid.ensure(points);
   p.compact.ensure(points*count); p.image.ensure(largest_image); p.counts.ensure(count); p.host_counts.ensure(count);
+  if (mask_batch.masks) {
+    p.mask_runs.ensure(std::max<std::size_t>(1,mask_batch.runs.size()));
+    p.mask_offsets.ensure(mask_batch.offsets.size()); p.membership.ensure(points*count);
+  }
   std::size_t scratch_bytes=0;
   check(cub::DeviceSelect::Flagged(nullptr,scratch_bytes,p.samples.data,p.valid.data,p.compact.data,p.counts.data,
                                    static_cast<int>(points),p.stream),"size stable compaction scratch");
@@ -189,6 +283,12 @@ std::vector<CameraProjection> CudaAnnotationWorkspace::project(
     check(cudaEventRecord(p.events[0],p.stream),"record upload start");
     check(cudaMemcpyAsync(p.xyz.data,xyz,3*points*sizeof(double),cudaMemcpyHostToDevice,p.stream),"upload scan points");
     check(cudaMemcpyAsync(p.map.data,input_map,points*sizeof(std::int64_t),cudaMemcpyHostToDevice,p.stream),"upload valid map indices");
+    if (mask_batch.masks) {
+      if (!mask_batch.runs.empty()) check(cudaMemcpyAsync(p.mask_runs.data,mask_batch.runs.data(),
+          mask_batch.runs.size()*sizeof(std::uint32_t),cudaMemcpyHostToDevice,p.stream),"upload canonical mask spans");
+      check(cudaMemcpyAsync(p.mask_offsets.data,mask_batch.offsets.data(),
+          mask_batch.offsets.size()*sizeof(std::uint32_t),cudaMemcpyHostToDevice,p.stream),"upload mask offsets");
+    }
     check(cudaEventRecord(p.events[1],p.stream),"record annotation start");
     for (std::size_t c=0;c<count;++c) {
       const auto camera=cameras[c];
@@ -208,30 +308,43 @@ std::vector<CameraProjection> CudaAnnotationWorkspace::project(
       // CUB's flagged selection preserves source order, unlike an atomic append.
       check(cub::DeviceSelect::Flagged(p.scratch.data,scratch_bytes,p.samples.data,p.valid.data,p.compact.data+c*points,
                                        p.counts.data+c,static_cast<int>(points),p.stream),"compact projection");
+      if (mask_batch.counts[c]) {
+        associate_masks<<<blocks,256,0,p.stream>>>(p.compact.data+c*points,p.counts.data+c,camera.width,
+            p.mask_runs.data+mask_batch.run_base[c],p.mask_offsets.data+mask_batch.offset_base[c],
+            mask_batch.counts[c],p.membership.data+c*points);
+        check(cudaGetLastError(),"associate compact visible points with packed masks");
+      }
     }
     check(cudaEventRecord(p.events[2],p.stream),"record compaction end");
     check(cudaMemcpyAsync(p.host_counts.data,p.counts.data,count*sizeof(int),cudaMemcpyDeviceToHost,p.stream),"read compact counts");
     check(cudaEventRecord(p.events[3],p.stream),"record count readback");
     check(cudaStreamSynchronize(p.stream),"wait for compact counts");
-    std::size_t total=0;
+    std::size_t total=0, masked_total=0;
     for (std::size_t c=0;c<count;++c) {
       const auto n=p.host_counts.data[c];
       if (n<0 || static_cast<std::size_t>(n)>points) throw std::runtime_error("invalid CUDA compact count");
       total+=static_cast<std::size_t>(n);
+      if (mask_batch.counts[c]) masked_total+=static_cast<std::size_t>(n);
     }
     p.host_samples.ensure(total);
+    p.host_membership.ensure(masked_total);
     check(cudaEventRecord(p.events[4],p.stream),"record compact download start");
-    std::size_t offset=0;
+    std::size_t offset=0, masked_offset=0;
     for (std::size_t c=0;c<count;++c) {
       const auto n=static_cast<std::size_t>(p.host_counts.data[c]);
       if (n) check(cudaMemcpyAsync(p.host_samples.data+offset,p.compact.data+c*points,n*sizeof(Sample),
                                    cudaMemcpyDeviceToHost,p.stream),"download valid projected samples");
+      if (n && mask_batch.counts[c]) {
+        check(cudaMemcpyAsync(p.host_membership.data+masked_offset,p.membership.data+c*points,n*sizeof(std::uint64_t),
+                             cudaMemcpyDeviceToHost,p.stream),"download compact membership bits");
+        masked_offset+=n;
+      }
       offset+=n;
     }
     check(cudaEventRecord(p.events[5],p.stream),"record compact download end");
     check(cudaStreamSynchronize(p.stream),"wait for compact projections");
     const auto unpack_start=std::chrono::steady_clock::now();
-    offset=0;
+    offset=0; masked_offset=0;
     for (std::size_t c=0;c<count;++c) {
       const auto n=static_cast<std::size_t>(p.host_counts.data[c]);
       auto& r=result[c];
@@ -239,6 +352,10 @@ std::vector<CameraProjection> CudaAnnotationWorkspace::project(
       for (std::size_t i=0;i<n;++i) {
         const auto& s=p.host_samples.data[offset+i];
         r.index[i]=s.index; r.v[i]=s.v; r.u[i]=s.u; r.depth[i]=s.depth; r.nearest[i]=s.nearest; r.visible[i]=s.visible;
+      }
+      if (n && r.has_mask_bits) {
+        r.mask_bits.assign(p.host_membership.data+masked_offset,p.host_membership.data+masked_offset+n);
+        masked_offset+=n;
       }
       offset+=n;
     }
@@ -250,6 +367,11 @@ std::vector<CameraProjection> CudaAnnotationWorkspace::project(
     p.timing.upload_bytes=points*(3*sizeof(double)+sizeof(std::int64_t));
     p.timing.download_bytes=total*sizeof(Sample)+count*sizeof(int);
     p.timing.projected_points=total;
+    p.timing.mask_upload_bytes=(mask_batch.runs.size()+mask_batch.offsets.size())*sizeof(std::uint32_t);
+    p.timing.mask_download_bytes=masked_total*sizeof(std::uint64_t);
+    p.timing.upload_bytes+=p.timing.mask_upload_bytes;
+    p.timing.download_bytes+=p.timing.mask_download_bytes;
+    p.timing.masks=mask_batch.masks;
     p.timing.device_capacity_bytes=p.device_bytes();
     p.timing.wall_ms=millis(std::chrono::steady_clock::now()-started);
   } catch (...) {

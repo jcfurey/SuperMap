@@ -64,6 +64,35 @@ CameraProjection project_annotation_cpu(const double* xyz, const std::int64_t* i
   return result;
 }
 
+VoxelEvidence reduce_voxel_evidence(const std::int64_t* map_index,const std::int32_t* labels,
+                                    const float* scores,std::size_t points,std::size_t voxels) {
+  if (points && (!map_index || !labels || !scores)) throw std::invalid_argument("invalid evidence buffers");
+  struct Entry { std::int64_t voxel; std::int32_t label; float score; };
+  std::vector<Entry> entries;
+  for (std::size_t i=0;i<points;++i) {
+    if (labels[i]<=0) continue;
+    if (map_index[i]<0 || static_cast<std::uint64_t>(map_index[i])>=voxels ||
+        !std::isfinite(scores[i]) || scores[i]<0 || scores[i]>1)
+      throw std::invalid_argument("invalid mapped voxel evidence");
+    entries.push_back({map_index[i],labels[i],scores[i]});
+  }
+  std::stable_sort(entries.begin(),entries.end(),[](const Entry& a,const Entry& b){return a.voxel<b.voxel;});
+  VoxelEvidence result;
+  for (std::size_t i=0;i<entries.size();) {
+    const auto first=entries[i];
+    float best=first.score;
+    bool conflict=false;
+    auto j=i+1;
+    for (;j<entries.size() && entries[j].voxel==first.voxel;++j) {
+      conflict|=entries[j].label!=first.label;
+      if (entries[j].score>=best) best=entries[j].score;
+    }
+    if (!conflict) {result.voxel.push_back(first.voxel);result.label.push_back(first.label);result.confidence.push_back(best);}
+    i=j;
+  }
+  return result;
+}
+
 void vote_camera_labels_cpu(const std::int32_t* labels, const float* weights,
                             std::size_t cameras, std::size_t points, std::int32_t unknown,
                             std::int32_t* winner, float* best, std::uint32_t* sources) {

@@ -25,5 +25,11 @@ int main() {
   vote_camera_labels_cpu(labels,weights,3,3,-1,winner.data(),best.data(),sources.data());
   if (winner != std::array<std::int32_t,3>{1,1,5} || best != std::array<float,3>{.5f,.5f,1.f} ||
       sources != std::array<std::uint32_t,3>{1,2,3}) return 4;
+  const std::int64_t voxels[]={3,3,1,1,1};
+  const std::int32_t classes[]={1,2,4,4,0};
+  const float scores[]={.9f,.8f,.2f,.7f,.95f};
+  const auto evidence=reduce_voxel_evidence(voxels,classes,scores,5,4);
+  if (evidence.voxel!=std::vector<std::int64_t>{1} || evidence.label!=std::vector<std::int32_t>{4} ||
+      evidence.confidence!=std::vector<float>{.7f}) return 5;
   return 0;
 }

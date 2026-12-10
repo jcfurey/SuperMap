@@ -18,6 +18,9 @@ int main() {
   if (bounds.x_min != 0 || bounds.x_max != 5 || bounds.y_min != 0 || bounds.y_max != 3) return 2;
   // On validation failure, never alter an existing caller buffer.
   const auto before = out;
+  const std::vector<std::uint32_t> canonical{3,5,12,3};
+  if (supermap_kernels::encode_mask_spans(out.data(),out.size())!=canonical ||
+      supermap_kernels::canonical_mask_spans(runs,3,out.size())!=canonical) return 7;
   const std::int64_t invalid[] = {0, 2, 1, std::numeric_limits<std::int64_t>::max()};
   try {
     decode_mask_runs(invalid, 2, out.size(), 5, out.data());

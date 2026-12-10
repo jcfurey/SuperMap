@@ -555,6 +555,23 @@ compatible compiled backend and available device; missing CUDA is reported
 as an error. This accelerates projection and visibility; mask/ground/foreground
 policy and semantic voting are still host-side.
 
+**Packed CUDA mask membership (experimental opt-in).** Set
+`SUPERMAP_ANNOTATION_BACKEND=cuda SUPERMAP_CUDA_MASK_ASSOCIATION=1` to pass
+canonical uint32 mask runs alongside the batched projection. The `.project`
+API accepts optional `packed_masks`, a camera-ordered list of
+`(runs[R,2], offsets[D+1])` uint32 arrays or `None` for host fallback. It adds
+one uint64 membership word per compact projected return (zero for occluded
+returns); bit `d` refers to the corresponding detection, including empty or
+low-score masks. More than 64 detections or excessive packed payloads fall
+back to host membership in the mapper. No dense image masks are uploaded.
+
+The C++ mask encoder and canonicalization routines preserve wire-format
+spans. Finalized immutable camera observations cache them; writable masks
+are encoded afresh. Ground and foreground filtering remain host-side; the
+new native voxel reducer rejects class conflicts and combines agreeing
+scores without repeated whole-array NumPy reductions. Existing timestamps,
+map policies and portable reference fallbacks are preserved.
+
 `AUTO` searches for a CUDA compiler/toolkit and otherwise builds the CPU
 path. For a particular GPU/host toolchain, specify
 `CMAKE_CUDA_ARCHITECTURES` and `CMAKE_CUDA_HOST_COMPILER` when configuring

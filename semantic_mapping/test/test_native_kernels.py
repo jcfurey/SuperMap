@@ -491,3 +491,75 @@ def test_cuda_annotation_rejects_invalid_input():
             workspace.project(*args)
     result=workspace.project(points,mapping,poses,intrinsics,sizes,0.,8,.05,.3)
     np.testing.assert_array_equal(result[0][0],mapping)
+
+
+def test_packed_mask_encoder_and_canonicalization():
+    if not hasattr(K,"encode_mask_spans"):
+        pytest.skip("older kernel build")
+    from semantic_mapping.dense_cloud_io import mask_runs_array
+    rng=np.random.default_rng(51)
+    for mask in [np.zeros((5,8),bool),np.ones((5,8),bool),rng.random((70,120))>.5]:
+        for view in [mask,mask[:,::-1],mask.T]:
+            expected=mask_runs_array(view).astype(np.uint32)
+            actual=K.encode_mask_spans(view)
+            np.testing.assert_array_equal(actual,expected)
+            assert actual.dtype==np.uint32
+            reversed_runs=expected[::-1].astype(np.int64)
+            np.testing.assert_array_equal(K.canonical_mask_spans(reversed_runs,view.size),expected)
+    # Unaligned image tail and noncanonical bool byte views remain nonzero=true.
+    raw=np.array([[0,2,0,255,1,0,128,0,0,1,2]],np.uint8).view(bool)
+    np.testing.assert_array_equal(K.encode_mask_spans(raw),mask_runs_array(raw).astype(np.uint32))
+    np.testing.assert_array_equal(K.canonical_mask_spans(np.array([[4,3],[1,3],[3,4]],np.int64),10),[[1,6]])
+    for runs in [[[1,0]], [[-1,2]], [[9,2]], [[0,2**63-1]]]:
+        with pytest.raises(ValueError):
+            K.canonical_mask_spans(np.array(runs,np.int64),10)
+
+
+def test_cuda_packed_membership_exact_and_independent_camera_fallback():
+    if not getattr(K,"CUDA_COMPILED",False) or not hasattr(K,"CudaAnnotationWorkspace") or not K.cuda_projection_available():
+        pytest.skip("CUDA unavailable")
+    rng=np.random.default_rng(61)
+    poses=np.repeat(np.eye(4)[None],2,axis=0)
+    intr=np.array([[2,2,4,4],[4,3,5,4]],float); sizes=np.array([[9,9],[11,8]],np.int32)
+    points=np.vstack(([[0,0,1],[0,0,2],[.5,0,1]],rng.normal(size=(3000,3))*[2,2,3]))
+    mapping=np.arange(len(points),dtype=np.int64); mapping[::7]=-1
+    masks=[rng.random((9,9))>.7 for _ in range(64)]
+    masks[0][:]=False; masks[63][:]=True
+    parts=[K.encode_mask_spans(m) for m in masks]
+    runs=np.concatenate(parts); offsets=np.array([0]+list(np.cumsum([len(p) for p in parts])),np.uint32)
+    workspace=K.CudaAnnotationWorkspace()
+    args=points,mapping,poses,intr,sizes,.05,8,.05,.3
+    result=workspace.project(*args,packed_masks=[(runs,offsets),None])
+    plain=workspace.project(*args)
+    for a,b in zip(result,plain):
+        for aa,bb in zip(a[:6],b):np.testing.assert_array_equal(aa,bb)
+    expected=np.zeros(len(result[0][0]),np.uint64)
+    _,v,u,_,_,visible,bits=result[0]
+    for i,mask in enumerate(masks):expected|=((mask[v,u]&visible).astype(np.uint64)<<np.uint64(i))
+    np.testing.assert_array_equal(bits,expected)
+    assert result[1][6] is None
+    # Zero-length mask list, zero valid points, and malformed packed spans.
+    empty=workspace.project(*args,packed_masks=[(np.empty((0,2),np.uint32),np.array([0,0],np.uint32)),None])
+    assert not empty[0][6].any()
+    for bad in [(np.array([[1,3],[2,3]],np.uint32),np.array([0,2],np.uint32)),
+                (np.array([[80,2]],np.uint32),np.array([0,1],np.uint32)),
+                (np.array([[0,1]],np.uint32),np.array([0,2],np.uint32))]:
+        with pytest.raises(ValueError):workspace.project(*args,packed_masks=[bad,None])
+    np.testing.assert_array_equal(result[0][6],expected) # independent of reuse
+
+
+def test_native_voxel_evidence_matches_conflict_and_score_reference():
+    if not hasattr(K,"reduce_voxel_evidence"):
+        pytest.skip("older kernel build")
+    from semantic_mapping.dense_cloud import reduce_camera_voxel_evidence
+    rng=np.random.default_rng(92)
+    for n in (0,1,1000,50000):
+        mapping=rng.integers(0,10000,size=n,dtype=np.int64)
+        labels=rng.integers(0,5,size=n,dtype=np.int32)
+        scores=rng.random(n,dtype=np.float32)
+        actual=K.reduce_voxel_evidence(mapping,labels,scores,10000)
+        expected=reduce_camera_voxel_evidence(mapping,labels,scores,10000)
+        for a,b in zip(actual,expected):np.testing.assert_array_equal(a,b)
+    actual=K.reduce_voxel_evidence(np.array([3,3,1,1,1,2],np.int64),np.array([1,2,4,4,0,0],np.int32),
+                                  np.array([.9,.9,.2,.7,.8,.6],np.float32),4)
+    np.testing.assert_array_equal(actual[0],[1]);np.testing.assert_array_equal(actual[1],[4]);np.testing.assert_array_equal(actual[2],np.array([.7],np.float32))

@@ -404,3 +404,36 @@ def test_voxel_map_optional_rgb_preserves_semantic_ids():
     record=_records(voxel_map_message(result,Header(frame_id="map"),colorize=True))
     np.testing.assert_array_equal(record["semantic_id"].reshape(-1),[1,0])
     np.testing.assert_array_equal(record["rgb"].reshape(-1).view(np.uint32),[0xbd697d,0x545b65])
+
+
+def test_packed_mask_cache_only_for_immutable_observation():
+    from semantic_mapping.types import Detection2D
+    from semantic_mapping.dense_cloud_io import mask_runs_array
+    mask=np.zeros((5,9),bool);mask[1,1:3]=True
+    det=Detection2D(np.array([1.,1.,3.,2.]),"car",.9,mask=mask)
+    first=det.packed_mask_runs()
+    mask[2,2]=True
+    second=det.packed_mask_runs()
+    assert not np.array_equal(first,second)
+    np.testing.assert_array_equal(second,mask_runs_array(mask))
+    frozen=det.freeze_mask_runs()
+    assert not det.mask.flags.writeable and not frozen.flags.writeable
+    assert det.packed_mask_runs() is frozen
+    det.mask=np.ones((5,9),bool)
+    np.testing.assert_array_equal(det.packed_mask_runs(),[[0,45]])
+
+
+def test_packed_camera_mask_limits_preserve_detection_positions():
+    from semantic_mapping.dense_cloud import CameraLabels
+    from semantic_mapping.types import CameraIntrinsics, Detection2D
+    from semantic_mapping.dense_cloud_io import packed_camera_masks
+    mask=np.ones((5,9),bool)
+    detections=[Detection2D(np.array([0.,0.,9.,5.]),"low",.1,mask=mask),
+                Detection2D(np.array([0.,0.,9.,5.]),"high",.9,mask=mask)]
+    camera=CameraLabels(1.,CameraIntrinsics(1.,1.,4.,2.,9,5),np.eye(4),detections)
+    runs,offsets=packed_camera_masks(camera,.5)
+    np.testing.assert_array_equal(runs,[[0,45]])
+    np.testing.assert_array_equal(offsets,[0,0,1])
+    assert packed_camera_masks(camera,.5,max_bytes=1) is None
+    camera.detections=detections*33
+    assert packed_camera_masks(camera,.5) is None

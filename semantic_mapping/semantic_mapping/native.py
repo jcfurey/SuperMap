@@ -47,3 +47,7 @@ def cuda_annotation_workspace():
             raise RuntimeError("CUDA annotation requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
         _annotation_local.workspace = annotation_kernels.CudaAnnotationWorkspace()
     return _annotation_local.workspace
+
+# Independent CUDA mask association ablation; initially opt-in.
+cuda_mask_association = (annotation_backend == "cuda" and annotation_kernels is not None
+                         and os.environ.get("SUPERMAP_CUDA_MASK_ASSOCIATION", "0") == "1")

@@ -23,6 +23,7 @@ import numpy as np
 
 from semantic_mapping.dense_cloud import CameraLabels, CloudResult, rigid_transform
 from semantic_mapping.native import kernels
+from semantic_mapping import native
 from semantic_mapping.types import CameraIntrinsics, Detection2D
 from semantic_mapping.ros_msgs import stamp_to_seconds
 
@@ -69,6 +70,34 @@ def mask_runs_array(mask) -> np.ndarray:
     flat = np.asarray(mask, dtype=bool).reshape(-1)
     edges = np.flatnonzero(np.diff(np.r_[False, flat, False].astype(np.int8)))
     return np.column_stack([edges[::2], edges[1::2]-edges[::2]]).astype(np.int64)
+
+
+def packed_mask_runs_array(mask):
+    """Native wire-format encoder, including noncontiguous boolean images."""
+    mask = np.asarray(mask, dtype=bool)
+    if mask.ndim != 2 or mask.size > np.iinfo(np.uint32).max:
+        raise ValueError("packed mask requires a 2D uint32-addressable image")
+    if kernels is not None and hasattr(kernels, "encode_mask_spans"):
+        return kernels.encode_mask_spans(mask)
+    return mask_runs_array(mask).astype(np.uint32)
+
+
+def packed_camera_masks(camera, min_score, max_bytes=8*1024**2):
+    """Pack up to 64 detections in input order, or retain host membership.
+
+    Empty spans retain the detection bit index; low-score masks need not be
+    sent. Bounded per-camera payload avoids expanding pathological RLE images.
+    """
+    if not 0 < len(camera.detections) <= 64 or camera.intrinsics.width*camera.intrinsics.height > np.iinfo(np.uint32).max:
+        return None
+    parts, offsets = [], [0]
+    for detection in camera.detections:
+        runs = detection.packed_mask_runs() if detection.score >= min_score else np.empty((0,2),np.uint32)
+        offsets.append(offsets[-1]+len(runs))
+        if offsets[-1]*8+(len(camera.detections)+1)*4 > max_bytes:
+            return None
+        parts.append(runs)
+    return np.concatenate(parts,axis=0), np.asarray(offsets,dtype=np.uint32)
 
 
 def mask_runs(mask):
@@ -311,7 +340,7 @@ def annotations_to_msg(header, camera_info, detections, model: str = "", source:
             raise ValueError("camera annotations need segmentation masks; boxes alone are not labels")
         detection.validate_mask(shape)
         runs = array.array("I")
-        runs.frombytes(np.ascontiguousarray(mask_runs_array(detection.mask).reshape(-1), dtype=np.uint32).tobytes())
+        runs.frombytes(np.ascontiguousarray(detection.packed_mask_runs(), dtype=np.uint32).tobytes())
         item = MaskDetection(label=str(detection.label), score=float(detection.score))
         item.mask_runs = runs
         items.append(item)
@@ -363,7 +392,20 @@ def camera_labels_from_msg(msg, *, intrinsics=None, T_world_from_camera=None, al
         if runs.size % 2:
             raise ValueError("mask_runs must hold [start, length] pairs")
         mask, bounds = _decode_mask_and_box(runs, intrinsics.width, intrinsics.height, limits)
-        detections.append(Detection2D(bounds, label, float(item.score), mask=mask))
+        detection = Detection2D(bounds, label, float(item.score), mask=mask)
+        if native.cuda_mask_association:
+            # This reconstructed observation is ours; preserve its already
+            # validated wire spans rather than re-encoding a full dense mask.
+            mask.setflags(write=False)
+            if kernels is not None and hasattr(kernels, "canonical_mask_spans"):
+                packed = kernels.canonical_mask_spans(_validated_run_array(runs, limits), size)
+                packed.setflags(write=False)
+                detection.__dict__["_packed_mask_runs"] = (mask, packed)
+            else:
+                detection.packed_mask_runs()
+            x0,y0,x1,y1 = map(int,bounds)
+            detection.__dict__["_mask_bounds"] = (mask, (y0,y1,x0,x1) if x1>x0 and y1>y0 else None)
+        detections.append(detection)
     camera.detections = detections
     camera.validate(allow_yoloe=allow_yoloe)
     return camera

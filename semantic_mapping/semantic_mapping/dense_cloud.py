@@ -436,7 +436,7 @@ def foreground_layer(depths: np.ndarray, config: DenseCloudConfig) -> np.ndarray
 
 
 def ground_points(world: np.ndarray, u: np.ndarray, v: np.ndarray, mask: np.ndarray, camera_center: np.ndarray,
-                  config: DenseCloudConfig, bounds=None) -> np.ndarray | None:
+                  config: DenseCloudConfig, bounds=None, membership=None) -> np.ndarray | None:
     """Which of the points inside ``mask`` lie on the local ground, or None without one.
 
     ``world``/``u``/``v`` are the camera-visible points and their pixels. The
@@ -457,9 +457,25 @@ def ground_points(world: np.ndarray, u: np.ndarray, v: np.ndarray, mask: np.ndar
                                      return_fitted=True)
     if not fitted or camera_center[2] <= camera_center[:2] @ plane[:2] + plane[2] + config.ground_clearance:
         return None
-    inside = mask[v, u]
+    inside = mask[v, u] if membership is None else membership
     height = world[inside, 2]-world[inside, :2] @ plane[:2]-plane[2]
     return height < config.ground_clearance
+
+
+def reduce_camera_voxel_evidence(mapping, labels, scores, voxel_count, kernels=None):
+    """Compact accepted voxel IDs, class IDs and max scores; reject any conflict."""
+    if kernels is not None and hasattr(kernels, "reduce_voxel_evidence"):
+        return kernels.reduce_voxel_evidence(mapping, labels, scores, voxel_count)
+    selected = labels > 0
+    map_index, labels, scores = mapping[selected], labels[selected], scores[selected]
+    unique = _unique_pairs(map_index, labels)
+    voxel, count = np.unique(unique[:, 0], return_counts=True)
+    accepted = ~np.isin(map_index, voxel[count > 1])
+    map_index, labels, scores = map_index[accepted], labels[accepted], scores[accepted]
+    ids, first, inverse = np.unique(map_index, return_index=True, return_inverse=True)
+    confidence = np.zeros(len(ids), dtype=np.float32)
+    np.maximum.at(confidence, inverse, scores)
+    return ids, labels[first], confidence
 
 
 class DenseCloudPipeline:
@@ -646,9 +662,15 @@ class DenseCloudPipeline:
         intrinsics = np.array([[c.intrinsics.fx,c.intrinsics.fy,c.intrinsics.cx,c.intrinsics.cy]
                                for c in cameras], dtype=np.float64)
         sizes = np.array([[c.intrinsics.width,c.intrinsics.height] for c in cameras], dtype=np.int32)
-        return workspace.project(self._input,self._input_map,poses,intrinsics,sizes,
-                                 self.config.camera_splat_radius,self.config.camera_max_splat_pixels,
-                                 self.config.camera_depth_tolerance,self.config.camera_splat_occlusion_gap)
+        args = (self._input,self._input_map,poses,intrinsics,sizes,
+                self.config.camera_splat_radius,self.config.camera_max_splat_pixels,
+                self.config.camera_depth_tolerance,self.config.camera_splat_occlusion_gap)
+        if native.cuda_mask_association:
+            from semantic_mapping.dense_cloud_io import packed_camera_masks
+            packed = [packed_camera_masks(c,self.config.min_camera_score) for c in cameras]
+            return workspace.project(*args,packed_masks=packed)
+        return workspace.project(*args)
+
 
     def annotate(self, camera: CameraLabels, *, return_result=True, record_projection=False,
                  _projection=None) -> CloudResult | None:
@@ -663,8 +685,11 @@ class DenseCloudPipeline:
         if _projection is None:
             batch = self._cuda_projections([camera])
             _projection = batch[0] if batch is not None else None
+        membership = None
         if _projection is not None:
-            valid, v, u, depth, nearest, visible = _projection
+            valid, v, u, depth, nearest, visible = _projection[:6]
+            if len(_projection) == 7:
+                membership = _projection[6]
         elif kernels is not None and hasattr(kernels, "project_annotation_cpu"):
             valid, v, u, depth, nearest, visible = kernels.project_annotation_cpu(
                 self._input, self._input_map, transform, intr.fx, intr.fy, intr.cx, intr.cy,
@@ -701,6 +726,8 @@ class DenseCloudPipeline:
             measured = np.asarray(camera.depth)[v, u]
             visible &= (np.isfinite(measured) & (measured > 0)
                         & (np.abs(depth-measured) <= self.config.camera_depth_tolerance))
+        if membership is not None:
+            membership = membership[visible]
         valid, u, v, depth = valid[visible], u[visible], v[visible], depth[visible]
         visible_points = np.zeros(len(self._input), dtype=bool)
         visible_points[valid] = True
@@ -709,7 +736,8 @@ class DenseCloudPipeline:
         conflicted = np.zeros(len(valid), bool)
         label_lookup = {label: ident for ident, label in self.labels.items()}
         new_labels = dict(self.labels)
-        for detection in camera.detections:
+        visible_world = None
+        for detection_index, detection in enumerate(camera.detections):
             if detection.score < self.config.min_camera_score:
                 continue
             label = label_lookup.get(detection.label)
@@ -719,12 +747,15 @@ class DenseCloudPipeline:
                 label = len(new_labels)
                 new_labels[label] = detection.label
                 label_lookup[detection.label] = label
-            selected = detection.mask[v, u]
+            selected = (detection.mask[v, u] if membership is None else
+                        (membership & (np.uint64(1) << np.uint64(detection_index))) != 0)
             inside = np.flatnonzero(selected)
             if len(inside) and self.config.ground_exclusion \
                     and detection.label not in self.config.ground_surface_labels:
-                ground = ground_points(self._input[valid], u, v, detection.mask, transform[:3, 3], self.config,
-                                       bounds=detection.mask_bounds())
+                if visible_world is None:
+                    visible_world = self._input[valid]
+                ground = ground_points(visible_world, u, v, detection.mask, transform[:3, 3], self.config,
+                                       bounds=detection.mask_bounds(), membership=selected)
                 if ground is not None and np.count_nonzero(~ground) >= self.config.mask_min_layer_points:
                     selected[inside[ground]] = False
                     inside = inside[~ground]
@@ -737,21 +768,12 @@ class DenseCloudPipeline:
             point_label[selected] = label
             point_score[selected] = np.maximum(point_score[selected], detection.score)
         point_label[conflicted], point_score[conflicted] = 0, 0
-        selected = point_label > 0
-        map_index = self._input_map[valid[selected]]
-        # A voxel containing conflicting labels remains unresolved this frame.
-        unique = _unique_pairs(map_index, point_label[selected])
-        voxel, count = np.unique(unique[:, 0], return_counts=True)
-        ambiguous = voxel[count > 1]
-        accepted = ~np.isin(map_index, ambiguous)
-        map_index = map_index[accepted]
-        labels = point_label[selected][accepted]
-        scores = point_score[selected][accepted]
+        map_index, labels, scores = reduce_camera_voxel_evidence(
+            self._input_map[valid],point_label,point_score,len(self.cells),kernels)
         current = camera.stamp >= self.label_stamp[map_index]
         map_index, labels, scores = map_index[current], labels[current], scores[current]
         self.semantic[map_index] = labels
-        self.confidence[np.unique(map_index)] = 0
-        np.maximum.at(self.confidence, map_index, scores)
+        self.confidence[map_index] = scores
         self.label_stamp[map_index] = camera.stamp
         self.labels, self._visible, self._last_camera = new_labels, visible_points, float(camera.stamp)
         self._annotation_sources.add(camera.source)
