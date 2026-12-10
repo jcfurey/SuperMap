@@ -648,3 +648,143 @@ def test_cuda_surface_full_graph_exact_cpu(kind):
     for invalid in [(np.array([[np.nan,0,1]]),.4,.3,24,.9,.04),
                     (points,.4,.3,33,.9,.04),(points,-.4,.3,24,.9,.04)]:
         with pytest.raises(ValueError):workspace.graph(*invalid)
+
+
+@pytest.mark.parametrize("radii", [(.25, .4), (.4, .25)])
+@pytest.mark.skipif(not hasattr(K, "update_persistent_surface"), reason="persistent graph not built")
+def test_persistent_graph_owns_exact_incremental_snapshots(monkeypatch, radii):
+    """Retain, remove, move and add representatives; preserve old array owners."""
+    import gc
+    from dataclasses import replace
+
+    cfg = dc.DenseCloudConfig(input_mode="scan", normal_radius=radii[0],
+                              neighbor_radius=radii[1], min_region_voxels=3,
+                              workers=2, max_neighbors=16)
+    points = _surfaces(16000, 37)
+    # Deterministic sorted voxel order, with a local movement, removal and addition.
+    cells = np.floor(points/cfg.voxel_size).astype(np.int64)
+    cells, first = dc._unique_cells(cells, return_index=True)
+    points = points[first]
+    keep = np.flatnonzero(~((points[:, 0] < .2) & (points[:, 1] < .5)))
+    revised = points[keep].copy()
+    revised[revised[:, 0] < .35, 2] += .012
+    revised = np.vstack([revised, [[-1., 0., 0.], [-.9, 0., 0.]]])
+    new_cells, order = dc._unique_cells(np.floor(revised/cfg.voxel_size).astype(np.int64), return_index=True)
+    revised = revised[order]
+    old, new = dc._cell_match(cells, new_cells, use_native=True)
+    monkeypatch.setattr(native, "persistent_kernels", None)
+    ref = dc.build_surface_graph(points, cfg)
+    ref_next, ref_stats = dc.update_surface_graph(ref, old, new, revised, cfg)
+    ref_components = dc.graph_components(ref_next, cfg)
+    monkeypatch.setattr(native, "persistent_kernels", K)
+    base = dc.build_surface_graph(points, cfg)
+    saved = base.points
+    np.testing.assert_array_equal(saved, points)
+    assert base.owner is not None
+    for arr in (base.points, base.normals, base.reliable, base.rows, base.cols, base.components):
+        assert not arr.flags.writeable
+    next_graph, stats = dc.update_surface_graph(base, old, new, revised, cfg)
+    assert stats == ref_stats and stats["incremental"]
+    for name in ("points", "normals", "reliable", "rows", "cols"):
+        np.testing.assert_array_equal(getattr(next_graph, name), getattr(ref_next, name), err_msg=name)
+    np.testing.assert_array_equal(next_graph.components, ref_components)
+    same = np.arange(len(revised), dtype=np.int64)
+    unchanged, stats = dc.update_surface_graph(next_graph, same, same, revised, cfg)
+    assert unchanged.owner is next_graph.owner
+    assert stats == {"incremental": True, "dirty_voxels": 0}
+    changed_config = replace(cfg, min_region_voxels=4)
+    rebuild, stats = dc.update_surface_graph(unchanged, same, same, revised, changed_config)
+    assert not stats["incremental"] and rebuild.owner is not unchanged.owner
+    np.testing.assert_array_equal(rebuild.components, dc._surface_components(
+        len(revised), rebuild.rows, rebuild.cols, changed_config))
+    with pytest.raises(ValueError):
+        dc.update_surface_graph(next_graph, same[::-1], same, revised, cfg)
+    del base
+    gc.collect()
+    np.testing.assert_array_equal(saved, points)
+
+
+@pytest.mark.skipif(not hasattr(K, "update_persistent_surface"), reason="persistent graph not built")
+def test_persistent_graph_signed_zero_is_not_aliased(monkeypatch):
+    monkeypatch.setattr(native, "persistent_kernels", K)
+    cfg = dc.DenseCloudConfig(input_mode="scan")
+    points = np.array([[0., 0., 0.], [.1, 0., 0.]])
+    old = dc.build_surface_graph(points, cfg)
+    revised = points.copy()
+    revised[0, 0] = -0.
+    indices = np.arange(len(points), dtype=np.int64)
+    new, stats = dc.update_surface_graph(old, indices, indices, revised, cfg)
+    assert stats["incremental"] and stats["dirty_voxels"] == 0
+    assert not np.signbit(old.points[0, 0]) and np.signbit(new.points[0, 0])
+    assert old.owner is not new.owner
+
+
+@pytest.mark.skipif(not hasattr(K, "update_persistent_surface"), reason="persistent graph not built")
+def test_native_stable_region_and_evidence_remap(monkeypatch):
+    rng = np.random.default_rng(38)
+    cfg = dc.DenseCloudConfig(input_mode="scan")
+    pipeline = dc.DenseCloudPipeline(cfg)
+    pipeline._next_region = 100
+    for count in (0, 1, 30, 4000):
+        if count:
+            components = rng.integers(-1, min(count, 15), count, dtype=np.int32)
+            previous = rng.integers(-1, 15, count, dtype=np.int32)
+        else:
+            components = previous = np.empty(0, np.int32)
+        monkeypatch.setattr(native, "persistent_kernels", None)
+        expected, expected_next = pipeline._stable_regions(components, previous)
+        actual, actual_next = K.assign_stable_regions(components, previous, 100)
+        np.testing.assert_array_equal(actual, expected)
+        assert actual_next == expected_next
+    with pytest.raises(OverflowError):
+        K.assign_stable_regions(np.array([0], np.int32), np.array([-1], np.int32), 2**31-1)
+    actual = K.remap_voxel_metadata(4, [0, 2], [1, 3], [0, 3],
+        [11, 12, 13], [5, 6, 7], [2, 3, 4], [.7, .8, .9], [1., 3., 8.], 14, 10., 4.)
+    expected = ([14, 11, -1, 14], [-1, 5, -1, 7], [0, 0, 0, 4],
+                np.array([0, 0, 0, .9], np.float32), [-np.inf, 1., -np.inf, 8.])
+    for a, b in zip(actual, expected):
+        np.testing.assert_array_equal(a, b)
+        assert a.flags.writeable
+    with pytest.raises(ValueError):
+        K.remap_voxel_metadata(4, [0], [4], [0], [11], [5], [2], [.7], [1.], 14, 10., 4.)
+
+
+@pytest.mark.skipif(not hasattr(K, "update_persistent_surface"), reason="persistent graph not built")
+def test_persistent_bridge_deletion_splits_and_restoration_merges(monkeypatch):
+    monkeypatch.setattr(native, "persistent_kernels", K)
+    cfg = dc.DenseCloudConfig(input_mode="scan", neighbor_radius=.11,
+                              normal_radius=.11, min_region_voxels=2)
+    # An unreliable-normal chain whose graph depends on a single bridge voxel.
+    points = np.column_stack([np.arange(101)*.1, np.zeros((101, 2))])
+    base = dc.build_surface_graph(points, cfg)
+    np.testing.assert_array_equal(base.components, np.zeros(101))
+    kept = np.flatnonzero(np.arange(101) != 50)
+    indices = np.arange(len(kept), dtype=np.int64)
+    split, stats = dc.update_surface_graph(base, kept, indices, points[kept], cfg)
+    assert stats["incremental"]
+    np.testing.assert_array_equal(split.components, np.repeat([0, 1], 50))
+    pipeline = dc.DenseCloudPipeline(cfg)
+    pipeline._next_region = 2
+    region, pipeline._next_region = pipeline._stable_regions(split.components, np.ones(100, np.int32))
+    np.testing.assert_array_equal(region, np.repeat([1, 2], 50))
+    merged, stats = dc.update_surface_graph(split, indices, kept, points, cfg)
+    assert stats["incremental"]
+    np.testing.assert_array_equal(merged.components, base.components)
+    old_regions = np.full(101, -1, np.int32)
+    old_regions[kept] = region
+    result, next_region = pipeline._stable_regions(merged.components, old_regions)
+    np.testing.assert_array_equal(result, np.ones(101))
+    assert next_region == 3
+
+
+@pytest.mark.skipif(not hasattr(K, "update_persistent_surface"), reason="persistent graph not built")
+def test_persistent_full_graph_retains_shared_grid_coordinate_range(monkeypatch):
+    cfg = dc.DenseCloudConfig(input_mode="scan", normal_radius=.1, neighbor_radius=1.)
+    points = np.array([[1.e17, 0., 0.]])
+    monkeypatch.setattr(native, "persistent_kernels", None)
+    reference = dc.build_surface_graph(points, cfg)
+    monkeypatch.setattr(native, "persistent_kernels", K)
+    actual = dc.build_surface_graph(points, cfg)
+    np.testing.assert_array_equal(actual.points, reference.points)
+    np.testing.assert_array_equal(actual.normals, reference.normals)
+    np.testing.assert_array_equal(actual.reliable, reference.reliable)

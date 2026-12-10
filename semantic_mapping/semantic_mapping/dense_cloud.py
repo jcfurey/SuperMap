@@ -350,6 +350,10 @@ class SurfaceGraph:
     reliable: np.ndarray
     rows: np.ndarray
     cols: np.ndarray
+    # Optional immutable C++ persistent graph owner and prefiltered components.
+    owner: object | None = None
+    components: np.ndarray | None = None
+    timing: dict | None = None
 
     @classmethod
     def empty(cls):
@@ -369,8 +373,32 @@ def _native_surface_graph(kernels, points, normal_index, edge_index, normals, re
     return kernels.surface_graph(*args)
 
 
+def _persistent_kernels(config):
+    kernels = native.persistent_kernels if config.native_kernels and config.input_mode=="scan" else None
+    return kernels if kernels is not None and hasattr(kernels,"update_persistent_surface") else None
+
+
+def _native_persistent_graph(kernels, previous, points, old_index, new_index, config, max_dirty_fraction=.5):
+    owner, incremental, dirty, timing = kernels.update_persistent_surface(
+        previous.owner if previous is not None else None, points, old_index, new_index,
+        config.normal_radius,config.neighbor_radius,config.max_neighbors,
+        math.cos(math.radians(config.normal_angle_deg)),config.plane_tolerance,
+        config.min_region_voxels,config.workers,max_dirty_fraction)
+    xyz,normals,reliable,rows,cols,components = owner.arrays()
+    graph=SurfaceGraph(xyz,normals,reliable,rows,cols,owner,components,timing)
+    return graph,{"incremental":incremental,"dirty_voxels":dirty}
+
+
+def graph_components(graph, config):
+    return graph.components if graph.components is not None else _surface_components(len(graph.points),graph.rows,graph.cols,config)
+
+
 def build_surface_graph(points: np.ndarray, config: DenseCloudConfig) -> SurfaceGraph:
     n = len(points)
+    persistent = _persistent_kernels(config)
+    if persistent is not None:
+        empty = np.empty(0,np.int64)
+        return _native_persistent_graph(persistent,None,points,empty,empty,config)[0]
     if not n:
         return SurfaceGraph.empty()
     # CUDA graph is a full-snapshot path. Wider neighborhoods and persistent
@@ -416,6 +444,10 @@ def update_surface_graph(previous: SurfaceGraph, old_index: np.ndarray, new_inde
     rebuild except where k-nearest ties are broken differently.
     """
     n = len(points)
+    persistent = _persistent_kernels(config)
+    if persistent is not None and (previous.owner is not None or not len(previous.points)):
+        return _native_persistent_graph(persistent,previous if previous.owner is not None else None,
+                                        points,old_index,new_index,config,max_dirty_fraction)
     if not n or not len(previous.points):
         graph = build_surface_graph(points, config)
         return graph, {"incremental": False, "dirty_voxels": n}
@@ -468,7 +500,7 @@ def segment_surfaces(points: np.ndarray, config: DenseCloudConfig) -> np.ndarray
     if not n:
         return np.zeros(0, dtype=np.int32)
     graph = build_surface_graph(points, config)
-    return _surface_components(n, graph.rows, graph.cols, config)
+    return graph_components(graph,config)
 
 
 def foreground_layer(depths: np.ndarray, config: DenseCloudConfig) -> np.ndarray:
@@ -567,6 +599,9 @@ class DenseCloudPipeline:
         self.last_segmentation = {"incremental": False, "dirty_voxels": 0}
 
     def _stable_regions(self, components, old_region):
+        persistent = _persistent_kernels(self.config)
+        if persistent is not None and hasattr(persistent,"assign_stable_regions"):
+            return persistent.assign_stable_regions(components,old_region,self._next_region)
         result = np.full(len(components), -1, dtype=np.int32)
         valid = components >= 0
         pairs_valid = valid & (old_region >= 0)
@@ -605,27 +640,36 @@ class DenseCloudPipeline:
         points = transform_world_points(xyz,transform)
         all_cells, new_points, old, new, map_cell, input_map = prepare_voxel_scan(
             points, self.cells, self.points, self.config)
-        captures = np.full(len(all_cells), -1, np.int64)
-        captures[new] = self.capture_ids[old]
-        captures[map_cell] = capture_id
-        old_regions = np.full(len(all_cells), -1, np.int32)
-        old_regions[new] = self.regions[old]
+        persistent = _persistent_kernels(self.config)
+        metadata = None
+        if persistent is not None and hasattr(persistent,"remap_voxel_metadata"):
+            metadata = persistent.remap_voxel_metadata(len(all_cells),old,new,map_cell,
+                self.capture_ids,self.regions,self.semantic,self.confidence,self.label_stamp,
+                capture_id,float(stamp),self.config.label_ttl_sec)
+            captures,old_regions,semantic,confidence,label_stamp = metadata
+        else:
+            captures = np.full(len(all_cells), -1, np.int64)
+            captures[new] = self.capture_ids[old]
+            captures[map_cell] = capture_id
+            old_regions = np.full(len(all_cells), -1, np.int32)
+            old_regions[new] = self.regions[old]
         if self.config.incremental_segmentation:
             surface, segmentation = update_surface_graph(self._surface, old, new, new_points, self.config)
         else:
             surface = build_surface_graph(new_points, self.config)
             segmentation = {"incremental": False, "dirty_voxels": len(new_points)}
-        components = _surface_components(len(new_points), surface.rows, surface.cols, self.config)
+        components = graph_components(surface,self.config)
         regions, next_region = self._stable_regions(components, old_regions)
-        semantic = np.zeros(len(all_cells), np.int32)
-        confidence = np.zeros(len(all_cells), np.float32)
-        label_stamp = np.full(len(all_cells), -math.inf)
-        semantic[new], confidence[new], label_stamp[new] = self.semantic[old], self.confidence[old], self.label_stamp[old]
-        if self.config.label_ttl_sec > 0:
-            stale = stamp-label_stamp > self.config.label_ttl_sec
-            semantic[stale], confidence[stale] = 0, 0
+        if metadata is None:
+            semantic = np.zeros(len(all_cells), np.int32)
+            confidence = np.zeros(len(all_cells), np.float32)
+            label_stamp = np.full(len(all_cells), -math.inf)
+            semantic[new], confidence[new], label_stamp[new] = self.semantic[old], self.confidence[old], self.label_stamp[old]
+            if self.config.label_ttl_sec > 0:
+                stale = stamp-label_stamp > self.config.label_ttl_sec
+                semantic[stale], confidence[stale] = 0, 0
         # Commit only after validation, capacity checks, and segmentation succeed.
-        self.cells, self.points, self.regions = all_cells, new_points, regions
+        self.cells, self.points, self.regions = all_cells, surface.points, regions
         self.capture_ids = captures
         self._input_capture_id = capture_id
         self.semantic, self.confidence, self.label_stamp = semantic, confidence, label_stamp
@@ -671,7 +715,7 @@ class DenseCloudPipeline:
             winners = np.empty(0, np.int64)
         corrected = points[winners]
         surface = build_surface_graph(corrected, self.config)
-        components = _surface_components(len(corrected), surface.rows, surface.cols, self.config)
+        components = graph_components(surface,self.config)
         regions, next_region = self._stable_regions(components, self.regions[winners])
         input_cells, raw_inverse = _unique_cells(
             np.floor(raw[finite] / self.config.voxel_size).astype(np.int64), return_inverse=True)
@@ -681,7 +725,7 @@ class DenseCloudPipeline:
         input_map = np.full(len(raw), -1, np.int64)
         input_map[finite] = to_map[raw_inverse]
         # All calculations succeed before replacing the map and its provenance.
-        self.cells, self.points, self.regions = cells, corrected, regions
+        self.cells, self.points, self.regions = cells, surface.points, regions
         self.capture_ids = self.capture_ids[winners]
         self.semantic, self.confidence, self.label_stamp = (self.semantic[winners],
             self.confidence[winners], self.label_stamp[winners])

@@ -73,3 +73,6 @@ def cuda_surface_workspace():
             raise RuntimeError("CUDA surface graph requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
         _surface_local.workspace = kernels.CudaSurfaceWorkspace()
     return _surface_local.workspace
+
+# Independently ablate the native persistent graph/evidence transition.
+persistent_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_PERSISTENT", "1") != "0" else None

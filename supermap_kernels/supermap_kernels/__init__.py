@@ -77,3 +77,10 @@ if CUDA_COMPILED:
         from supermap_kernels._native import CudaSurfaceWorkspace  # noqa: F401
     except ImportError:
         pass
+
+try:
+    from supermap_kernels._native import (  # noqa: F401
+        PersistentSurfaceSnapshot, update_persistent_surface, assign_stable_regions, remap_voxel_metadata,
+    )
+except ImportError:
+    pass

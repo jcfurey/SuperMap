@@ -17,6 +17,7 @@
 #include "supermap_kernels/mask_runs.hpp"
 #include "supermap_kernels/camera_annotation.hpp"
 #include "supermap_kernels/voxel_index.hpp"
+#include "supermap_kernels/persistent_graph.hpp"
 #include "spatial_grid.hpp"
 #include "surface_math.hpp"
 #include "supermap_kernels/pinhole_projection.hpp"
@@ -947,6 +948,65 @@ py::array_t<T> vector_array(std::vector<T>&& values) {
   return py::array_t<T>(static_cast<py::ssize_t>(raw->size()), raw->data(), owner);
 }
 
+template<class T>
+py::array_t<T> persistent_view(const std::shared_ptr<supermap_kernels::PersistentSurfaceSnapshot>& state,
+                               const T* data,std::vector<py::ssize_t> shape) {
+  // Each NumPy view independently retains its immutable C++ snapshot, even
+  // if the mapper advances to another graph or an external result outlives it.
+  py::array_t<T> array;
+  if (std::find(shape.begin(),shape.end(),0)!=shape.end()) array=py::array_t<T>(shape);
+  else {
+    auto owned=std::make_unique<std::shared_ptr<supermap_kernels::PersistentSurfaceSnapshot>>(state);
+    py::capsule base(owned.get(),[](void* p){delete static_cast<std::shared_ptr<supermap_kernels::PersistentSurfaceSnapshot>*>(p);});
+    owned.release();array=py::array_t<T>(shape,data,base);
+  }
+  array.attr("setflags")(false);
+  return array;
+}
+
+py::tuple update_persistent_surface(std::shared_ptr<supermap_kernels::PersistentSurfaceSnapshot> previous,
+                                   Points points,Indices old_index,Indices new_index,double normal_radius,
+                                   double neighbor_radius,int max_neighbors,double cosine,double tolerance,
+                                   int min_region_voxels,int workers,double max_dirty_fraction) {
+  const auto n=rows_of(points,"points");
+  if(old_index.ndim()!=1||new_index.ndim()!=1||old_index.size()!=new_index.size())throw std::invalid_argument("expected aligned retained voxel matches");
+  const auto* p=points.data();const auto* a=old_index.data();const auto* b=new_index.data();
+  const auto matches=static_cast<std::size_t>(old_index.size());
+  const supermap_kernels::SurfaceOptions options{normal_radius,neighbor_radius,cosine,tolerance,max_neighbors,min_region_voxels,workers};
+  supermap_kernels::PersistentSurfaceUpdate result;
+  {py::gil_scoped_release release;result=supermap_kernels::update_persistent_surface(previous,p,n,a,b,matches,options,max_dirty_fraction);}
+  const auto t=result.timing;py::dict d;
+  d["wall_ms"]=t.wall_ms;d["grid_ms"]=t.grid_ms;d["changes_ms"]=t.changes_ms;d["normal_halo_ms"]=t.normal_halo_ms;
+  d["edge_halo_ms"]=t.edge_halo_ms;d["neighbors_ms"]=t.neighbors_ms;d["normals_ms"]=t.normals_ms;d["edges_ms"]=t.edges_ms;
+  d["remap_ms"]=t.remap_ms;d["components_ms"]=t.components_ms;d["normal_dirty"]=t.normal_dirty;d["edge_dirty"]=t.edge_dirty;
+  return py::make_tuple(result.snapshot,result.incremental,result.dirty_voxels,d);
+}
+
+py::tuple assign_stable_regions(Labels components,Labels old_regions,std::int64_t next_region) {
+  if(components.ndim()!=1||old_regions.ndim()!=1||components.size()!=old_regions.size())throw std::invalid_argument("expected aligned region arrays");
+  const auto* c=components.data();const auto* r=old_regions.data();const auto n=static_cast<std::size_t>(components.size());
+  supermap_kernels::StableRegions result;
+  {py::gil_scoped_release release;result=supermap_kernels::assign_stable_regions(c,r,n,next_region);}
+  return py::make_tuple(vector_array(std::move(result.regions)),result.next_region);
+}
+
+py::tuple remap_voxel_metadata(py::ssize_t n,Indices old_index,Indices new_index,Indices current_map,
+    Indices captures,Labels regions,Labels semantic,py::array_t<float,py::array::c_style|py::array::forcecast> confidence,
+    Points label_stamp,std::int64_t capture_id,double stamp,double ttl) {
+  const auto old_n=captures.size();
+  if(n<0||old_index.ndim()!=1||new_index.ndim()!=1||old_index.size()!=new_index.size()||current_map.ndim()!=1||
+     captures.ndim()!=1||regions.ndim()!=1||semantic.ndim()!=1||confidence.ndim()!=1||label_stamp.ndim()!=1||
+     regions.size()!=old_n||semantic.size()!=old_n||confidence.size()!=old_n||label_stamp.size()!=old_n)
+    throw std::invalid_argument("expected aligned voxel metadata arrays");
+  const auto* a=old_index.data();const auto* b=new_index.data();const auto* cur=current_map.data();const auto* c=captures.data();
+  const auto* r=regions.data();const auto* s=semantic.data();const auto* f=confidence.data();const auto* t=label_stamp.data();
+  const auto matches=static_cast<std::size_t>(old_index.size()),current=static_cast<std::size_t>(current_map.size());
+  supermap_kernels::VoxelMetadata out;
+  {py::gil_scoped_release release;out=supermap_kernels::remap_voxel_metadata(n,old_n,a,b,matches,cur,current,c,r,s,f,t,capture_id,stamp,ttl);}
+  return py::make_tuple(vector_array(std::move(out.captures)),vector_array(std::move(out.old_regions)),
+    vector_array(std::move(out.semantic)),vector_array(std::move(out.confidence)),vector_array(std::move(out.label_stamp)));
+}
+
 py::tuple prepare_voxel_scan(Points world, const py::array& cells, Points old_points,
                               double voxel_size, bool accumulate, py::ssize_t capacity) {
   if (world.ndim()!=2 || world.shape(1)!=3 || cells.ndim()!=2 || cells.shape(1)!=3 ||
@@ -1197,6 +1257,19 @@ PYBIND11_MODULE(_native, m) {
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
   m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
         "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");
+  py::class_<supermap_kernels::PersistentSurfaceSnapshot,std::shared_ptr<supermap_kernels::PersistentSurfaceSnapshot>>(m,"PersistentSurfaceSnapshot")
+    .def("arrays",[](const std::shared_ptr<supermap_kernels::PersistentSurfaceSnapshot>& state){
+      const auto n=static_cast<py::ssize_t>(state->size()),e=static_cast<py::ssize_t>(state->rows.size());
+      return py::make_tuple(persistent_view(state,state->points.data(),{n,3}),persistent_view(state,state->normals.data(),{n,3}),
+        persistent_view(state,state->reliable.get(),{n}),persistent_view(state,state->rows.data(),{e}),persistent_view(state,state->cols.data(),{e}),
+        persistent_view(state,state->components.data(),{n}));
+    });
+  m.def("update_persistent_surface",&update_persistent_surface,py::arg("previous"),py::arg("points"),py::arg("old_index"),py::arg("new_index"),
+    py::arg("normal_radius"),py::arg("neighbor_radius"),py::arg("max_neighbors"),py::arg("cosine"),py::arg("plane_tolerance"),
+    py::arg("min_region_voxels"),py::arg("workers"),py::arg("max_dirty_fraction")=.5);
+  m.def("assign_stable_regions",&assign_stable_regions,py::arg("components"),py::arg("old_regions"),py::arg("next_region"));
+  m.def("remap_voxel_metadata",&remap_voxel_metadata,py::arg("size"),py::arg("old_index"),py::arg("new_index"),py::arg("current_map"),
+    py::arg("captures"),py::arg("regions"),py::arg("semantic"),py::arg("confidence"),py::arg("label_stamp"),py::arg("capture_id"),py::arg("stamp"),py::arg("ttl"));
   m.def("prepare_voxel_scan",&prepare_voxel_scan,py::arg("world"),py::arg("old_cells"),py::arg("old_points"),
         py::arg("voxel_size"),py::arg("accumulate"),py::arg("capacity"),"Deterministic voxel quantization, first-return representatives and sorted merge.");
   m.def("match_voxel_cells",&match_voxel_cells,py::arg("old"),py::arg("current"),"Linear match of sorted unique voxel cells.");

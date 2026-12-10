@@ -515,10 +515,23 @@ optional CUDA target uses the shared sparse grid sort and device-side group
 lookup, deterministic nearest lists, FP64 Jacobi normals and compact ordered
 edges. The CPU/device arithmetic shares implementation. Select
 `SUPERMAP_SURFACE_BACKEND=cuda` for full snapshots with up to 32 neighbors;
-partial graphs, persistent scan mode and wider queries retain their original
+partial graphs, persistent scan mode and wider queries retain the
 CPU path. The CPU backend remains the portable default. The public workspace
 accepts world voxel representatives and graph parameters; `.last_timing`
 reports host/device phases, explicit transfers and tracked device capacity.
+
+**Native persistent dense graph.** Scan-mode maps use the immutable C++
+`PersistentSurfaceSnapshot` owner (`persistent_graph.hpp`). The mapper
+borrows read-only lifetime-pinned geometry arrays; a new transaction shares
+one occupied current grid for dirty halos and neighbor queries, preserves
+old normals/edges outside the halo and recomputes filtered components
+including splits. Unchanged geometry reuses its owner. Stable-region
+overlap assignment and capture/label/confidence/timestamp remapping are
+also native. The Python adapter still owns ordered cells and mutable
+evidence, applies pose corrections, and commits the new graph after
+validation. Set `SUPERMAP_NATIVE_PERSISTENT=0` independently to restore
+the earlier graph and metadata orchestration. This is CPU geometry,
+independent of CUDA snapshot and camera annotation selection.
 
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
