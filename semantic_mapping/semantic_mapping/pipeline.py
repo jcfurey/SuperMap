@@ -867,18 +867,21 @@ class SemanticMappingPipeline:
             tracker.clear()
             tracker.context=self._obb_tracker.context
 
-    def _correct_landmarks(self,deltas,context,invalid_anchors):
+    def _correct_landmarks(self,deltas,context,invalid_anchors,review_deltas=None):
         self._landmark_correction_changed=False
         for tracker in self.review_trackers():
             try:
-                affected=set(deltas)|set(invalid_anchors)
-                self._landmark_correction_changed=(tracker.correct(self.object_map,affected,context)
-                    or self._landmark_correction_changed)
+                review_deltas=deltas if review_deltas is None else review_deltas
+                if tracker is self._structural_tracker:
+                    changed=tracker.correct(self.object_map,review_deltas,context,invalid_anchors)
+                else:
+                    changed=tracker.correct(self.object_map,set(review_deltas)|set(invalid_anchors),context)
+                self._landmark_correction_changed=changed or self._landmark_correction_changed
             except Exception:
                 self._landmark_correction_changed=(tracker.revoke_all("correction_review_error")
                     or self._landmark_correction_changed)
 
-    def apply_pose_corrections(self, deltas, *, obb_context=None, landmark_invalid_anchors=()):
+    def apply_pose_corrections(self, deltas, *, obb_context=None, landmark_invalid_anchors=(),review_deltas=None):
         """Reproject each acquired point and temporal location without changing ID/evidence."""
         from semantic_mapping.pose_graph import apply_point_deltas
         from semantic_mapping import object_records
@@ -893,7 +896,7 @@ class SemanticMappingPipeline:
                         self._obb_correction_changed=True
                 if self._obb_tracker is not None:
                     self._obb_tracker.context=obb_context
-            self._correct_landmarks(deltas,obb_context,landmark_invalid_anchors)
+            self._correct_landmarks(deltas,obb_context,landmark_invalid_anchors,review_deltas)
             return False
         updates = []
         for obj in self.object_map.objects.values():
@@ -947,7 +950,7 @@ class SemanticMappingPipeline:
             if obb_context is not None:
                 self._obb_tracker.context=obb_context
             self._obb_tracker.clear()
-        self._correct_landmarks(deltas,obb_context,landmark_invalid_anchors)
+        self._correct_landmarks(deltas,obb_context,landmark_invalid_anchors,review_deltas)
         return canonical_changed
 
     def build_graph(self):

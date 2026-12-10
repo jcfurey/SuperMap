@@ -171,3 +171,119 @@ def test_native_reference_plane_parity(monkeypatch):
     for x,y in zip(a,b):
         np.testing.assert_allclose(x.normal_local,y.normal_local,atol=1e-9)
         assert x.offset_local==pytest.approx(y.offset_local,abs=1e-9)
+
+
+def test_graph_retains_source_plane_evidence_and_revalidates_holdout():
+    from semantic_mapping.structural_landmarks import revalidate_plane
+    from collections import Counter
+    r=StructuralObject(1,"building",CONTEXT)
+    build_plane(r)
+    r.observe([plane(1.5,12)],STRUCT,POLICY)
+    p=r.planes[1];assert p.ready(POLICY)
+    original=list(p.samples);hold=p.holdouts[0].sample
+    oldref=p.reference
+    d=np.eye(4);d[:3,3]=[.3,-.4,.1]
+    counts=Counter()
+    revalidate_plane(p,{1:d,2:d,12:d},set(),ObbContext("map","graph",2),r.reference_anchors(),STRUCT,POLICY,counts)
+    assert p.ready(POLICY) and p.reference.capture_ids==oldref.capture_ids
+    assert p.reference.frozen_stamp_ns==oldref.frozen_stamp_ns
+    assert counts["reprojected_samples"]==3 and counts["revalidated_holdouts"]==1
+    for a,b in zip(original,p.samples):
+        assert a.witnesses_local==b.witnesses_local and a.normal_local==b.normal_local and a.offset_local==b.offset_local
+        assert a.acquisition_origin_world==b.acquisition_origin_world
+        np.testing.assert_allclose(b.support_center_world,np.asarray(a.support_center_world)+d[:3,3])
+        assert b.graph_revision==2 and b.acquisition_graph_revision==1
+    assert p.holdouts[0].sample.witnesses_local==hold.witnesses_local
+    # A noncoherent correction to the holdout revokes credit, not training.
+    bad=np.eye(4);bad[:3,3]=BASIS[:,0]*.4
+    revalidate_plane(p,{12:bad},set(),ObbContext("map","graph",3),r.reference_anchors(),STRUCT,POLICY,counts)
+    assert p.reference is not None and not p.ready(POLICY)
+    assert len(p.rejected_holdouts)==1 and p.rejected_holdouts[0].reason=="graph_holdout_inconsistent"
+    # A later inverse correction cannot promote a rejected holdout again.
+    revalidate_plane(p,{12:np.linalg.inv(bad)},set(),ObbContext("map","graph",4),r.reference_anchors(),STRUCT,POLICY,counts)
+    assert not p.holdouts and not p.ready(POLICY)
+    assert len(p.rejected_holdouts)==1
+    assert p.rejected_holdouts[0].sample.witnesses_local==hold.witnesses_local
+
+
+def test_graph_nonuniform_training_deformation_revokes():
+    from semantic_mapping.structural_landmarks import revalidate_plane
+    from collections import Counter
+    r=StructuralObject(1,"building",CONTEXT);build_plane(r)
+    p=r.planes[1];d=np.eye(4);d[:3,3]=.5*BASIS[:,0]
+    counts=Counter()
+    revalidate_plane(p,{2:d},set(),ObbContext("map","graph",2),r.reference_anchors(),STRUCT,POLICY,counts)
+    assert p.revoked and not p.anchors() and counts["revoked_planes"]==1
+
+
+def test_review_only_graph_delta_does_not_change_canonical_geometry():
+    p=mapper();p.enable_landmark_review(POLICY);p.enable_structural_review(STRUCT)
+    obj=spawn(p,label="building");obj.label_belief={"building":1.}
+    r=StructuralObject(obj.instance_id,"building",CONTEXT)
+    r.observe([plane(-1.5,1)],STRUCT,POLICY)
+    p._structural_tracker.entries[obj.instance_id]=r
+    before=obj.points_world.copy();state=r.planes[1].samples[0]
+    d=np.eye(4);d[0,3]=.02
+    assert not p.apply_pose_corrections({},obb_context=ObbContext("map","graph",2),review_deltas={1:d})
+    assert p._landmark_correction_changed and not r.revoked
+    np.testing.assert_array_equal(obj.points_world,before)
+    assert r.planes[1].samples[0].witnesses_local==state.witnesses_local
+    assert r.planes[1].samples[0].graph_revision==2
+
+
+def test_legacy_graph_revocation_ablation():
+    p=mapper();p.enable_landmark_review(POLICY)
+    p.enable_structural_review(replace(STRUCT,retain_across_graph_corrections=False))
+    obj=spawn(p,label="building");obj.label_belief={"building":1.}
+    r=StructuralObject(obj.instance_id,"building",CONTEXT);r.observe([plane(-1.5,1)],STRUCT,POLICY)
+    p._structural_tracker.entries[obj.instance_id]=r
+    d=np.eye(4);d[0,3]=.02
+    p.apply_pose_corrections({},obb_context=ObbContext("map","graph",2),review_deltas={1:d})
+    assert r.revoked and r.reason=="graph_corrected_reference"
+
+
+def test_coherent_graph_correction_preserves_physical_corner_rank():
+    from types import SimpleNamespace
+    from semantic_mapping.object_map import ObjectStatus
+    tracker=StructuralTracker(STRUCT,POLICY,context=CONTEXT)
+    r=StructuralObject(1,"building",CONTEXT)
+    for view,capture in [(-1.2,1),(0.,2),(1.2,12)]:
+        r.observe(corner(view,capture),STRUCT,POLICY)
+    r.last_capture=12;r.last_stamp_ns=12*10**9;r.last_observed=12.
+    tracker.entries[1]=r
+    before=r.record(STRUCT,POLICY)
+    assert before["edges"][0]["geometry_qualified"]
+    d=np.eye(4);d[:3,:3]=Rotation.from_euler("z",.2).as_matrix();d[:3,3]=[.3,-.4,.1]
+    obj=SimpleNamespace(label="building",label_belief={"building":1.},status=ObjectStatus.ACTIVE,
+                        points_world=np.array([CENTER]),point_capture=np.array([1]),
+                        bbox3d=np.array([CENTER-20.,CENTER+20.]).ravel())
+    m=SimpleNamespace(objects={1:obj},is_dynamic=lambda o:False,has_trusted_geometry=lambda o:True)
+    assert tracker.correct(m,{1:d,2:d,12:d},ObbContext("map","graph",2))
+    edge=r.record(STRUCT,POLICY)["edges"][0]
+    assert edge["geometry_qualified"] and len(edge["translation_observable_basis"])==2
+    assert len(edge["heldout"])==len(before["edges"][0]["heldout"])==1
+    assert (r.last_capture,r.last_stamp_ns,r.last_observed)==(12,12*10**9,12.)
+    assert tracker.last_measurements==[]
+    p=np.asarray(edge["point_on_line_world"])
+    expected=d[:3,:3]@before["edges"][0]["point_on_line_world"]+d[:3,3]
+    direction=np.asarray(edge["direction_world"])
+    np.testing.assert_allclose((p-expected)-((p-expected)@direction)*direction,0.,atol=1e-8)
+    assert tracker.correction_stats["revalidated_holdouts"]==2
+
+
+def test_unplaced_holdout_is_retained_without_anchor_or_credit():
+    from collections import Counter
+    from semantic_mapping.structural_landmarks import revalidate_plane
+    r=StructuralObject(1,"building",CONTEXT);build_plane(r)
+    r.observe([plane(1.5,12)],STRUCT,POLICY)
+    p=r.planes[1];assert p.ready(POLICY)
+    held=p.holdouts[0].sample
+    revalidate_plane(p,{}, {12},ObbContext("map","graph",2),
+                     r.reference_anchors(),STRUCT,POLICY,Counter())
+    assert p.anchors()=={1,2} and not p.ready(POLICY)
+    h=p.rejected_holdouts[0]
+    assert not h.placement_valid and h.sample==held
+    # An invalidated placement is never revived from a later graph revision.
+    revalidate_plane(p,{12:np.eye(4)},set(),ObbContext("map","graph",3),
+                     r.reference_anchors(),STRUCT,POLICY,Counter())
+    assert p.anchors()=={1,2} and p.rejected_holdouts[0]==h

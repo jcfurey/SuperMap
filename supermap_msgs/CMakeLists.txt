@@ -16,6 +16,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CameraAnnotations.msg"
   "msg/DenseObservation.msg"
   "msg/ObjectObservation.msg"
+  "msg/ObjectCameraEvidence.msg"
+  "msg/ObjectReviewObservation.msg"
   "msg/KeyframeCorrection.msg"
   "msg/PoseGraphCorrection.msg"
   "msg/Region.msg"

@@ -1673,9 +1673,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 # Retaining review-only anchors must not alter O3 or
                 # canonical correction decisions/counters.
                 canonical_delta={i:d for i,d in delta.items() if i in canonical_captures}
-                invalid_anchors.update(set(delta)-canonical_captures)
                 changed = self.pipeline.apply_pose_corrections(canonical_delta,obb_context=persistent_obb.ObbContext(
-                    field.world_frame,field.graph_id,int(field.revision)),landmark_invalid_anchors=invalid_anchors) or restored
+                    field.world_frame,field.graph_id,int(field.revision)),landmark_invalid_anchors=invalid_anchors,
+                    review_deltas=delta) or restored
                 landmark_changed=restored_landmark or self.pipeline._landmark_correction_changed
                 obb_changed=restored_obb or self.pipeline._obb_correction_changed
                 self._capture_registry.commit(replacements, self.pipeline.used_captures())

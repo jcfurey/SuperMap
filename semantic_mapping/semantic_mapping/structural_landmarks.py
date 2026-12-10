@@ -8,7 +8,8 @@ No result is a 3D point landmark, a pose factor, or feedback to SLAM.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+import copy
 import math
 import time
 
@@ -28,6 +29,7 @@ VERSION=1
 class StructuralPolicy:
     # Distinct acquisition/viewpoint checks also use the shared O4 policy.
     min_revisit_gap_sec: float = 8.
+    retain_across_graph_corrections: bool = True
     max_seeds: int = 64
     max_planes_per_capture: int = 3
     max_planes_per_object: int = 4
@@ -50,7 +52,8 @@ class StructuralPolicy:
     max_edge_error_m: float = .30
 
     def __post_init__(self):
-        if (any(not math.isfinite(v) for v in vars(self).values())
+        if (type(self.retain_across_graph_corrections) is not bool
+                or any(not math.isfinite(v) for v in vars(self).values())
                 or any(type(v) is not int for v in (self.max_seeds,self.max_planes_per_capture,
                     self.max_planes_per_object,self.max_objects,self.max_retained_anchors,self.max_diagnostic_fits,
                     self.max_witnesses,self.min_shared_witnesses))
@@ -119,6 +122,11 @@ class PlaneSample:
     points: int
     patches: int
     motion_bound_m: float
+    # The local measurement and original acquisition placement are immutable;
+    # graph_revision and world pose fields describe the last APPLIED correction.
+    acquisition_graph_revision: int|None = None
+    acquisition_origin_world: tuple|None = None
+    acquisition_quaternion_world: tuple|None = None
 
     @property
     def rotation(self):
@@ -127,6 +135,23 @@ class PlaneSample:
     @property
     def witnesses_world(self):
         return np.asarray(self.witnesses_local)@self.rotation.T+self.sensor_origin_world
+
+
+def reproject_sample(sample,delta,context):
+    """Update only placement; keep the original source return geometry."""
+    from semantic_mapping.dense_cloud import rigid_transform
+    D=rigid_transform(delta)
+    R=D[:3,:3]@sample.rotation
+    t=D[:3,:3]@sample.sensor_origin_world+D[:3,3]
+    local=np.asarray(sample.support_center_local)
+    direction=-local/np.linalg.norm(local)
+    return replace(sample,graph_revision=context.graph_revision,
+        sensor_origin_world=vec(t),sensor_quaternion_world=vec(Rotation.from_matrix(R).as_quat()),
+        view_direction_world=vec(R@direction),normal_world=vec(R@sample.normal_local),
+        support_center_world=vec(R@local+t),
+        acquisition_graph_revision=sample.graph_revision if sample.acquisition_graph_revision is None else sample.acquisition_graph_revision,
+        acquisition_origin_world=sample.acquisition_origin_world or sample.sensor_origin_world,
+        acquisition_quaternion_world=sample.acquisition_quaternion_world or sample.sensor_quaternion_world)
 
 
 def _fit_cov(points):
@@ -204,7 +229,8 @@ def fit_planes(points,scan,capture_id,camera,context,policy=StructuralPolicy(),
             selected=(inds,PlaneSample(int(capture_id),int(scan.stamp_ns),camera,scan.frame,
                 int(scan.session),context.graph_revision,vec(t),quat,vec(R@direction),vec(normal),
                 float(normal@mean),vec(mean),tuple(vec(row) for row in witness),
-                vec(nw),vec(R@mean+t),rms,int(len(inds)),int(patches),float(scan.motion_bound_m)))
+                vec(nw),vec(R@mean+t),rms,int(len(inds)),int(patches),float(scan.motion_bound_m),
+                context.graph_revision,vec(t),quat))
             break
         if selected is None:
             break
@@ -253,6 +279,14 @@ class PlaneHoldout:
     residual_sigma_m: float
 
 
+@dataclass(frozen=True)
+class RejectedHoldout:
+    sample: PlaneSample
+    reason: str
+    correction_revision: int
+    placement_valid: bool
+
+
 def freeze_plane(samples,policy,common):
     if len(samples)<common.min_reference_views:
         return None
@@ -293,6 +327,9 @@ class PlaneTrack:
     samples: list = field(default_factory=list)
     reference: PlaneReference|None = None
     holdouts: list = field(default_factory=list)
+    rejected_holdouts: list = field(default_factory=list)
+    placement_generation: int = 0
+    last_correction_revision: int|None = None
     reason: str = "collecting_independent_views"
     revoked: bool = False
 
@@ -307,13 +344,14 @@ class PlaneTrack:
 
     def revoke(self,reason):
         self.revoked=True;self.reason=reason
-        self.samples.clear();self.holdouts.clear();self.reference=None
+        self.samples.clear();self.holdouts.clear();self.rejected_holdouts.clear();self.reference=None
 
     def ready(self,common):
         return self.reference is not None and len(self.holdouts)>=common.min_holdout_views
 
     def anchors(self):
-        return {s.capture_id for s in self.samples}|{h.sample.capture_id for h in self.holdouts}
+        return ({s.capture_id for s in self.samples}|{h.sample.capture_id for h in self.holdouts}|
+                {h.sample.capture_id for h in self.rejected_holdouts if h.placement_valid})
 
     def record(self,common,retained=False,compact=False):
         phase=("revoked" if self.revoked else "retained" if retained else
@@ -324,10 +362,85 @@ class PlaneTrack:
                 "translation_observable_basis":[self.reference.normal_world] if self.ready(common) else [],
                 "translation_nullspace_world":_basis(self.reference.normal_world).T.tolist() if self.ready(common) else [],
                 "geometry_qualified":phase=="review_ready","localization_qualified":False,
+                "placement_generation":self.placement_generation,"last_correction_revision":self.last_correction_revision,
                 "samples":[{k:v for k,v in vars(s).items() if not compact or k!="witnesses_local"} for s in self.samples],
                 "heldout":[{**{k:v for k,v in vars(h).items() if k!="sample"},
                     "sample":{k:v for k,v in vars(h.sample).items() if not compact or k!="witnesses_local"}}
-                    for h in self.holdouts]}
+                    for h in self.holdouts],
+                "rejected_holdouts":[{**{k:v for k,v in vars(h).items() if k!="sample"},
+                    "sample":{k:v for k,v in vars(h.sample).items() if not compact or k!="witnesses_local"}}
+                    for h in self.rejected_holdouts]}
+
+
+def _training_consistent(samples,policy,common):
+    prior=[]
+    for s in samples:
+        if abs(s.normal_world[2])>policy.max_abs_normal_z or not independent(s,prior,common):
+            return False
+        for old in prior:
+            if (angle(s.normal_world,old.normal_world)>policy.max_normal_error_deg
+                    or abs(np.asarray(old.normal_world)@(np.asarray(s.support_center_world)-old.support_center_world))>common.max_face_spread_m
+                    or patch_overlap(s.witnesses_world,old.witnesses_world,old.normal_world,policy)<policy.min_overlap_fraction):
+                return False
+        prior.append(s)
+    return True
+
+
+def revalidate_plane(track,deltas,invalid,context,reference_anchors,policy,common,counts):
+    """Stage one plane's placement and existing evidence; never add a view."""
+    def project(s):
+        if s.capture_id not in deltas:return s
+        counts["reprojected_samples"]+=1
+        return reproject_sample(s,deltas[s.capture_id],context)
+    if any(s.capture_id in invalid for s in track.samples):
+        track.revoke("graph_training_anchor_unplaced");counts["revoked_planes"]+=1
+        return
+    old_reference=track.reference
+    track.samples=[project(s) for s in track.samples]
+    if not _training_consistent(track.samples,policy,common):
+        track.revoke("graph_training_inconsistent");counts["revoked_planes"]+=1
+        return
+    if old_reference is not None:
+        ref=freeze_plane(track.samples,policy,common)
+        if ref is None or ref.capture_ids!=old_reference.capture_ids or ref.frozen_stamp_ns!=old_reference.frozen_stamp_ns:
+            track.revoke("graph_reference_inconsistent");counts["revoked_planes"]+=1
+            return
+        track.reference=ref
+    # Previously rejected observations remain diagnostic only; even a
+    # later correction that makes them agree cannot restore their credit.
+    rejected=[]
+    for h in track.rejected_holdouts:
+        placed=h.placement_valid and h.sample.capture_id not in invalid
+        rejected.append(replace(h,sample=project(h.sample) if placed else h.sample,placement_valid=placed))
+    accepted=[]
+    for h in track.holdouts:
+        s=h.sample
+        if s.capture_id in invalid:
+            rejected.append(RejectedHoldout(s,"graph_holdout_anchor_unplaced",context.graph_revision,False))
+            counts["invalidated_holdouts"]+=1;continue
+        s=project(s)
+        updated=compare_plane(s,track.reference,policy,common)
+        reason=None
+        if (s.capture_id in reference_anchors or abs(s.normal_world[2])>policy.max_abs_normal_z
+                or s.stamp_ns-track.reference.frozen_stamp_ns<policy.min_revisit_gap_sec*1e9
+                or not independent(s,track.samples+[x.sample for x in accepted],common)):
+            reason="graph_holdout_independence"
+        elif (abs(updated.distance_residual_m)>common.max_holdout_error_m
+                or updated.normal_residual_deg>policy.max_normal_error_deg
+                or updated.overlap_fraction<policy.min_overlap_fraction):
+            reason="graph_holdout_inconsistent"
+        if reason:
+            rejected.append(RejectedHoldout(s,reason,context.graph_revision,True))
+            counts["invalidated_holdouts"]+=1
+        else:
+            accepted.append(updated)
+            counts["revalidated_holdouts"]+=1
+    track.holdouts=accepted
+    track.rejected_holdouts=rejected[-common.max_views_per_face:]
+    track.placement_generation+=1
+    track.last_correction_revision=context.graph_revision
+    track.reason="graph_revalidated" if not track.rejected_holdouts else "graph_revalidated_with_rejected_holdouts"
+    counts["retained_planes"]+=1
 
 
 def _line(n1,d1,n2,d2,policy):
@@ -440,6 +553,7 @@ class StructuralObject:
     last_capture: int = -1
     last_stamp_ns: int = -1
     last_observed: float = 0.
+    blocked_edges: set = field(default_factory=set)
 
     def anchors(self):
         return {a for p in self.planes.values() for a in p.anchors()}
@@ -450,7 +564,7 @@ class StructuralObject:
     def revoke(self,reason):
         if self.revoked and self.reason==reason:return False
         for p in self.planes.values():p.revoke(reason)
-        self.revoked=True;self.retained=False;self.reason=reason;self.generation+=1
+        self.revoked=True;self.retained=False;self.reason=reason;self.generation+=1;self.blocked_edges.clear()
         return True
 
     def observe(self,samples,policy,common):
@@ -525,6 +639,13 @@ class StructuralObject:
             else:
                 p.holdouts.append(h);heldout.append((i,h));reason="independent_revisit_agrees"
             p.reason=reason;attempts.append({**diag,"reason":reason})
+        # A corrected edge may not gain qualification solely from a
+        # revision. Only new independently accepted co-observed support
+        # allows a blocked pair to become review-ready again.
+        fresh={i:h.sample for i,h in heldout}
+        for pair in list(self.blocked_edges):
+            if all(i in fresh for i in pair) and adjacent_edge(fresh[pair[0]],fresh[pair[1]],policy):
+                self.blocked_edges.discard(pair)
         if samples:
             self.retained=False;self.generation+=1
             self.reason="measured_structural_patches"
@@ -533,6 +654,12 @@ class StructuralObject:
     def record(self,policy,common,compact=False):
         planes=[p.record(common,self.retained,compact) for _,p in sorted(self.planes.items())]
         edges=review_edges(self.planes,policy,common,self.retained)
+        for edge in edges:
+            if tuple(edge["plane_ids"]) in self.blocked_edges:
+                edge["phase"]="retained" if self.retained else "reference_ready"
+                edge["geometry_qualified"]=False
+                edge["translation_observable_basis"]=[];edge["translation_nullspace_world"]=[]
+                edge["reason"]="requires_new_coobserved_holdout_after_correction"
         ready=any(p["geometry_qualified"] for p in planes)
         phase=("revoked" if self.revoked else "retained" if self.retained else "review_ready" if ready else
                "reference_ready" if any(p.reference for p in self.planes.values()) else "collecting")
@@ -564,9 +691,11 @@ class StructuralTracker:
         self.policy=policy;self.common=common;self.normal_policy=normal_policy;self.context=context
         self.entries={}
         self.last_measurements=[];self.last_attempts=[];self.last_metrics={};self.stamp=None
+        self.correction_stats=Counter();self.last_correction={}
 
     def clear(self):
         self.entries.clear();self.last_measurements=[];self.last_attempts=[];self.last_metrics={};self.stamp=None
+        self.correction_stats.clear();self.last_correction={}
 
     def priors(self,m):
         return {o.instance_id:(o.label,o.geometry_stamp,_eligible(o,m,self.common)) for o in m.objects.values()
@@ -585,29 +714,63 @@ class StructuralTracker:
         return (context.world_frame==self.context.world_frame and context.graph_id==self.context.graph_id
                 and context.graph_revision>=self.context.graph_revision)
 
-    def correct(self,m,affected,context):
+    def correct(self,m,deltas,context,invalid_anchors=()):
         changed=bool(self.last_measurements);self.last_measurements=[];self.last_attempts=[]
         context=context or self.context
+        invalid=set(invalid_anchors)
+        affected=set(deltas)|invalid
+        counts=Counter()
         if not self._context_matches(context):
             changed=self.revoke_all("graph_context_changed") or changed
+            counts["graph_context_resets"]+=1
         else:
+            staged=[]
+            # Stage copies first. No source measurement or live reference
+            # changes if validation of a subsequent object raises.
             for i,r in self.entries.items():
                 if r.revoked:continue
                 obj=m.objects.get(i)
-                reason=("graph_corrected_reference" if r.anchors().intersection(affected) else
-                        "identity_removed" if obj is None else _eligible(obj,m,self.common))
+                touched=bool(r.anchors().intersection(affected))
+                reason="identity_removed" if obj is None else _eligible(obj,m,self.common)
                 if reason is None and obj.label!=r.label:reason="label_changed"
-                if reason is None:
-                    for plane in r.planes.values():
-                        if plane.reference is None:continue
-                        w=np.asarray(plane.reference.witnesses_world)
-                        bounds=obj.bbox3d
-                        if not np.any(np.all((w>=bounds[:3]-self.common.roi_margin_m)&
-                                             (w<=bounds[3:]+self.common.roi_margin_m),axis=1)):
-                            reason="reference_outside_associated_geometry"
-                            break
-                if reason:changed=r.revoke(reason) or changed
+                if reason is None and touched and not self.policy.retain_across_graph_corrections:
+                    reason="graph_corrected_reference"
+                if reason:
+                    new=copy.deepcopy(r);new.revoke(reason);staged.append((r,new));counts["revoked_objects"]+=1
+                    continue
+                new=copy.deepcopy(r) if touched else r
+                if touched:
+                    prev_ready={tuple(e["plane_ids"]) for e in review_edges(r.planes,self.policy,self.common)
+                                if e["geometry_qualified"] and tuple(e["plane_ids"]) not in r.blocked_edges}
+                    refs=new.reference_anchors()
+                    for plane in new.planes.values():
+                        if plane.revoked or not plane.anchors().intersection(affected):continue
+                        revalidate_plane(plane,deltas,invalid,context,refs,self.policy,self.common,counts)
+                    new.context=context;new.generation+=1;new.reason="graph_revalidated"
+                    for edge in review_edges(new.planes,self.policy,self.common):
+                        pair=tuple(edge["plane_ids"])
+                        if edge["geometry_qualified"] and pair not in prev_ready:new.blocked_edges.add(pair)
+                    if new.planes and all(p.revoked for p in new.planes.values()):
+                        new.revoked=True;new.retained=False;new.reason="graph_evidence_revoked"
+                    staged.append((r,new))
+                # A structurally anchored patch that no longer intersects
+                # its canonical ID's corrected body is not a valid association.
+                for plane in new.planes.values():
+                    if plane.reference is None:continue
+                    w=np.asarray(plane.reference.witnesses_world);bounds=obj.bbox3d
+                    if not np.any(np.all((w>=bounds[:3]-self.common.roi_margin_m)&
+                                         (w<=bounds[3:]+self.common.roi_margin_m),axis=1)):
+                        if new is r:
+                            new=copy.deepcopy(r);staged.append((r,new))
+                        new.revoke("reference_outside_associated_geometry");counts["revoked_objects"]+=1
+                        break
+            for old,new in staged:
+                old.__dict__.update(new.__dict__)
+                changed=True
         self.context=context
+        self.last_correction={"revision":context.graph_revision,**dict(counts)}
+        self.correction_stats.update(counts)
+        self._prune()
         return changed
 
     def _prune(self):
@@ -738,4 +901,5 @@ class StructuralTracker:
                 "policy":asdict(self.policy),"uncertainty_calibrated":False,"localization_qualified":False,
                 "records":[r.record(self.policy,self.common,compact) for _,r in sorted(self.entries.items())],
                 "measurements":measurements,"attempts":attempts,"witnesses_included":not compact,
-                "attempt_witnesses_included":include_attempt_witnesses}
+                "attempt_witnesses_included":include_attempt_witnesses,
+                "graph_revalidation":dict(self.correction_stats),"last_graph_revalidation":self.last_correction}

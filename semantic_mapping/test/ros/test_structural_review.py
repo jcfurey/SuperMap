@@ -54,8 +54,13 @@ def test_direct_external_plane_revisit_without_obb_and_graph_revocation(node_fac
     before=obj.points_world.copy()
     node._on_pose_correction(correction_message(2,[.4,.4]))
     np.testing.assert_allclose(obj.points_world,before+[.4,0,0],atol=1e-9)
-    assert tracker.entries[obj.instance_id].revoked
-    assert output[-1]["records"][0]["phase"]=="revoked" and not output[-1]["measurements"]
+    kept=tracker.entries[obj.instance_id]
+    assert not kept.revoked
+    assert output[-1]["records"][0]["phase"]=="review_ready" and not output[-1]["measurements"]
+    assert len(kept.planes[1].samples)==2 and len(kept.planes[1].holdouts)==1
+    assert kept.planes[1].placement_generation==1
+    assert kept.planes[1].samples[0].graph_revision==2
+    assert kept.planes[1].samples[0].acquisition_graph_revision==1
     node._restart_clock_epoch()
     assert not output[-1]["records"] and not output[-1]["context"]["graph_id"]
 

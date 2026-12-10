@@ -671,6 +671,19 @@ the map-save artifact retains them. Offline replay may also retain
 per-capture source-scan witnesses (including rejected diagnostic fits)
 for explicit common-graph revisit audits. No localization feedback.
 
+**Graph-aware structural review (O4.3).** With structural review enabled,
+`structural_retain_across_graph_corrections` defaults to true. Source-frame
+plane geometry and acquisition pose/revision remain immutable. Each valid
+capture delta updates its placement, revalidates the same training and
+holdout samples, and preserves a frozen reference's training IDs and
+freeze time. An invalidated holdout loses credit permanently; invalid
+training/context/identity still revokes evidence. Corrections cannot
+create independent observations or qualify a new edge. Set the parameter
+false for the previous conservative graph-revocation ablation.
+The additive `ObjectReviewObservation` message supports multiple calibrated
+camera exposures sharing one original LiDAR scan; it is review-only,
+not another input to canonical object fusion.
+
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
 runs by default with the compiled kernels. It filters the mapper's valid
