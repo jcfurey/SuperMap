@@ -125,3 +125,8 @@ if CUDA_COMPILED:
         from supermap_kernels._native import CudaObjectDepthWorkspace  # noqa: F401
     except ImportError:
         pass
+
+try:
+    from supermap_kernels._native import ObjectRecordState, object_3d_candidate_pairs  # noqa: F401
+except ImportError:
+    pass

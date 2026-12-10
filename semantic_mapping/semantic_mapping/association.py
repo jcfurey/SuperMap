@@ -209,16 +209,42 @@ def associate_3d(
         # Preserve scalar arithmetic for unusual box dtypes/nonfinite values.
         if all(isinstance(b,np.ndarray) and b.dtype==np.float64 and b.shape==(6,)
                and np.isfinite(b).all() and np.max(np.abs(b))<1e100 for b in object_boxes+detection_boxes):
-            compatible=np.array([[bool(len(objects[i].points_world)) and detection_bboxes3d[j] is not None
-                                  and labels_compatible(detection_labels[j],objects[i].label_belief,label_min_mass)
-                                  for j in cols] for i in rows],dtype=bool)
-            overlap,admissible=kernels.object_3d_candidates(np.asarray(object_boxes),np.asarray(detection_boxes),
-                                                            compatible,iou_threshold,containment_margin)
-            for r,c in zip(*np.nonzero(admissible)):
+            state_kernels = native.object_record_kernels
+            if hasattr(state_kernels, "object_3d_candidate_pairs"):
+                # Resolve belief eligibility once per object/label, not once
+                # per object/detection. Native inverted label buckets own the
+                # compact row-major candidate records; assignment and exact
+                # distance arithmetic retain their existing implementation.
+                codebook = {}
+                det_codes = []
+                for j in cols:
+                    if detection_bboxes3d[j] is None:
+                        det_codes.append(-1)
+                    else:
+                        det_codes.append(codebook.setdefault(detection_labels[j], len(codebook)))
+                offsets, codes = [0], []
+                for i in rows:
+                    if len(objects[i].points_world):
+                        codes.extend(codebook[label] for label, mass in objects[i].label_belief.items()
+                                     if label in codebook and mass is not None and mass >= label_min_mass)
+                    offsets.append(len(codes))
+                rr, cc, ious = state_kernels.object_3d_candidate_pairs(
+                    np.asarray(object_boxes), np.asarray(detection_boxes), np.asarray(offsets, np.int64),
+                    np.asarray(codes, np.int64), np.asarray(det_codes, np.int64), iou_threshold, containment_margin)
+                pairs = zip(rr, cc, ious)
+            else:
+                compatible=np.array([[bool(len(objects[i].points_world)) and detection_bboxes3d[j] is not None
+                                      and labels_compatible(detection_labels[j],objects[i].label_belief,label_min_mass)
+                                      for j in cols] for i in rows],dtype=bool)
+                overlap,admissible=kernels.object_3d_candidates(np.asarray(object_boxes),np.asarray(detection_boxes),
+                                                                compatible,iou_threshold,containment_margin)
+                rr,cc = np.nonzero(admissible)
+                pairs = zip(rr, cc, overlap[rr, cc])
+            for r,c,overlap in pairs:
                 i,j=rows[r],cols[c]
                 # Keep the original norm/assignment arithmetic and tie policy.
                 distance=float(np.linalg.norm(centroid(detection_bboxes3d[j])-objects[i].center))
-                cost[r,c]=(1.0-overlap[r,c])+0.01*distance
+                cost[r,c]=(1.0-overlap)+0.01*distance
             return _solve(cost,rows,cols,lambda i,j: True)
     for r, i in enumerate(rows):
         obj = objects[i]

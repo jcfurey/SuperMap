@@ -304,4 +304,45 @@ ObjectCandidates object_3d_candidates(const double* objects,std::size_t no,const
   }
   return out;
 }
+ObjectCandidatePairs object_3d_candidate_pairs(const double* objects,std::size_t no,
+    const double* detections,std::size_t nd,const std::int64_t* offsets,
+    const std::int64_t* labels,std::size_t nlabels,const std::int64_t* det_labels,
+    double threshold,double margin) {
+  if((no&&!objects)||(nd&&(!detections||!det_labels))||!offsets||(nlabels&&!labels)||
+     no>std::numeric_limits<std::size_t>::max()/6||nd>std::numeric_limits<std::size_t>::max()/6||
+     nlabels>static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())||
+     offsets[0]!=0||offsets[no]!=static_cast<std::int64_t>(nlabels))
+    throw std::invalid_argument("invalid compact object candidate inputs");
+  for(std::size_t i=0;i<no;++i)if(offsets[i]<0||offsets[i+1]<offsets[i]||
+      offsets[i+1]>static_cast<std::int64_t>(nlabels))
+    throw std::invalid_argument("invalid object label offsets");
+  for(std::size_t i=0;i<nlabels;++i)if(labels[i]<0)
+    throw std::invalid_argument("invalid object label code");
+  std::unordered_map<std::int64_t,std::vector<std::int64_t>> by_label;
+  for(std::size_t j=0;j<nd;++j){
+    if(det_labels[j]<-1)throw std::invalid_argument("invalid detection label code");
+    if(det_labels[j]>=0)by_label[det_labels[j]].push_back(static_cast<std::int64_t>(j));
+  }
+  ObjectCandidatePairs out;
+  std::vector<std::int64_t> columns;
+  for(std::size_t i=0;i<no;++i){
+    columns.clear();
+    for(auto k=offsets[i];k<offsets[i+1];++k){
+      auto it=by_label.find(labels[k]);if(it==by_label.end())continue;
+      columns.insert(columns.end(),it->second.begin(),it->second.end());
+    }
+    std::sort(columns.begin(),columns.end());
+    columns.erase(std::unique(columns.begin(),columns.end()),columns.end());
+    const auto* a=objects+6*i;
+    for(auto j:columns){
+      const auto* b=detections+6*j;
+      const double value=iou(a,b,3);
+      if(value>threshold||contains_center(a,b,margin)||contains_center(b,a,margin)){
+        out.rows.push_back(i);out.cols.push_back(j);out.iou.push_back(value);
+      }
+    }
+  }
+  return out;
+}
+
 }  // namespace supermap_kernels

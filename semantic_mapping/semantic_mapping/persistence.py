@@ -272,6 +272,9 @@ def load_map(path: str | Path, object_map: ObjectMap, resume: bool = True, valid
             raise ValueError("saved capture registry does not cover all geometry anchors")
     if validate_header is not None:
         validate_header(header)
+    from semantic_mapping import object_records
+    for obj in objects.values():
+        object_records.adopt(obj)
     object_map.objects = objects
     object_map._next_id = max(int(header.get("next_instance_id", 1)), *(i + 1 for i in objects), 1)
     return header

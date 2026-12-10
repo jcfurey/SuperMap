@@ -17,7 +17,7 @@ find_package(OpenMP COMPONENTS CXX)
 
 # Reusable pure C++ kernel library. Python and future ROS/native users
 # share implementations instead of translating the same loops twice.
-add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp src/object_geometry.cpp src/object_depth.cpp)
+add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp src/object_geometry.cpp src/object_depth.cpp src/object_records.cpp)
 set_target_properties(supermap_kernel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(supermap_kernel_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -117,6 +117,9 @@ else()
     add_executable(test_object_geometry test/test_object_geometry.cpp)
     target_link_libraries(test_object_geometry PRIVATE supermap_kernel_core)
     add_test(NAME native_object_geometry COMMAND test_object_geometry)
+    add_executable(test_object_records test/test_object_records.cpp)
+    target_link_libraries(test_object_records PRIVATE supermap_kernel_core)
+    add_test(NAME native_object_records COMMAND test_object_records)
     add_executable(test_object_depth test/test_object_depth.cpp)
     target_link_libraries(test_object_depth PRIVATE supermap_kernel_core)
     add_test(NAME native_object_depth COMMAND test_object_depth)

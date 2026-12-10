@@ -588,6 +588,26 @@ clustered retained points and a small brute-force path, with the same
 strict radius boundary. The object rate ceiling and association/lifecycle
 policy are unchanged.
 
+**Persistent aligned object records (N4.3).** The C++17
+`object_records.hpp` API owns one committed generation of world points,
+occupancy odds, membership odds, measured support and acquisition
+anchors. Evidence, support decay, pruning, old-first fusion, duplicate
+merge (including the better support per shared voxel), cap gathers and
+correction replacements stage aligned generations. Unchanged buffers
+are shared, and Python views retain the underlying allocation even
+after retirement. Prepared projection caches keep the exact point
+array identity through evidence-only updates. Direct legacy array
+replacement invalidates the native owner; writable views remain
+supported under the caller's lock. Save/load and Python copying retain
+the existing record schema, not C++ handles. The native compact
+label-bucket candidate path avoids the dense compatibility/overlap
+matrices before the existing Hungarian assignment. Set
+`SUPERMAP_NATIVE_OBJECT_STATE=0` to restore N4.2 record/association
+operations while retaining native numerical geometry and depth.
+Global `SUPERMAP_NATIVE_OBJECT=0` also disables this path. The Python
+instance metadata, identity, track lifecycle, exact calibrated
+transforms, seeded cap and association assignment remain authoritative.
+
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
 runs by default with the compiled kernels. It filters the mapper's valid

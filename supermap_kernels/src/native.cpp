@@ -22,6 +22,7 @@
 #include "supermap_kernels/region_summary.hpp"
 #include "supermap_kernels/object_geometry.hpp"
 #include "supermap_kernels/object_depth.hpp"
+#include "supermap_kernels/object_records.hpp"
 #include "spatial_grid.hpp"
 #include "surface_math.hpp"
 #include "supermap_kernels/pinhole_projection.hpp"
@@ -1027,6 +1028,96 @@ py::array_t<T> persistent_view(const std::shared_ptr<State>& state,
   return array;
 }
 
+using RecordState=supermap_kernels::ObjectRecordState;
+using RecordPtr=supermap_kernels::ObjectRecordPtr;
+
+template<class T>
+py::array_t<T> record_buffer_view(const std::shared_ptr<supermap_kernels::ObjectRecordBuffer<T>>& buffer,
+                                 std::vector<py::ssize_t> shape){
+  if(!buffer->size())return py::array_t<T>(shape);
+  auto retained=std::make_unique<std::shared_ptr<supermap_kernels::ObjectRecordBuffer<T>>>(buffer);
+  py::capsule owner(retained.get(),[](void* p){
+    delete static_cast<std::shared_ptr<supermap_kernels::ObjectRecordBuffer<T>>*>(p);
+  });
+  retained.release();
+  return py::array_t<T>(shape,buffer->data(),owner);
+}
+template<class T>
+py::object reuse_record_view(bool shared,py::handle previous,
+    const std::shared_ptr<supermap_kernels::ObjectRecordBuffer<T>>& buffer,std::vector<py::ssize_t> shape){
+  // Reuse only the exact typed, contiguous native allocation. Callers may
+  // hold or replace public NumPy views, so do not trust tuple identity alone.
+  if(shared&&py::isinstance<py::array>(previous)){
+    const auto a=py::reinterpret_borrow<py::array>(previous);
+    bool valid=a.dtype().is(py::dtype::of<T>())&&a.ndim()==static_cast<py::ssize_t>(shape.size())&&
+        (a.flags()&py::array::c_style);
+    for(py::ssize_t i=0;valid&&i<a.ndim();++i)valid=a.shape(i)==shape[i];
+    if(valid&&(!buffer->size()||(a.data()==buffer->data()&&py::isinstance<py::capsule>(a.base()))))
+      return a;
+  }
+  return record_buffer_view(buffer,std::move(shape));
+}
+py::tuple record_arrays(const RecordState& state,RecordPtr previous,py::tuple prior) {
+  const auto n=static_cast<py::ssize_t>(state.size());
+  if(previous&&prior.size()!=5)throw std::invalid_argument("previous object views must contain five arrays");
+  const auto shared=previous?state.shares(*previous):std::array<bool,5>{};
+  const auto old=[&](int i)->py::object{return previous?prior[i].cast<py::object>():py::none();};
+  return py::make_tuple(reuse_record_view(shared[0],old(0),state.points(),{n,3}),
+    reuse_record_view(shared[1],old(1),state.log_odds(),{n}),
+    reuse_record_view(shared[2],old(2),state.membership(),{n}),
+    reuse_record_view(shared[3],old(3),state.support(),{static_cast<py::ssize_t>(state.support()->size())}),
+    reuse_record_view(shared[4],old(4),state.captures(),{static_cast<py::ssize_t>(state.captures()->size())}));
+}
+
+template<class T,class Array>
+std::vector<T> record_copy(const Array& values){
+  return values.size()?std::vector<T>(values.data(),values.data()+values.size()):std::vector<T>{};
+}
+RecordPtr adopt_object_records(Points points,Points odds,Points member,Points support,Indices captures){
+  const auto n=rows_of(points,"object points");
+  if(odds.ndim()!=1||member.ndim()!=1||support.ndim()!=1||captures.ndim()!=1||
+     odds.size()!=n||member.size()!=n||(support.size()&&support.size()!=n)||(captures.size()&&captures.size()!=n))
+    throw std::invalid_argument("invalid aligned object record arrays");
+  py::gil_scoped_release release;
+  supermap_kernels::ObjectPointRecords r;
+  r.points=record_copy<double>(points);r.log_odds=record_copy<double>(odds);r.membership=record_copy<double>(member);
+  r.support=record_copy<double>(support);r.captures=record_copy<std::int64_t>(captures);r.existing_count=n;
+  return RecordState::adopt(std::move(r));
+}
+
+py::tuple record_evidence(const RecordState& state,Indices states,Indices pixels,py::object inside,
+    double hit,double miss,double unknown,double log_min,double log_max,double inside_step,double outside_step,
+    double clamp,double prune_odds,double prune_membership,bool preserve_body,bool track_support){
+  const auto n=static_cast<Index>(state.size());
+  if(states.ndim()!=1||states.size()!=n||pixels.ndim()!=2||pixels.shape(0)!=n||pixels.shape(1)!=2)
+    throw std::invalid_argument("invalid object evidence arrays");
+  Flags flags;
+  const bool* mask=nullptr;
+  if(!inside.is_none()){
+    flags=py::cast<Flags>(inside);
+    if(flags.ndim()!=1||flags.size()!=n)throw std::invalid_argument("invalid object membership mask");
+    mask=flags.data();
+  }
+  supermap_kernels::ObjectEvidenceOptions opts{hit,miss,unknown,log_min,log_max,inside_step,outside_step,
+    clamp,prune_odds,prune_membership,preserve_body,track_support};
+  supermap_kernels::ObjectRecordChange r;
+  {py::gil_scoped_release release;r=state.evidence(states.data(),pixels.data(),mask,opts);}
+  return py::make_tuple(r.state,r.confirmed,r.seen_through,r.unread,r.contradicted,r.removed);
+}
+py::tuple record_reinforce(const RecordState& state,Flags hits,py::object seen,double miss,double maximum,double cull_at){
+  const auto n=static_cast<Index>(state.size());
+  if(hits.ndim()!=1||hits.size()!=n)throw std::invalid_argument("invalid object support hits");
+  Flags flags;const bool* observed=nullptr;
+  if(!seen.is_none()){
+    flags=py::cast<Flags>(seen);
+    if(flags.ndim()!=1||flags.size()!=n)throw std::invalid_argument("invalid object support visibility");
+    observed=flags.data();
+  }
+  supermap_kernels::ObjectRecordChange r;
+  {py::gil_scoped_release release;r=state.reinforce(hits.data(),observed,miss,maximum,cull_at);}
+  return py::make_tuple(r.state,r.removed);
+}
+
 py::array_t<bool> object_flags(const std::vector<std::uint8_t>& values) {
   py::array_t<bool> result(values.size());
   auto* out=result.mutable_data();
@@ -1127,6 +1218,19 @@ py::tuple object_3d_candidates(Points objects,Points detections,Flags compatible
   supermap_kernels::ObjectCandidates out;
   {py::gil_scoped_release release;out=supermap_kernels::object_3d_candidates(o,no,d,nd,c,threshold,margin);}
   return py::make_tuple(vector_array(std::move(out.iou)).reshape({no,nd}), object_flags(out.admissible).reshape({no,nd}));
+}
+
+py::tuple object_3d_candidate_pairs(Points objects,Points detections,Indices offsets,Indices labels,
+    Indices detection_labels,double threshold,double margin) {
+  if(objects.ndim()!=2||detections.ndim()!=2||objects.shape(1)!=6||detections.shape(1)!=6||
+     offsets.ndim()!=1||offsets.size()!=objects.shape(0)+1||labels.ndim()!=1||
+     detection_labels.ndim()!=1||detection_labels.size()!=detections.shape(0))
+    throw std::invalid_argument("invalid compact 3D candidate arrays");
+  supermap_kernels::ObjectCandidatePairs r;
+  {py::gil_scoped_release release;
+   r=supermap_kernels::object_3d_candidate_pairs(objects.data(),objects.shape(0),detections.data(),
+       detections.shape(0),offsets.data(),labels.data(),labels.size(),detection_labels.data(),threshold,margin);}
+  return py::make_tuple(vector_array(std::move(r.rows)),vector_array(std::move(r.cols)),vector_array(std::move(r.iou)));
 }
 
 py::dict summarize_regions(Points points,Labels regions,Labels labels) {
@@ -1504,6 +1608,40 @@ PYBIND11_MODULE(_native, m) {
   py::class_<supermap_kernels::CudaObjectDepthWorkspace,supermap_kernels::ObjectDepthRasterizer>(m,"CudaObjectDepthWorkspace")
     .def(py::init<int>(),py::arg("device")=0);
 #endif
+  py::class_<RecordState,RecordPtr>(m,"ObjectRecordState")
+    .def_static("adopt",&adopt_object_records)
+    .def_static("spawn",[](Points points,std::int64_t capture,bool track_support){
+      const auto n=rows_of(points,"object points");py::gil_scoped_release release;
+      return RecordState::spawn(points.data(),n,capture,track_support);
+    })
+    .def_property_readonly("size",&RecordState::size)
+    .def_property_readonly("existing_count",&RecordState::existing_count)
+    .def_property_readonly("storage_bytes",&RecordState::storage_bytes)
+    .def("arrays",&record_arrays,py::arg("previous")=nullptr,py::arg("prior")=py::tuple())
+    .def("shares",[](const RecordState& state,const RecordState& previous){
+      const auto s=state.shares(previous);return py::make_tuple(s[0],s[1],s[2],s[3],s[4]);
+    })
+    .def("copy",[](const RecordState& state){py::gil_scoped_release release;return state.copy();})
+    .def("clear_captures",[](const RecordState& state){py::gil_scoped_release release;return state.clear_captures();})
+    .def("replace_points",[](const RecordState& state,Points points){
+      const auto n=rows_of(points,"object points");py::gil_scoped_release release;return state.replace_points(points.data(),n);
+    })
+    .def("subset",[](const RecordState& state,Indices indices,bool track_support){
+      if(indices.ndim()!=1)throw std::invalid_argument("object indices must be one-dimensional");
+      py::gil_scoped_release release;return state.subset(indices.data(),indices.size(),track_support);
+    })
+    .def("fuse",[](const RecordState& state,Points points,double voxel_size,std::int64_t capture,bool track_support){
+      const auto n=rows_of(points,"incoming object points");py::gil_scoped_release release;
+      return state.fuse(points.data(),n,voxel_size,capture,track_support);
+    })
+    .def("merge",[](const RecordState& state,const RecordState& other,double size,bool track_support){
+      py::gil_scoped_release release;return state.merge(other,size,track_support);
+    })
+    .def("evidence",&record_evidence,py::arg("states"),py::arg("pixels"),py::arg("inside"),
+      py::arg("hit"),py::arg("miss"),py::arg("unknown"),py::arg("log_min"),py::arg("log_max"),
+      py::arg("inside_step"),py::arg("outside_step"),py::arg("clamp"),py::arg("prune_odds"),py::arg("prune_membership"),
+      py::arg("preserve_body"),py::arg("track_support"))
+    .def("reinforce",&record_reinforce);
   m.def("collect_object_depth",&collect_object_depth,py::arg("depth"),py::arg("mask"),py::arg("origin_u"),
     py::arg("origin_v"),py::arg("mad_factor"),py::arg("min_tolerance"));
   m.def("lift_object_depth",&lift_object_depth);
@@ -1516,6 +1654,7 @@ PYBIND11_MODULE(_native, m) {
   m.def("classify_object_projection",&classify_object_projection);
   m.def("object_box_iou_matrix",&object_box_iou_matrix);
   m.def("object_3d_candidates",&object_3d_candidates);
+  m.def("object_3d_candidate_pairs",&object_3d_candidate_pairs);
   m.def("summarize_regions",&summarize_regions,py::arg("points"),py::arg("regions"),py::arg("labels"));
   m.attr("PERSISTENT_GEOMETRY_ACCELERATOR")=true;
   py::class_<supermap_kernels::PersistentGraphAccelerator>(m,"PersistentGraphAccelerator");

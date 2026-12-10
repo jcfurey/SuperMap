@@ -76,7 +76,7 @@ from semantic_mapping.dense_cloud import rigid_transform
 from semantic_mapping.dense_cloud_io import (
     AnnotationLimits, camera_labels_from_msg, decode_mask_runs, _transform_msg_to_se3,
 )
-from semantic_mapping import native
+from semantic_mapping import native, object_records
 from semantic_mapping.geometry_utils import invert_se3, occlusion_grid_for, rasterize_depth, transform_points
 from semantic_mapping.pipeline import FrameResult, PipelineConfig, SemanticMappingPipeline
 from semantic_mapping.pose_graph import (
@@ -644,6 +644,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
             self.get_logger().info(
                 "Object depth rasterizer: " + (native.object_depth_backend if
                     self._object_depth_workspace is not None else "reference"))
+            self.get_logger().info(
+                "Object record state: " + ("native" if object_records.backend() is not None else "reference"))
         self.detector = None if self._external_observation_topic else build_detector(detector_name, **self._detector_kwargs())
 
         self.tf_buffer = tf2_ros.Buffer()

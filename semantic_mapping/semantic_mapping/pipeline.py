@@ -814,9 +814,10 @@ class SemanticMappingPipeline:
 
     def clear_pose_provenance(self):
         """Do not connect a restored/previous clock epoch to a new SLAM graph."""
+        from semantic_mapping import object_records
         self.object_map.capture_id = -1
         for obj in self.object_map.objects.values():
-            obj.point_capture = np.zeros(0, dtype=np.int64)
+            object_records.clear_captures(obj)
             obj.box_capture = -1
             obj.box_corners = None
             obj.trajectory_capture = []
@@ -824,6 +825,7 @@ class SemanticMappingPipeline:
     def apply_pose_corrections(self, deltas):
         """Reproject each acquired point and temporal location without changing ID/evidence."""
         from semantic_mapping.pose_graph import apply_point_deltas
+        from semantic_mapping import object_records
         if not deltas:
             return False
         updates = []
@@ -853,9 +855,11 @@ class SemanticMappingPipeline:
                     trajectory = [(t, center, status) for (t, _, status), center in zip(obj.trajectory, hist)]
                     changed = True
             if changed:
-                updates.append((obj, points, box, corners, trajectory))
-        for obj, points, box, corners, trajectory in updates:
-            obj.points_world, obj.bbox3d, obj.box_corners, obj.trajectory = points, box, corners, trajectory
+                updates.append((obj, object_records.stage_points(obj, points), box, corners, trajectory))
+        for obj, records, box, corners, trajectory in updates:
+            if records is not None:
+                object_records.commit(obj, records)
+            obj.bbox3d, obj.box_corners, obj.trajectory = box, corners, trajectory
             obj.motion_tracks.clear()
         if updates:
             self.object_map.discard_prepared_evidence()

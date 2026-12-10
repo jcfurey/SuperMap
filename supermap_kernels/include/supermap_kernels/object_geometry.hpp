@@ -56,4 +56,17 @@ struct ObjectCandidates {
 ObjectCandidates object_3d_candidates(const double* objects,std::size_t no,const double* detections,
     std::size_t nd,const bool* compatible,double iou_threshold,double margin);
 
+// Compact row-major association candidates, built from a CSR list of
+// compatible labels at each object row and one label code per detection.
+// Detection code -1 means no usable measured box. Only admissible pairs
+// are returned, without allocating full compatibility/IoU matrices.
+struct ObjectCandidatePairs {
+  std::vector<std::int64_t> rows,cols;
+  std::vector<double> iou;
+};
+ObjectCandidatePairs object_3d_candidate_pairs(const double* objects,std::size_t no,
+    const double* detections,std::size_t nd,const std::int64_t* offsets,
+    const std::int64_t* labels,std::size_t nlabels,const std::int64_t* detection_labels,
+    double threshold,double margin);
+
 }  // namespace supermap_kernels

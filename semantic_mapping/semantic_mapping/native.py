@@ -143,3 +143,7 @@ def object_depth_workspace():
         _object_depth_local.workspace = new_object_depth_workspace()
         _object_depth_local.key = key
     return _object_depth_local.workspace
+
+# Independent N4.3 ownership/evidence transition ablation. Keep N4.1
+# numerical kernels independently selectable from persistent record state.
+object_record_kernels = object_kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT_STATE", "1") != "0" else None

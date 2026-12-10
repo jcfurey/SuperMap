@@ -255,6 +255,11 @@ class ObjectInstance:
     box_corners: np.ndarray | None = None
     trajectory_capture: list[int] = field(default_factory=list)
 
+    def __getstate__(self):
+        """Persist only the Python instance, never transient native handles."""
+        return {name: value for name, value in self.__dict__.items()
+                if name not in ("_record_state", "_record_views")}
+
     @property
     def label(self) -> str:
         if not self.label_belief:

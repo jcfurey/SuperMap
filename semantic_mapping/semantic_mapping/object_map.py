@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 
-from semantic_mapping import geometric_consistency as gc, native
+from semantic_mapping import geometric_consistency as gc, native, object_records
 from semantic_mapping.association import DEFAULT_LABEL_MIN_MASS, beliefs_compatible
 from semantic_mapping import semantic_fusion as sf
 from semantic_mapping.appearance import cosine_similarity, update_running_embedding
@@ -27,6 +27,11 @@ _STATUS_RANK = {
     ObjectStatus.OCCLUDED: 2,
     ObjectStatus.ACTIVE: 3,
 }
+
+# Use NumPy's inverse-sensor and membership arithmetic to make the native
+# transition's scalar steps exactly those of the reference ufuncs.
+_OCCUPANCY_STEPS = tuple(float(v) for v in gc.logit(np.array([.9, .1, .5])))
+_MEMBERSHIP_STEPS = (float(np.log(.8 / (1. - .8))), float(np.log(.3 / (1. - .3))))
 
 MATCH_HISTORY = 64
 """Match stamps an instance keeps (ObjectInstance.match_stamps)."""
@@ -387,7 +392,8 @@ class ObjectMap:
             distances, _ = cKDTree(new_points_world).query(
                 instance.points_world, distance_upper_bound=self.bbox_support_radius_m)
             hit = distances <= self.bbox_support_radius_m
-        support = self._support(instance) + hit
+        state = object_records.current(instance)
+        seen = None
         if self.bbox_support_miss > 0 and K is not None and T_world_from_cam is not None and depth_image is not None:
             pixels, depths = project_points(K, invert_se3(T_world_from_cam), instance.points_world)
             h, w = depth_image.shape[:2]
@@ -398,6 +404,16 @@ class ObjectMap:
                 seen &= states != gc.GeometricState.UNOBSERVABLE
             else:
                 seen &= (states == gc.GeometricState.OBSERVABLE) | (states == gc.GeometricState.DISAPPEARED)
+        if state is not None:
+            next_state, removed = state.reinforce(hit, seen, self.bbox_support_miss,
+                                                  self.bbox_support_max, self.bbox_support_cull_at)
+            object_records.commit(instance, object_records.stage(instance, next_state))
+            if removed:
+                self.stats["support_culled_points"] += removed
+                self._refresh_bbox(instance)
+            return
+        support = self._support(instance) + hit
+        if seen is not None:
             support = support - self.bbox_support_miss * (seen & ~hit)
         if self.bbox_support_max > 0:
             support = np.minimum(support, self.bbox_support_max)
@@ -445,12 +461,27 @@ class ObjectMap:
                 else [-1] * len(instance.trajectory))
 
     def _subset_points(self, instance: ObjectInstance, keep: np.ndarray) -> None:
+        state = object_records.current(instance)
+        if state is not None and (self.tracks_support or not len(instance.point_support)):
+            indices = keep
+            if keep.dtype == bool and keep.shape == (state.size,):
+                indices = np.flatnonzero(keep)
+            if indices.dtype.kind in "iu" and indices.ndim == 1:
+                try:
+                    next_state = state.subset(indices, self.tracks_support)
+                except ValueError:
+                    pass
+                else:
+                    object_records.commit(instance, object_records.stage(instance, next_state))
+                    self._refresh_bbox(instance)
+                    return
         if self.tracks_support:
             instance.point_support = self._support(instance)[keep]
         instance.point_capture = self._captures(instance)[keep]
         instance.points_world = instance.points_world[keep]
         instance.point_log_odds = instance.point_log_odds[keep]
         instance.point_membership = instance.point_membership[keep]
+        object_records.adopt(instance)
         self._refresh_bbox(instance)
 
     def _refresh_bbox(self, instance: ObjectInstance) -> None:
@@ -461,6 +492,18 @@ class ObjectMap:
 
     def _native_fuse_points(self, instance, incoming) -> bool:
         """Stage unique aligned records without concatenating rejected duplicates."""
+        state = object_records.current(instance)
+        if (state is not None and incoming.dtype == np.float64
+                and (self.tracks_support or not len(instance.point_support))):
+            try:
+                staged = state.fuse(incoming, self.voxel_size, self.capture_id, self.tracks_support)
+            except ValueError:
+                pass
+            else:
+                staged = self._cap_native_state(instance, staged)
+                object_records.commit(instance, object_records.stage(instance, staged))
+                self._refresh_bbox(instance)
+                return True
         kernels = native.object_kernels
         if kernels is None or not hasattr(kernels,"fuse_object_records"):
             return False
@@ -485,8 +528,18 @@ class ObjectMap:
         instance.point_capture=anchors
         if self.tracks_support:
             instance.point_support=counts
+        object_records.adopt(instance)
         self._refresh_bbox(instance)
         return True
+
+    def _cap_native_state(self, instance, staged):
+        if staged.size <= self.max_points_per_object:
+            return staged
+        _, odds, member, support, _ = staged.arrays()
+        keep = self._cap_record_indices(instance.instance_id, np.arange(staged.size, dtype=np.int64),
+                                       odds, member, support if self.tracks_support else None,
+                                       staged.existing_count)
+        return staged.subset(keep, self.tracks_support)
 
     def _fuse_points(self, instance: ObjectInstance, new_points_world: np.ndarray) -> None:
         """Union new points into the instance, keeping per-point arrays aligned.
@@ -614,6 +667,28 @@ class ObjectMap:
         if in_view is None and self.cull_out_of_view \
                 and not self.may_be_in_view(instance.bbox3d, K, T_world_from_cam, depth_image.shape):
             return 0, 0, 0
+        state = object_records.current(instance)
+        if state is not None and (self.tracks_support or not len(instance.point_support)):
+            classification = self._prepared_classification(instance, K, T_world_from_cam, depth_image)
+            if classification is None:
+                states, _, pixels = gc.project_and_classify(K, T_world_from_cam, depth_image,
+                                                           instance.points_world, self.tau_eps,
+                                                           self.contradiction_window_px)
+            else:
+                states, pixels = classification
+            inside = (_inside_detection(pixels, detection, self.membership_margin_px)
+                      if detection is not None and self.semantic_fusion and self.allow_mask_geometry else None)
+            preserve = self._preserve_compact_body(instance)
+            next_state, confirmed, seen_through, unread, contradicted, removed = state.evidence(
+                states, pixels, inside, *_OCCUPANCY_STEPS, gc.LOG_ODDS_MIN, gc.LOG_ODDS_MAX,
+                *_MEMBERSHIP_STEPS, 8., self.effective_prune_log_odds, self.prune_membership,
+                preserve, self.tracks_support)
+            object_records.commit(instance, object_records.stage(instance, next_state))
+            if not preserve:
+                instance.points_contradicted += contradicted
+            if removed:
+                self._refresh_bbox(instance)
+            return confirmed, seen_through, unread
         log_odds, states, pixels = gc.update_object_points(
             K, T_world_from_cam, depth_image, instance.points_world, instance.point_log_odds, self.tau_eps,
             contradiction_window_px=self.contradiction_window_px,
@@ -762,15 +837,22 @@ class ObjectMap:
 
         fused_points = voxel_downsample(self.validated_measurement(points_world), self.voxel_size)
         n = fused_points.shape[0]
+        staged = object_records.spawned(fused_points, self.capture_id, self.tracks_support)
+        if staged is not None:
+            points, odds, membership, support, captures = staged[1]
+        else:
+            points, odds, membership = fused_points, np.zeros(n), np.zeros(n)
+            support = np.ones(n) if self.tracks_support else np.zeros(0)
+            captures = np.full(n, self.capture_id, np.int64)
         instance = ObjectInstance(
             instance_id=instance_id,
             label_belief=sf.new_belief(label, score),
-            points_world=fused_points,
-            point_capture=np.full(n, self.capture_id, np.int64),
+            points_world=points,
+            point_capture=captures,
             box_capture=self.capture_id if n else -1,
-            point_log_odds=np.zeros(n, dtype=np.float64),
-            point_membership=np.zeros(n, dtype=np.float64),
-            point_support=np.ones(n) if self.tracks_support else np.zeros(0),
+            point_log_odds=odds,
+            point_membership=membership,
+            point_support=support,
             bbox3d=np.zeros(6),
             status=ObjectStatus.TENTATIVE,
             track=init_track(bbox_2d),
@@ -783,6 +865,8 @@ class ObjectMap:
             geometry_match_stamps=[float(stamp)] if n else [],
             match_stamps=[float(stamp)],
         )
+        if staged is not None:
+            object_records.commit(instance, staged)
         if embedding is not None:
             instance.embedding, instance.embedding_count = update_running_embedding(None, 0, embedding)
         if n:
@@ -855,11 +939,7 @@ class ObjectMap:
                 instance.geometry_match_stamps = []
             if dynamic:
                 # Latest supported body, not its swept historical volume.
-                instance.points_world = np.zeros((0, 3), dtype=np.float64)
-                instance.point_capture = np.zeros(0, dtype=np.int64)
-                instance.point_log_odds = np.zeros(0)
-                instance.point_membership = np.zeros(0)
-                instance.point_support = np.zeros(0)
+                object_records.cleared(instance)
             else:
                 self._reinforce_support(instance, new_points_world, K, T_world_from_cam, depth_image)
             self._fuse_points(instance, new_points_world)
@@ -913,11 +993,7 @@ class ObjectMap:
                 instance.geometry_hits = 0
                 instance.geometry_match_stamps = []
             instance.motion_tracks.clear()
-            instance.points_world = np.zeros((0, 3), dtype=np.float64)
-            instance.point_capture = np.zeros(0, dtype=np.int64)
-            instance.point_log_odds = np.zeros(0, dtype=np.float64)
-            instance.point_membership = np.zeros(0, dtype=np.float64)
-            instance.point_support = np.zeros(0)
+            object_records.cleared(instance)
         self.update_matched(
             instance, init_track(detection.bbox), new_points_world, detection, stamp, K, T_world_from_cam, depth_image,
         )
@@ -1128,33 +1204,48 @@ class ObjectMap:
             # Preserve the oldest ID without reviving an older body position.
             newest = max((keep, drop), key=lambda o: (o.geometry_stamp if o.geometry_stamp is not None else -np.inf,
                                                      len(o.points_world)))
-            for name in ('points_world', 'point_log_odds', 'point_membership', 'point_support', 'bbox3d', 'point_capture'):
-                setattr(keep, name, getattr(newest, name).copy())
+            object_records.copy_geometry(keep, newest, copy=True)
+            keep.bbox3d = newest.bbox3d.copy()
             keep.geometry_stamp = newest.geometry_stamp
             keep.box_capture = newest.box_capture
             keep.box_corners = None if newest.box_corners is None else newest.box_corners.copy()
         else:
-            # Keep both instances' per-point evidence, then dedupe; `keep`
-            # comes first so its points win shared voxels.
-            support = None
-            if self.tracks_support:
-                support = np.concatenate([self._support(keep), self._support(drop)])
-            keep.point_capture = np.concatenate([self._captures(keep), self._captures(drop)])
-            keep.points_world = np.concatenate([keep.points_world, drop.points_world], axis=0)
-            keep.point_log_odds = np.concatenate([keep.point_log_odds, drop.point_log_odds])
-            keep.point_membership = np.concatenate([keep.point_membership, drop.point_membership])
-            if support is not None and len(support):
-                # A shared voxel keeps the better-supported record of the two.
-                _, cells = np.unique(np.floor(keep.points_world / self.voxel_size).astype(np.int64), axis=0,
-                                     return_inverse=True)
-                cells = cells.ravel()
-                best = np.zeros(cells.max() + 1)
-                np.maximum.at(best, cells, support)
-                keep.point_support = best[cells]
-            idx = self._cap_indices(keep, voxel_downsample_indices(keep.points_world, self.voxel_size))
-            previous_hits, keep.hits = keep.hits, total_hits
-            self._subset_points(keep, idx)
-            keep.hits = previous_hits
+            left, right = object_records.current(keep), object_records.current(drop)
+            staged = None
+            if (left is not None and right is not None
+                    and (self.tracks_support or not (len(keep.point_support) or len(drop.point_support)))):
+                try:
+                    staged = left.merge(right, self.voxel_size, self.tracks_support)
+                except ValueError:
+                    pass
+            if staged is not None:
+                staged = self._cap_native_state(keep, staged)
+                object_records.commit(keep, object_records.stage(keep, staged))
+                previous_hits, keep.hits = keep.hits, total_hits
+                self._refresh_bbox(keep)
+                keep.hits = previous_hits
+            else:
+                # Keep both instances' per-point evidence, then dedupe; `keep`
+                # comes first so its points win shared voxels.
+                support = None
+                if self.tracks_support:
+                    support = np.concatenate([self._support(keep), self._support(drop)])
+                keep.point_capture = np.concatenate([self._captures(keep), self._captures(drop)])
+                keep.points_world = np.concatenate([keep.points_world, drop.points_world], axis=0)
+                keep.point_log_odds = np.concatenate([keep.point_log_odds, drop.point_log_odds])
+                keep.point_membership = np.concatenate([keep.point_membership, drop.point_membership])
+                if support is not None and len(support):
+                    # A shared voxel keeps the better-supported record of the two.
+                    _, cells = np.unique(np.floor(keep.points_world / self.voxel_size).astype(np.int64), axis=0,
+                                         return_inverse=True)
+                    cells = cells.ravel()
+                    best = np.zeros(cells.max() + 1)
+                    np.maximum.at(best, cells, support)
+                    keep.point_support = best[cells]
+                idx = self._cap_indices(keep, voxel_downsample_indices(keep.points_world, self.voxel_size))
+                previous_hits, keep.hits = keep.hits, total_hits
+                self._subset_points(keep, idx)
+                keep.hits = previous_hits
             stamps = [o.geometry_stamp for o in (keep, drop) if o.geometry_stamp is not None]
             keep.geometry_stamp = max(stamps, default=None)
 
@@ -1330,13 +1421,9 @@ class ObjectMap:
 
     def _absorb_relocated(self, keep: ObjectInstance, moved: ObjectInstance) -> None:
         """``keep`` (retired) takes over ``moved``'s geometry and tracking state."""
-        keep.points_world = moved.points_world
-        keep.point_capture = moved.point_capture
+        object_records.copy_geometry(keep, moved, copy=False)
         keep.box_capture = moved.box_capture
         keep.box_corners = moved.box_corners
-        keep.point_log_odds = moved.point_log_odds
-        keep.point_membership = moved.point_membership
-        keep.point_support = moved.point_support
         keep.bbox3d = moved.bbox3d
         keep.track = moved.track
         keep.status = moved.status  # the pipeline confirms tentative reconciliations using the combined hits
@@ -1391,11 +1478,7 @@ class ObjectMap:
         for instance in retired:
             instance.frames_since_seen += 1
             if instance.frames_since_seen > grace_period_frames and instance.points_world.shape[0] > 0:
-                instance.points_world = np.zeros((0, 3), dtype=np.float64)
-                instance.point_capture = np.zeros(0, dtype=np.int64)
-                instance.point_log_odds = np.zeros(0, dtype=np.float64)
-                instance.point_membership = np.zeros(0, dtype=np.float64)
-                instance.point_support = np.zeros(0)
+                object_records.cleared(instance)
         evicted: list[int] = []
         if len(retired) > max_retired:
             for instance in sorted(retired, key=lambda o: o.latest_stamp)[: len(retired) - max_retired]:
