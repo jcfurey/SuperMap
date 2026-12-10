@@ -98,9 +98,12 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
     reliability = np.asarray([weight for _,weight in cameras],np.float32)[:,None]
     chosen,_,sources = vote_labels(ids,confidence*reliability,use_native=pipeline.config.native_kernels)
     agrees = (ids==chosen) & (ids>0)
-    pipeline.semantic = chosen
-    pipeline.confidence = np.max(np.where(agrees,confidence,0.),axis=0)
-    pipeline.label_stamp = np.max(np.where(agrees,np.stack(stamps),-np.inf),axis=0)
+    # Keep the commit's lifetime-pinned evidence buffers authoritative.
+    # Rebinding one of these arrays would detach the Python adapter from
+    # its native map owner and lose history on the next voxel transaction.
+    pipeline.semantic[:] = chosen
+    np.max(np.where(agrees,confidence,0.),axis=0,out=pipeline.confidence)
+    np.max(np.where(agrees,np.stack(stamps),-np.inf),axis=0,out=pipeline.label_stamp)
     if previous is not None:
         old_semantic,old_confidence,old_stamp=previous
         keep=(chosen==0)|(pipeline.label_stamp<old_stamp)

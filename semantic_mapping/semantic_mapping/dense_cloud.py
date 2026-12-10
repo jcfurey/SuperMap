@@ -378,15 +378,32 @@ def _persistent_kernels(config):
     return kernels if kernels is not None and hasattr(kernels,"update_persistent_surface") else None
 
 
+def _native_surface_view(owner, timing):
+    xyz, normals, reliable, rows, cols, components = owner.arrays()
+    return SurfaceGraph(xyz, normals, reliable, rows, cols, owner, components, timing)
+
+
+def _surface_options(config):
+    return (config.normal_radius, config.neighbor_radius, config.max_neighbors,
+            math.cos(math.radians(config.normal_angle_deg)), config.plane_tolerance,
+            config.min_region_voxels, config.workers)
+
+
 def _native_persistent_graph(kernels, previous, points, old_index, new_index, config, max_dirty_fraction=.5):
-    owner, incremental, dirty, timing = kernels.update_persistent_surface(
-        previous.owner if previous is not None else None, points, old_index, new_index,
-        config.normal_radius,config.neighbor_radius,config.max_neighbors,
-        math.cos(math.radians(config.normal_angle_deg)),config.plane_tolerance,
-        config.min_region_voxels,config.workers,max_dirty_fraction)
-    xyz,normals,reliable,rows,cols,components = owner.arrays()
-    graph=SurfaceGraph(xyz,normals,reliable,rows,cols,owner,components,timing)
-    return graph,{"incremental":incremental,"dirty_voxels":dirty}
+    args = (previous.owner if previous is not None else None, points, old_index, new_index,
+            *_surface_options(config), max_dirty_fraction)
+    # Older compiled extensions have the N3.1 signature without reuse_state.
+    if hasattr(kernels, "advance_persistent_map"):
+        args += (native.persistent_state,)
+    owner, incremental, dirty, timing = kernels.update_persistent_surface(*args)
+    return _native_surface_view(owner, timing), {"incremental": incremental, "dirty_voxels": dirty}
+
+
+def _map_kernels(config):
+    kernels = _persistent_kernels(config)
+    # Preserve the independent voxel-index reference ablation.
+    return kernels if (native.persistent_state and native.voxel_kernels is not None
+                       and hasattr(kernels, "advance_persistent_map")) else None
 
 
 def graph_components(graph, config):
@@ -596,6 +613,8 @@ class DenseCloudPipeline:
         self._last_camera = None
         self._annotation_sources = set()
         self._surface = SurfaceGraph.empty()
+        self._native_map = None
+        self._native_arrays = None
         self.last_segmentation = {"incremental": False, "dirty_voxels": 0}
 
     def _stable_regions(self, components, old_region):
@@ -630,6 +649,43 @@ class DenseCloudPipeline:
         result[valid] = mapping[components[valid]]
         return result, next_region+len(missing)
 
+    def _install_native_map(self, state, surface, arrays):
+        """Publish one complete fixed-size native commit to the Python adapter."""
+        (self.cells, self.capture_ids, self.regions, self.semantic, self.confidence,
+         self.label_stamp, self._input_map) = arrays
+        self.points, self._surface = surface.points, surface
+        self._next_region = state.next_region
+        self._native_map = state
+        self._native_arrays = arrays
+
+    def _advance_native_map(self, kernels, points, stamp, capture_id):
+        previous = self._native_map
+        current_arrays = (self.cells, self.capture_ids, self.regions, self.semantic,
+                          self.confidence, self.label_stamp, self._input_map)
+        # Preserve compatibility with callers that replace a Python array
+        # rather than update the pinned evidence views in place.
+        replaced = self._native_arrays is not None and any(
+            current is not original for current, original in zip(current_arrays, self._native_arrays))
+        if replaced or (previous is None and len(self.cells)):
+            if self._surface.owner is None:
+                return False
+            previous = kernels.adopt_persistent_map(
+                self._surface.owner, self.cells, self.capture_ids, self.regions,
+                self.semantic, self.confidence, self.label_stamp, self._input_map,
+                self._next_region, self.stamp)
+        cfg = self.config
+        state, incremental, dirty, timing = kernels.advance_persistent_map(
+            previous, points, cfg.voxel_size, cfg.max_map_voxels, *_surface_options(cfg),
+            cfg.incremental_segmentation, capture_id, float(stamp), cfg.label_ttl_sec, self._next_region)
+        surface = _native_surface_view(state.graph, timing)
+        arrays = state.arrays()
+        visible = np.zeros(len(points), dtype=bool)
+        self._install_native_map(state, surface, arrays)
+        self.stamp, self._input_capture_id = float(stamp), capture_id
+        self.last_segmentation = {"incremental": incremental, "dirty_voxels": dirty}
+        self._input, self._visible, self._last_camera = points, visible, None
+        return True
+
     def update(self, xyz: np.ndarray, stamp: float, T_world_from_cloud=None, *, return_result=True, capture_id=-1) -> CloudResult | None:
         if not math.isfinite(stamp) or stamp < self.stamp:
             raise ValueError("cloud timestamps must be finite and nondecreasing; reset after a clock jump")
@@ -638,6 +694,9 @@ class DenseCloudPipeline:
             raise ValueError("cloud must have shape (N, 3)")
         transform = rigid_transform(np.eye(4) if T_world_from_cloud is None else T_world_from_cloud)
         points = transform_world_points(xyz,transform)
+        map_kernels = _map_kernels(self.config)
+        if map_kernels is not None and self._advance_native_map(map_kernels, points, stamp, capture_id):
+            return self.result() if return_result else None
         all_cells, new_points, old, new, map_cell, input_map = prepare_voxel_scan(
             points, self.cells, self.points, self.config)
         persistent = _persistent_kernels(self.config)
@@ -675,6 +734,8 @@ class DenseCloudPipeline:
         self.semantic, self.confidence, self.label_stamp = semantic, confidence, label_stamp
         self._next_region, self.stamp = next_region, float(stamp)
         self._surface, self.last_segmentation = surface, segmentation
+        self._native_map = None
+        self._native_arrays = None
         self._input, self._input_map = points, input_map
         self._visible = np.zeros(len(points), dtype=bool)
         self._last_camera = None
@@ -724,14 +785,23 @@ class DenseCloudPipeline:
         to_map[input_old] = input_new
         input_map = np.full(len(raw), -1, np.int64)
         input_map[finite] = to_map[raw_inverse]
-        # All calculations succeed before replacing the map and its provenance.
-        self.cells, self.points, self.regions = cells, surface.points, regions
-        self.capture_ids = self.capture_ids[winners]
-        self.semantic, self.confidence, self.label_stamp = (self.semantic[winners],
-            self.confidence[winners], self.label_stamp[winners])
-        self._surface, self._next_region = surface, next_region
+        captures = self.capture_ids[winners]
+        semantic, confidence, label_stamp = self.semantic[winners], self.confidence[winners], self.label_stamp[winners]
+        map_kernels = _map_kernels(self.config)
+        if map_kernels is not None and surface.owner is not None:
+            state = map_kernels.adopt_persistent_map(surface.owner, cells, captures, regions,
+                                                     semantic, confidence, label_stamp, input_map,
+                                                     next_region, self.stamp)
+            arrays = state.arrays()
+            self._install_native_map(state, surface, arrays)
+        else:
+            # All calculations succeed before replacing the map and its provenance.
+            self.cells, self.points, self.regions = cells, surface.points, regions
+            self.capture_ids, self.semantic, self.confidence, self.label_stamp = captures, semantic, confidence, label_stamp
+            self._surface, self._next_region = surface, next_region
+            self._input_map, self._native_map, self._native_arrays = input_map, None, None
         self.last_segmentation = {"incremental": False, "dirty_voxels": len(corrected)}
-        self._input, self._input_map = raw, input_map
+        self._input = raw
         return True
 
     def _cuda_projections(self, cameras):

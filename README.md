@@ -527,11 +527,19 @@ one occupied current grid for dirty halos and neighbor queries, preserves
 old normals/edges outside the halo and recomputes filtered components
 including splits. Unchanged geometry reuses its owner. Stable-region
 overlap assignment and capture/label/confidence/timestamp remapping are
-also native. The Python adapter still owns ordered cells and mutable
-evidence, applies pose corrections, and commits the new graph after
-validation. Set `SUPERMAP_NATIVE_PERSISTENT=0` independently to restore
-the earlier graph and metadata orchestration. This is CPU geometry,
-independent of CUDA snapshot and camera annotation selection.
+also native. The fused `PersistentMapState` transaction
+(`persistent_map.hpp`) owns sorted cells, evidence, capture/region IDs
+and point-to-map indices alongside the graph. Evidence retains writable
+fixed-size views for the existing annotation policy; geometry and index
+views are read-only. The graph keeps its sorted spatial order and a
+validated spanning forest to accelerate subsequent exact updates,
+including component splits and merges. Corrected geometry is adopted
+into a new native commit after the existing pose/collision policy.
+Set `SUPERMAP_NATIVE_PERSISTENT_STATE=0` to restore the prior compiled
+graph with Python-orchestrated map transitions, or
+`SUPERMAP_NATIVE_PERSISTENT=0` to restore the earlier graph/metadata
+orchestration. This is CPU geometry, independent of CUDA snapshot
+and camera annotation selection.
 
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now

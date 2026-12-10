@@ -17,7 +17,7 @@ find_package(OpenMP COMPONENTS CXX)
 
 # Reusable pure C++ kernel library. Python and future ROS/native users
 # share implementations instead of translating the same loops twice.
-add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/voxel_index.cpp src/persistent_graph.cpp)
+add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp)
 set_target_properties(supermap_kernel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(supermap_kernel_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -108,6 +108,9 @@ else()
     add_executable(test_persistent_graph test/test_persistent_graph.cpp)
     target_link_libraries(test_persistent_graph PRIVATE supermap_kernel_core)
     add_test(NAME native_persistent_graph COMMAND test_persistent_graph)
+    add_executable(test_persistent_map test/test_persistent_map.cpp)
+    target_link_libraries(test_persistent_map PRIVATE supermap_kernel_core)
+    add_test(NAME native_persistent_map COMMAND test_persistent_map)
     if(SUPERMAP_HAS_CUDA)
       add_executable(test_cuda_annotation test/test_cuda_annotation.cpp)
       target_link_libraries(test_cuda_annotation PRIVATE supermap_cuda_projection)

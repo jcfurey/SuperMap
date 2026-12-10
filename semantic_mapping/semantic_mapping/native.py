@@ -76,3 +76,7 @@ def cuda_surface_workspace():
 
 # Independently ablate the native persistent graph/evidence transition.
 persistent_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_PERSISTENT", "1") != "0" else None
+
+# Retained grid/component state and fused map transaction can be ablated
+# independently from the N3.1 native graph and metadata primitives.
+persistent_state = os.environ.get("SUPERMAP_NATIVE_PERSISTENT_STATE", "1") != "0"

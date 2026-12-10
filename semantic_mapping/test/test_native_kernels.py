@@ -788,3 +788,88 @@ def test_persistent_full_graph_retains_shared_grid_coordinate_range(monkeypatch)
     np.testing.assert_array_equal(actual.points, reference.points)
     np.testing.assert_array_equal(actual.normals, reference.normals)
     np.testing.assert_array_equal(actual.reliable, reference.reliable)
+
+
+@pytest.mark.skipif(not hasattr(K, "advance_persistent_map"), reason="native persistent map not built")
+def test_native_map_transaction_ownership_rollback_and_corrected_evidence(monkeypatch):
+    import gc
+
+    config = dc.DenseCloudConfig(input_mode="scan", voxel_size=.1,
+                                 min_region_voxels=1, label_ttl_sec=2.,
+                                 max_map_voxels=4)
+    def run(enabled):
+        monkeypatch.setattr(native, "persistent_state", enabled)
+        p = dc.DenseCloudPipeline(config)
+        p.update(np.array([[.03, 0, 1.], [.13, 0, 1.], [.14, 0, 1.]]), 1., capture_id=10)
+        p.semantic[:] = 1
+        p.confidence[:] = .8
+        p.label_stamp[:] = 1.
+        first = p._native_map
+        saved_evidence = p.semantic
+        if enabled:
+            assert first is not None
+            assert np.shares_memory(p.semantic, first.arrays()[3])
+            assert p.semantic.flags.writeable and not p.cells.flags.writeable
+            assert not p.capture_ids.flags.writeable
+            assert not p._input_map.flags.writeable
+        # Evidence provided by an older caller replacing the entire array
+        # must not get lost when a subsequent native transaction advances.
+        p.semantic = p.semantic.copy()
+        p.semantic[1] = 2
+        p.update(np.array([[.23, 0, 1.], [np.nan, 0, 1.]]), 2., capture_id=11)
+        np.testing.assert_array_equal(p.semantic, [1, 2, 0])
+        snapshot = p._native_map
+        before = p.result()
+        with pytest.raises(ValueError, match="max_map_voxels"):
+            p.update(np.array([[1., 0, 1.], [2., 0, 1.]]), 2.5)
+        assert p._native_map is snapshot
+        np.testing.assert_array_equal(p.result().map_semantic_ids, before.map_semantic_ids)
+        # Nontrivial correction; translate one capture into a previously
+        # measured cell. Strong prior evidence must win the collision.
+        delta = np.eye(4)
+        delta[0, 3] = -.1
+        assert p.apply_pose_corrections({11: delta})
+        if enabled:
+            assert p._native_map is not snapshot
+            assert p._native_map.graph is p._surface.owner
+            assert np.shares_memory(p.semantic, p._native_map.arrays()[3])
+        p.update(np.empty((0, 3)), 4.1, capture_id=12)
+        np.testing.assert_array_equal(p.semantic, np.zeros(len(p.cells)))
+        assert p.stamp == 4.1
+        del first
+        gc.collect()
+        np.testing.assert_array_equal(saved_evidence, [1, 1])
+        return p
+
+    ref, actual = run(False), run(True)
+    for name in ("cells", "points", "capture_ids", "regions", "semantic", "confidence", "label_stamp", "_input_map"):
+        np.testing.assert_array_equal(getattr(ref, name), getattr(actual, name), err_msg=name)
+    assert ref._next_region == actual._next_region
+
+
+@pytest.mark.skipif(not hasattr(K, "advance_persistent_map"), reason="retained grid/forest not built")
+def test_retained_forest_and_grid_match_full_reconciliation(monkeypatch):
+    monkeypatch.setattr(native, "persistent_state", True)
+    cfg = dc.DenseCloudConfig(input_mode="scan", neighbor_radius=.11, normal_radius=.11,
+                              min_region_voxels=2)
+    # Split a large chain in the middle. Other retained tree edges must
+    # still be usable, without incorrectly carrying the deleted bridge.
+    points = np.column_stack([np.arange(201)*.1, np.zeros((201, 2))])
+    indices = np.arange(len(points), dtype=np.int64)
+    kept = indices[indices != 100]
+    new = np.arange(len(kept), dtype=np.int64)
+    base = dc.build_surface_graph(points, cfg)
+    split, stats = dc.update_surface_graph(base, kept, new, points[kept], cfg)
+    assert stats["incremental"] and split.timing["grid_retained"] == 200
+    assert split.timing["local_components"] and split.timing["component_forest_retained"] > 150
+    np.testing.assert_array_equal(split.components, np.repeat([0, 1], 100))
+    merged, stats = dc.update_surface_graph(split, new, kept, points, cfg)
+    assert stats["incremental"] and merged.timing["local_components"]
+    np.testing.assert_array_equal(merged.components, np.zeros(201))
+    monkeypatch.setattr(native, "persistent_state", False)
+    legacy = dc.build_surface_graph(points, cfg)
+    legacy_split, _ = dc.update_surface_graph(legacy, kept, new, points[kept], cfg)
+    legacy_merged, _ = dc.update_surface_graph(legacy_split, new, kept, points, cfg)
+    for a, b in ((split, legacy_split), (merged, legacy_merged)):
+        for field in ("points", "normals", "reliable", "rows", "cols", "components"):
+            np.testing.assert_array_equal(getattr(a, field), getattr(b, field))

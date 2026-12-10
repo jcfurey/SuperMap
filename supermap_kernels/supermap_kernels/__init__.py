@@ -84,3 +84,10 @@ try:
     )
 except ImportError:
     pass
+
+try:
+    from supermap_kernels._native import (  # noqa: F401
+        PersistentMapState, advance_persistent_map, adopt_persistent_map,
+    )
+except ImportError:
+    pass
