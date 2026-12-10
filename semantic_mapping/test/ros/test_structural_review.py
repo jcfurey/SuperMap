@@ -71,5 +71,12 @@ def test_untrusted_direct_plane_is_diagnostic_only(node_factory):
     attempts=t.snapshot()["attempts"]
     assert len(attempts)==1 and attempts[0]["reason"]=="geometry_untrusted"
     assert attempts[0]["diagnostic_planes"]
+    assert attempts[0]["diagnostic_planes"][0]["witnesses_local"]
+    compact=t.snapshot(compact=True)
+    assert "witnesses_local" not in compact["attempts"][0]["diagnostic_planes"][0]
+    replay=t.snapshot(compact=True,attempt_witnesses=True)
+    assert replay["attempt_witnesses_included"]
+    assert replay["attempts"][0]["diagnostic_planes"][0]["witnesses_local"]
+    assert not replay["records"]
     assert all(not p["geometry_qualified"] and not p["localization_qualified"]
                for p in attempts[0]["diagnostic_planes"])

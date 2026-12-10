@@ -667,7 +667,9 @@ translationally observable direction; an edge exposes two, never an
 invented 3D center. Untrusted direct masks may report explicitly
 unqualified diagnostic plane fits, but cannot enter the reference
 registry. The compact review topic excludes bulk support witnesses;
-the map-save artifact retains them. No localization feedback.
+the map-save artifact retains them. Offline replay may also retain
+per-capture source-scan witnesses (including rejected diagnostic fits)
+for explicit common-graph revisit audits. No localization feedback.
 
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now

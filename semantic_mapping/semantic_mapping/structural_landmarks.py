@@ -661,9 +661,16 @@ class StructuralTracker:
                 r=self.entries.get(i)
                 if reason is None and r is not None and (obs.capture_id<=r.last_capture or scan.stamp_ns<=r.last_stamp_ns):
                     reason="reused_capture"
+                attempt_base={"id":i,"label":d.label,"direct_score":float(d.score),
+                              "capture_id":int(obs.capture_id),"cloud_stamp_ns":int(scan.stamp_ns),
+                              "camera":obs.camera_id,"detection_index":j,
+                              "object_status":obj.status.value if obj is not None else None,
+                              "geometry_hits":int(obj.geometry_hits) if obj is not None else 0,
+                              "label_confidence":max(obj.label_belief.values(),default=0.) if obj is not None else None,
+                              "accepted_geometry_points":len(fusion_points[j])}
                 if reason:
                     counts[reason]+=1
-                    attempt={"id":i,"label":d.label,"reason":reason}
+                    attempt={**attempt_base,"reason":reason}
                     # Observation-only diagnosis of a candidate's direct
                     # mask can reveal real planar support even when semantic
                     # trust or identity rejects it. Never enter the registry,
@@ -675,8 +682,8 @@ class StructuralTracker:
                         if projected is None:projected=visible_return_indices(scan,obs.intrinsics,min_depth,max_depth)
                         raw=voxel_downsample(np.ascontiguousarray(mask_returns(scan,projected,d)),m.voxel_size)
                         planes=fit_planes(raw,scan,obs.capture_id,obs.camera_id,context,p,c,self.normal_policy)
-                        attempt.update({"direct_score":float(d.score),"diagnostic_raw_voxels":len(raw),
-                            "diagnostic_planes":[{**{k:v for k,v in vars(s).items() if k!="witnesses_local"},
+                        attempt.update({"diagnostic_raw_voxels":len(raw),
+                            "diagnostic_planes":[{**vars(s),
                                 "geometry_qualified":False,"localization_qualified":False} for s in planes]})
                         counts["diagnostic_plane_samples"]+=len(planes)
                     self.last_attempts.append(attempt);continue
@@ -690,11 +697,11 @@ class StructuralTracker:
                 keep=np.all((world>=bounds[:3]-c.roi_margin_m)&(world<=bounds[3:]+c.roi_margin_m),axis=1)
                 raw=voxel_downsample(np.ascontiguousarray(raw[keep]),m.voxel_size)
                 if len(raw)>c.max_points:
-                    counts["point_budget"]+=1;self.last_attempts.append({"id":i,"label":d.label,"reason":"point_budget"});continue
+                    counts["point_budget"]+=1;self.last_attempts.append({**attempt_base,"reason":"point_budget","raw_voxels":len(raw)});continue
                 samples=fit_planes(raw,scan,obs.capture_id,obs.camera_id,context,p,c,self.normal_policy)
                 if not samples:
                     counts["insufficient_structural_planes"]+=1
-                    self.last_attempts.append({"id":i,"label":d.label,"reason":"insufficient_structural_planes",
+                    self.last_attempts.append({**attempt_base,"reason":"insufficient_structural_planes",
                                                "raw_voxels":len(raw)})
                     continue
                 if r is None or r.revoked:
@@ -705,8 +712,12 @@ class StructuralTracker:
                 held,attempts=r.observe(samples,p,c)
                 counts["measured_structural_planes"]+=len(samples)
                 counts.update(a["reason"] for a in attempts)
-                self.last_attempts.append({"id":i,"label":d.label,"reason":"measured_structural_planes",
-                    "raw_voxels":len(raw),"planes":len(samples),"plane_attempts":attempts})
+                self.last_attempts.append({**attempt_base,"reason":"measured_structural_planes",
+                    "raw_voxels":len(raw),"planes":len(samples),"plane_attempts":attempts,
+                    # Complete source-scan witness evidence is optional in
+                    # replay artifacts only. It does not enter the registry
+                    # except via the existing independent evidence policy.
+                    "observed_planes":[{**vars(s),"localization_qualified":False} for s in samples]})
                 self.last_measurements.extend({"id":i,"plane_id":plane,**asdict(h),"localization_qualified":False}
                                               for plane,h in held)
         self._prune()
@@ -714,11 +725,17 @@ class StructuralTracker:
         self.last_metrics={"total_ms":(time.perf_counter()-start)*1000.,
                            "reasons":dict(counts),"entries":len(self.entries)}
 
-    def snapshot(self,compact=False):
+    def snapshot(self,compact=False,attempt_witnesses=False):
         measurements=self.last_measurements if not compact else [
             {**m,"sample":{k:v for k,v in m["sample"].items() if k!="witnesses_local"}}
             for m in self.last_measurements]
+        include_attempt_witnesses=not compact or attempt_witnesses
+        attempts=self.last_attempts if include_attempt_witnesses else [
+            {k:([{f:v for f,v in sample.items() if f!="witnesses_local"} for sample in value]
+                if k in ("diagnostic_planes","observed_planes") else value) for k,value in a.items()}
+            for a in self.last_attempts]
         return {"version":VERSION,"mode":"structural_shadow","context":asdict(self.context),"stamp":self.stamp,
                 "policy":asdict(self.policy),"uncertainty_calibrated":False,"localization_qualified":False,
                 "records":[r.record(self.policy,self.common,compact) for _,r in sorted(self.entries.items())],
-                "measurements":measurements,"attempts":self.last_attempts,"witnesses_included":not compact}
+                "measurements":measurements,"attempts":attempts,"witnesses_included":not compact,
+                "attempt_witnesses_included":include_attempt_witnesses}
