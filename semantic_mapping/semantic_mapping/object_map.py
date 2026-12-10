@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 
-from semantic_mapping import geometric_consistency as gc
+from semantic_mapping import geometric_consistency as gc, native
 from semantic_mapping.association import DEFAULT_LABEL_MIN_MASS, beliefs_compatible
 from semantic_mapping import semantic_fusion as sf
 from semantic_mapping.appearance import cosine_similarity, update_running_embedding
@@ -60,6 +60,12 @@ def voxel_downsample_indices(points: np.ndarray, voxel_size: float) -> np.ndarra
     """
     if points.shape[0] == 0:
         return np.zeros(0, dtype=np.int64)
+    kernels = native.object_kernels
+    if kernels is not None and hasattr(kernels,"object_voxel_indices") and points.dtype == np.float64:
+        try:
+            return kernels.object_voxel_indices(points,voxel_size)
+        except ValueError:
+            pass
     keys = np.floor(points / voxel_size).astype(np.int64)
     packed = pack_voxel_keys(keys)
     if packed is not None:
@@ -256,9 +262,18 @@ class ObjectMap:
         """A mask can track in 2D without authorizing a 3D map update."""
         if not len(points):
             return points
-        if (len(points) < self.min_geometry_voxels
-                or (self.min_geometry_voxels > 1
-                    and len(voxel_downsample_indices(points, self.voxel_size)) < self.min_geometry_voxels)):
+        enough = len(points) >= self.min_geometry_voxels
+        if enough and self.min_geometry_voxels > 1:
+            kernels = native.object_kernels
+            native_distinct = None
+            if kernels is not None and hasattr(kernels,"object_has_distinct_voxels") and points.dtype == np.float64:
+                try:
+                    native_distinct = kernels.object_has_distinct_voxels(points,self.voxel_size,self.min_geometry_voxels)
+                except ValueError:
+                    pass
+            enough = (native_distinct if native_distinct is not None else
+                      len(voxel_downsample_indices(points,self.voxel_size)) >= self.min_geometry_voxels)
+        if not enough:
             self.stats["insufficient_geometry"] += 1
             return np.zeros((0, 3), dtype=np.float64)
         return points
@@ -360,9 +375,18 @@ class ObjectMap:
         """
         if not self.tracks_support or not len(new_points_world) or not len(instance.points_world):
             return
-        distances, _ = cKDTree(new_points_world).query(
-            instance.points_world, distance_upper_bound=self.bbox_support_radius_m)
-        hit = distances <= self.bbox_support_radius_m
+        kernels = native.object_kernels
+        hit = None
+        if (kernels is not None and hasattr(kernels,"object_radius_hits")
+                and new_points_world.dtype == instance.points_world.dtype == np.float64):
+            try:
+                hit = kernels.object_radius_hits(new_points_world,instance.points_world,self.bbox_support_radius_m)
+            except ValueError:
+                pass
+        if hit is None:
+            distances, _ = cKDTree(new_points_world).query(
+                instance.points_world, distance_upper_bound=self.bbox_support_radius_m)
+            hit = distances <= self.bbox_support_radius_m
         support = self._support(instance) + hit
         if self.bbox_support_miss > 0 and K is not None and T_world_from_cam is not None and depth_image is not None:
             pixels, depths = project_points(K, invert_se3(T_world_from_cam), instance.points_world)
@@ -427,10 +451,42 @@ class ObjectMap:
         instance.points_world = instance.points_world[keep]
         instance.point_log_odds = instance.point_log_odds[keep]
         instance.point_membership = instance.point_membership[keep]
+        self._refresh_bbox(instance)
+
+    def _refresh_bbox(self, instance: ObjectInstance) -> None:
         if self.has_measured_geometry(instance):
             instance.bbox3d = self._instance_bbox(instance)
             instance.box_corners = None
             instance.box_capture = int(instance.point_capture.max(initial=-1))
+
+    def _native_fuse_points(self, instance, incoming) -> bool:
+        """Stage unique aligned records without concatenating rejected duplicates."""
+        kernels = native.object_kernels
+        if kernels is None or not hasattr(kernels,"fuse_object_records"):
+            return False
+        support = self._support(instance) if self.tracks_support else np.empty(0)
+        captures = self._captures(instance)
+        if (any(a.dtype != np.float64 for a in (instance.points_world,incoming,
+                instance.point_log_odds,instance.point_membership,support)) or captures.dtype != np.int64):
+            return False
+        try:
+            points,odds,member,counts,anchors,existing = kernels.fuse_object_records(
+                instance.points_world,instance.point_log_odds,instance.point_membership,
+                support,captures,incoming,self.voxel_size,self.capture_id,self.tracks_support)
+        except ValueError:
+            return False
+        if len(points)>self.max_points_per_object:
+            keep=self._cap_record_indices(instance.instance_id,np.arange(len(points),dtype=np.int64),
+                odds,member,counts if self.tracks_support else None,existing)
+            points,odds,member,anchors=points[keep],odds[keep],member[keep],anchors[keep]
+            if self.tracks_support:
+                counts=counts[keep]
+        instance.points_world,instance.point_log_odds,instance.point_membership=points,odds,member
+        instance.point_capture=anchors
+        if self.tracks_support:
+            instance.point_support=counts
+        self._refresh_bbox(instance)
+        return True
 
     def _fuse_points(self, instance: ObjectInstance, new_points_world: np.ndarray) -> None:
         """Union new points into the instance, keeping per-point arrays aligned.
@@ -442,6 +498,8 @@ class ObjectMap:
         the first occurrence.
         """
         if new_points_world.shape[0] == 0:
+            return
+        if self._native_fuse_points(instance,new_points_world):
             return
         n_new = new_points_world.shape[0]
         if self.tracks_support:
@@ -471,11 +529,16 @@ class ObjectMap:
         if keep.size <= cap:
             return keep
         n_existing = instance.points_world.shape[0] if n_existing is None else n_existing
-        evidence = (instance.point_log_odds[keep] != 0) | (instance.point_membership[keep] != 0)
-        if self.tracks_support:
-            evidence |= self._support(instance)[keep] > 1
+        return self._cap_record_indices(instance.instance_id,keep,instance.point_log_odds,instance.point_membership,
+                                        self._support(instance) if self.tracks_support else None,n_existing)
+
+    def _cap_record_indices(self, instance_id, keep, log_odds, membership, support, n_existing):
+        cap=self.max_points_per_object
+        evidence = (log_odds[keep] != 0) | (membership[keep] != 0)
+        if support is not None:
+            evidence |= support[keep] > 1
         existing = keep < n_existing
-        rng = np.random.default_rng(instance.instance_id)
+        rng = np.random.default_rng(instance_id)
         chosen: list[np.ndarray] = []
         budget = cap
         for tier in (keep[existing & evidence], keep[existing & ~evidence], keep[~existing]):

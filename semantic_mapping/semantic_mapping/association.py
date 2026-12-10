@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from semantic_mapping import native
 from semantic_mapping.appearance import cosine_similarity
 from semantic_mapping.geometry_utils import (
     bbox3d_gap, centroid, iou_3d, iou_3d_matrix, iou_xyxy, iou_xyxy_matrix, overlap_3d,
@@ -201,6 +202,24 @@ def associate_3d(
     cols = list(range(len(detection_bboxes3d))) if candidate_detections is None else list(candidate_detections)
 
     cost = np.full((len(rows), len(cols)), INVALID_COST, dtype=np.float64)
+    kernels = native.object_kernels
+    if kernels is not None and hasattr(kernels,"object_3d_candidates") and rows and cols:
+        object_boxes = [objects[i].bbox3d for i in rows]
+        detection_boxes = [detection_bboxes3d[j] if detection_bboxes3d[j] is not None else np.zeros(6) for j in cols]
+        # Preserve scalar arithmetic for unusual box dtypes/nonfinite values.
+        if all(isinstance(b,np.ndarray) and b.dtype==np.float64 and b.shape==(6,)
+               and np.isfinite(b).all() and np.max(np.abs(b))<1e100 for b in object_boxes+detection_boxes):
+            compatible=np.array([[bool(len(objects[i].points_world)) and detection_bboxes3d[j] is not None
+                                  and labels_compatible(detection_labels[j],objects[i].label_belief,label_min_mass)
+                                  for j in cols] for i in rows],dtype=bool)
+            overlap,admissible=kernels.object_3d_candidates(np.asarray(object_boxes),np.asarray(detection_boxes),
+                                                            compatible,iou_threshold,containment_margin)
+            for r,c in zip(*np.nonzero(admissible)):
+                i,j=rows[r],cols[c]
+                # Keep the original norm/assignment arithmetic and tie policy.
+                distance=float(np.linalg.norm(centroid(detection_bboxes3d[j])-objects[i].center))
+                cost[r,c]=(1.0-overlap[r,c])+0.01*distance
+            return _solve(cost,rows,cols,lambda i,j: True)
     for r, i in enumerate(rows):
         obj = objects[i]
         if obj.points_world.shape[0] == 0:

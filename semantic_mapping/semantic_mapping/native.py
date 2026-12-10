@@ -110,3 +110,6 @@ def cuda_persistent_workspace():
 
 sparse_dense_evidence = os.environ.get("SUPERMAP_SPARSE_DENSE_EVIDENCE", "1") != "0"
 native_region_summary = os.environ.get("SUPERMAP_NATIVE_REGION_SUMMARY", "1") != "0"
+
+# N4.1 object geometry ablation, independent of dense graph and annotation.
+object_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT", "1") != "0" else None

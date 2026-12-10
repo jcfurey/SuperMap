@@ -192,17 +192,31 @@ def back_project_depth(
     (N, 3) array of camera-frame 3D points after optional filtering/sampling.
     """
     h, w = depth.shape
-    valid = np.isfinite(depth) & (depth > 0)
-    if mask is not None:
-        valid &= mask.astype(bool)
-    vs, us = np.nonzero(valid)
+    kernels = native.object_kernels
+    samples = None
+    if (kernels is not None and hasattr(kernels, "collect_object_depth")
+            and depth.dtype == np.float64 and (mask is None or mask.shape == depth.shape)):
+        try:
+            samples = kernels.collect_object_depth(depth, mask, *pixel_origin,
+                                                   depth_mad_factor, depth_min_tolerance)
+        except ValueError:
+            pass  # unsupported array layout or range: retain the reference
+    if samples is not None:
+        us, vs, z = samples
+    else:
+        valid = np.isfinite(depth) & (depth > 0)
+        if mask is not None:
+            valid &= mask.astype(bool)
+        vs, us = np.nonzero(valid)
+        if us.size == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        z = depth[vs, us].astype(np.float64)
+        us, vs = us + pixel_origin[0], vs + pixel_origin[1]
+        if depth_mad_factor > 0:
+            keep = depth_consistency_mask(z, mad_factor=depth_mad_factor, min_tolerance=depth_min_tolerance)
+            vs, us, z = vs[keep], us[keep], z[keep]
     if us.size == 0:
         return np.zeros((0, 3), dtype=np.float64)
-    z = depth[vs, us].astype(np.float64)
-    us, vs = us + pixel_origin[0], vs + pixel_origin[1]
-    if depth_mad_factor > 0:
-        keep = depth_consistency_mask(z, mad_factor=depth_mad_factor, min_tolerance=depth_min_tolerance)
-        vs, us, z = vs[keep], us[keep], z[keep]
     if max_points is not None and us.size > max_points:
         # Same deterministic sample as subsampling the projected cloud, but
         # avoid computing and allocating XYZ for pixels that will be discarded.
@@ -210,6 +224,11 @@ def back_project_depth(
         vs, us, z = vs[indices], us[indices], z[indices]
     fx, fy = K[0, 0], K[1, 1]
     cx, cy = K[0, 2], K[1, 2]
+    if samples is not None:
+        try:
+            return kernels.lift_object_depth(us, vs, z, fx, fy, cx, cy)
+        except ValueError:
+            pass
     x = (us.astype(np.float64) - cx) * z / fx
     y = (vs.astype(np.float64) - cy) * z / fy
     return np.stack([x, y, z], axis=1)
@@ -578,6 +597,9 @@ def iou_xyxy_matrix(boxes_a, boxes_b) -> Array:
 
     a, originals_a, own_a = prepare(boxes_a)
     b, originals_b, own_b = prepare(boxes_b)
+    kernels = native.object_kernels
+    if kernels is not None and hasattr(kernels,"object_box_iou_matrix") and not own_a.any() and not own_b.any():
+        return kernels.object_box_iou_matrix(a,b,2)
     inter_w = np.maximum(0.0, np.minimum(a[:, None, 2], b[None, :, 2]) - np.maximum(a[:, None, 0], b[None, :, 0]))
     inter_h = np.maximum(0.0, np.minimum(a[:, None, 3], b[None, :, 3]) - np.maximum(a[:, None, 1], b[None, :, 1]))
     inter = inter_w * inter_h
@@ -596,6 +618,12 @@ def bbox3d_from_points(points: Array, trim_percentile: float = 0.0) -> Array:
     """Axis-aligned 3D bounding box [xmin, ymin, zmin, xmax, ymax, zmax] for a point set."""
     if not 0.0 <= trim_percentile < 50.0:
         raise ValueError("bbox trim percentile must be in [0, 50)")
+    kernels = native.object_kernels
+    if kernels is not None and hasattr(kernels,"object_bounds") and points.dtype == np.float64:
+        try:
+            return kernels.object_bounds(points,trim_percentile)
+        except ValueError:
+            pass
     if trim_percentile > 0:
         # Optional robust bounds: sparse depth outliers must not drag the
         # association prior and reported object center across the whole room.
@@ -627,6 +655,12 @@ def dominant_spatial_component(points: Array, voxel_size: float) -> Array:
         return np.zeros(0, dtype=bool)
     if np.all(np.ptp(points, axis=0) <= voxel_size):
         return np.ones(len(points), dtype=bool)
+    kernels = native.object_kernels
+    if kernels is not None and hasattr(kernels,"object_dominant_component") and points.dtype == np.float64:
+        try:
+            return kernels.object_dominant_component(points,voxel_size)
+        except ValueError:
+            pass
     cells = np.floor(points / voxel_size).astype(np.int64)
     keys = pack_voxel_keys(cells)
     if keys is not None:
@@ -667,8 +701,13 @@ def iou_3d(bbox3d_a: Array, bbox3d_b: Array) -> float:
 
 def iou_3d_matrix(boxes_a: Array, boxes_b: Array) -> Array:
     """Pairwise :func:`iou_3d` between (N, 6) and (M, 6) box arrays, as an (N, M) array."""
-    a = np.asarray(boxes_a, dtype=np.float64).reshape(-1, 6)[:, None, :]
-    b = np.asarray(boxes_b, dtype=np.float64).reshape(-1, 6)[None, :, :]
+    a = np.asarray(boxes_a, dtype=np.float64).reshape(-1, 6)
+    b = np.asarray(boxes_b, dtype=np.float64).reshape(-1, 6)
+    kernels = native.object_kernels
+    if (kernels is not None and hasattr(kernels,"object_box_iou_matrix")
+            and np.isfinite(a).all() and np.isfinite(b).all()):
+        return kernels.object_box_iou_matrix(a,b,3)
+    a,b=a[:,None,:],b[None,:,:]
     inter = np.prod(np.clip(np.minimum(a[..., 3:], b[..., 3:]) - np.maximum(a[..., :3], b[..., :3]), 0.0, None), axis=-1)
     vol_a = np.prod(np.clip(a[..., 3:] - a[..., :3], 0.0, None), axis=-1)
     vol_b = np.prod(np.clip(b[..., 3:] - b[..., :3], 0.0, None), axis=-1)

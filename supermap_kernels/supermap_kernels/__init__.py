@@ -106,3 +106,12 @@ try:
     from supermap_kernels._native import summarize_regions  # noqa: F401
 except ImportError:
     pass
+
+try:
+    from supermap_kernels._native import (  # noqa: F401
+        collect_object_depth, lift_object_depth, object_voxel_indices, object_has_distinct_voxels,
+        object_dominant_component, object_bounds, object_radius_hits, fuse_object_records,
+        classify_object_projection, object_box_iou_matrix, object_3d_candidates,
+    )
+except ImportError:
+    pass

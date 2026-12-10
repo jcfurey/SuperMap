@@ -20,6 +20,7 @@
 #include "supermap_kernels/persistent_graph.hpp"
 #include "supermap_kernels/persistent_map.hpp"
 #include "supermap_kernels/region_summary.hpp"
+#include "supermap_kernels/object_geometry.hpp"
 #include "spatial_grid.hpp"
 #include "surface_math.hpp"
 #include "supermap_kernels/pinhole_projection.hpp"
@@ -966,6 +967,108 @@ py::array_t<T> persistent_view(const std::shared_ptr<State>& state,
   return array;
 }
 
+py::array_t<bool> object_flags(const std::vector<std::uint8_t>& values) {
+  py::array_t<bool> result(values.size());
+  auto* out=result.mutable_data();
+  for(std::size_t i=0;i<values.size();++i)out[i]=values[i]!=0;
+  return result;
+}
+
+py::tuple collect_object_depth(py::array_t<double,py::array::forcecast> depth,py::object mask_object,
+                                std::int64_t origin_u,std::int64_t origin_v,double mad_factor,double min_tolerance) {
+  if(depth.ndim()!=2||reinterpret_cast<std::uintptr_t>(depth.data())%alignof(double)||
+      depth.strides(0)%static_cast<py::ssize_t>(sizeof(double))||
+      depth.strides(1)%static_cast<py::ssize_t>(sizeof(double)))throw std::invalid_argument("expected aligned depth image");
+  py::array_t<bool,py::array::forcecast> mask;
+  const bool* m=nullptr;std::ptrdiff_t mr=0,mc=0;
+  if(!mask_object.is_none()) {
+    mask=py::array_t<bool,py::array::forcecast>::ensure(mask_object);
+    if(!mask||mask.ndim()!=2||mask.shape(0)!=depth.shape(0)||mask.shape(1)!=depth.shape(1))
+      throw std::invalid_argument("expected aligned object mask");
+    m=mask.data();mr=mask.strides(0)/static_cast<py::ssize_t>(sizeof(bool));mc=mask.strides(1)/static_cast<py::ssize_t>(sizeof(bool));
+  }
+  const auto* d=depth.data();const auto h=depth.shape(0),w=depth.shape(1);
+  const auto dr=depth.strides(0)/static_cast<py::ssize_t>(sizeof(double)),
+             dc=depth.strides(1)/static_cast<py::ssize_t>(sizeof(double));
+  supermap_kernels::ObjectDepthSamples out;
+  {py::gil_scoped_release release;out=supermap_kernels::collect_object_depth(d,m,h,w,dr,dc,mr,mc,origin_u,origin_v,mad_factor,min_tolerance);}
+  return py::make_tuple(vector_array(std::move(out.u)),vector_array(std::move(out.v)),vector_array(std::move(out.z)));
+}
+py::array lift_object_depth(Indices u,Indices v,Points z,double fx,double fy,double cx,double cy) {
+  if(u.ndim()!=1||v.ndim()!=1||z.ndim()!=1||u.size()!=v.size()||u.size()!=z.size())
+    throw std::invalid_argument("expected aligned depth samples");
+  const auto* up=u.data();const auto* vp=v.data();const auto* zp=z.data();const auto n=u.size();
+  std::vector<double> out;{py::gil_scoped_release release;out=supermap_kernels::lift_object_depth(up,vp,zp,n,fx,fy,cx,cy);}
+  return vector_array(std::move(out)).reshape({n,static_cast<py::ssize_t>(3)});
+}
+py::array object_voxel_indices(Points points,double size) {
+  const auto n=rows_of(points,"points");const auto* p=points.data();
+  std::vector<std::int64_t> out;{py::gil_scoped_release release;out=supermap_kernels::object_voxel_indices(p,n,size);}
+  return vector_array(std::move(out));
+}
+bool object_has_distinct_voxels(Points points,double size,py::ssize_t minimum) {
+  if(minimum<0)throw std::invalid_argument("invalid minimum voxel support");
+  const auto n=rows_of(points,"points");const auto* p=points.data();
+  py::gil_scoped_release release;return supermap_kernels::object_has_distinct_voxels(p,n,size,minimum);
+}
+py::array object_dominant_component(Points points,double size) {
+  const auto n=rows_of(points,"points");const auto* p=points.data();
+  std::vector<std::uint8_t> out;{py::gil_scoped_release release;out=supermap_kernels::object_dominant_component(p,n,size);}
+  return object_flags(out);
+}
+py::array object_bounds(Points points,double trim) {
+  const auto n=rows_of(points,"points");const auto* p=points.data();
+  std::array<double,6> out;{py::gil_scoped_release release;out=supermap_kernels::object_bounds(p,n,trim);}
+  py::array_t<double> result(6);std::copy(out.begin(),out.end(),result.mutable_data());return result;
+}
+py::array object_radius_hits(Points reference,Points query,double radius) {
+  const auto nr=rows_of(reference,"reference"),nq=rows_of(query,"query");
+  const auto* r=reference.data();const auto* q=query.data();
+  std::vector<std::uint8_t> out;{py::gil_scoped_release release;out=supermap_kernels::object_radius_hits(r,nr,q,nq,radius);}
+  return object_flags(out);
+}
+py::tuple fuse_object_records(Points points,Points odds,Points member,Points support,Indices captures,
+                             Points incoming,double size,std::int64_t capture_id,bool track_support) {
+  const auto n=rows_of(points,"points"),m=rows_of(incoming,"incoming");
+  if(odds.ndim()!=1||member.ndim()!=1||support.ndim()!=1||captures.ndim()!=1||odds.size()!=n||member.size()!=n||
+     captures.size()!=n||(track_support&&support.size()!=n))throw std::invalid_argument("expected aligned object evidence");
+  const auto* p=points.data();const auto* o=odds.data();const auto* l=member.data();const auto* s=support.data();
+  const auto* c=captures.data();const auto* in=incoming.data();
+  supermap_kernels::ObjectPointRecords out;
+  {py::gil_scoped_release release;out=supermap_kernels::fuse_object_records(p,o,l,s,c,n,in,m,size,capture_id,track_support);}
+  const auto rows=static_cast<py::ssize_t>(out.captures.size());
+  return py::make_tuple(vector_array(std::move(out.points)).reshape({rows,static_cast<py::ssize_t>(3)}),
+    vector_array(std::move(out.log_odds)),vector_array(std::move(out.membership)),vector_array(std::move(out.support)),
+    vector_array(std::move(out.captures)),out.existing_count);
+}
+py::tuple classify_object_projection(Points pixels,Points projected,Points depth,double tau,int window) {
+  if(pixels.ndim()!=2||pixels.shape(1)!=2||projected.ndim()!=1||projected.size()!=pixels.shape(0)||depth.ndim()!=2)
+    throw std::invalid_argument("expected Nx2 projection, depth and image");
+  const auto* p=pixels.data();const auto* z=projected.data();const auto* d=depth.data();
+  const auto n=projected.size(),h=depth.shape(0),w=depth.shape(1);
+  supermap_kernels::ObjectClassification out;
+  {py::gil_scoped_release release;out=supermap_kernels::classify_object_projection(p,z,n,d,h,w,tau,window);}
+  return py::make_tuple(vector_array(std::move(out.states)),vector_array(std::move(out.delta)),
+      vector_array(std::move(out.pixels)).reshape({n,static_cast<py::ssize_t>(2)}));
+}
+py::array object_box_iou_matrix(Points a,Points b,int dimensions) {
+  if((dimensions!=2&&dimensions!=3)||a.ndim()!=2||b.ndim()!=2||a.shape(1)!=2*dimensions||b.shape(1)!=2*dimensions)
+    throw std::invalid_argument("invalid box array shape");
+  const auto* ap=a.data();const auto* bp=b.data();const auto na=a.shape(0),nb=b.shape(0);
+  std::vector<double> out;{py::gil_scoped_release release;out=supermap_kernels::object_box_iou_matrix(ap,na,bp,nb,dimensions);}
+  return vector_array(std::move(out)).reshape({na,nb});
+}
+py::tuple object_3d_candidates(Points objects,Points detections,Flags compatible,double threshold,double margin) {
+  if(objects.ndim()!=2||detections.ndim()!=2||objects.shape(1)!=6||detections.shape(1)!=6||
+     compatible.ndim()!=2||compatible.shape(0)!=objects.shape(0)||compatible.shape(1)!=detections.shape(0))
+    throw std::invalid_argument("invalid 3D candidate arrays");
+  const auto* o=objects.data();const auto* d=detections.data();const auto* c=compatible.data();
+  const auto no=objects.shape(0),nd=detections.shape(0);
+  supermap_kernels::ObjectCandidates out;
+  {py::gil_scoped_release release;out=supermap_kernels::object_3d_candidates(o,no,d,nd,c,threshold,margin);}
+  return py::make_tuple(vector_array(std::move(out.iou)).reshape({no,nd}), object_flags(out.admissible).reshape({no,nd}));
+}
+
 py::dict summarize_regions(Points points,Labels regions,Labels labels) {
   const auto n=rows_of(points,"points");
   if(regions.ndim()!=1||labels.ndim()!=1||regions.size()!=n||labels.size()!=n)
@@ -1329,6 +1432,18 @@ PYBIND11_MODULE(_native, m) {
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
   m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
         "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");
+  m.def("collect_object_depth",&collect_object_depth,py::arg("depth"),py::arg("mask"),py::arg("origin_u"),
+    py::arg("origin_v"),py::arg("mad_factor"),py::arg("min_tolerance"));
+  m.def("lift_object_depth",&lift_object_depth);
+  m.def("object_voxel_indices",&object_voxel_indices);
+  m.def("object_has_distinct_voxels",&object_has_distinct_voxels);
+  m.def("object_dominant_component",&object_dominant_component);
+  m.def("object_bounds",&object_bounds);
+  m.def("object_radius_hits",&object_radius_hits);
+  m.def("fuse_object_records",&fuse_object_records);
+  m.def("classify_object_projection",&classify_object_projection);
+  m.def("object_box_iou_matrix",&object_box_iou_matrix);
+  m.def("object_3d_candidates",&object_3d_candidates);
   m.def("summarize_regions",&summarize_regions,py::arg("points"),py::arg("regions"),py::arg("labels"));
   m.attr("PERSISTENT_GEOMETRY_ACCELERATOR")=true;
   py::class_<supermap_kernels::PersistentGraphAccelerator>(m,"PersistentGraphAccelerator");

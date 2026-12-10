@@ -557,6 +557,19 @@ native bounds/count/label-histogram reduction for typed and JSON output
 live snapshot geometry, annotation and these output controls are
 independent.
 
+**Native object geometry.** The exported C++17 `object_geometry.hpp`
+core stages compact row-major depth samples (including strided mask
+crops), exact voxel representatives and measured-voxel qualification,
+trimmed bounds, spatial components, support-radius hits, aligned
+old-first point/evidence/capture fusion and conservative view/depth
+classification. Native 2D/3D overlap matrices and 3D containment gates
+feed the existing label-aware association stages. Python retains the
+calibrated transform, seeded point-cap sampling, Hungarian assignment
+and authoritative identity/lifecycle/correction policies; no change to
+fixed-map-frame bounding boxes or retained historical geometry.
+`SUPERMAP_NATIVE_OBJECT=0` restores the prior numerical object path
+independently from dense mapping and preexisting projection kernels.
+
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
 runs by default with the compiled kernels. It filters the mapper's valid

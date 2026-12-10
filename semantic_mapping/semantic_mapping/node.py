@@ -1011,6 +1011,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
             stat.add(key, str(value))
         for stage, value in failures.items():
             stat.add(f"failures.{stage}", str(value))
+        for phase,value in getattr(self,"_external_phase_ms",{}).items():
+            stat.add(phase,f"{value:.3f}")
         stat.add("pending_frames", str(len(self._pending_frames)))
         stat.add("frames_waiting_for_tf", str(len(self._tf_waiting)))
         stat.add("detector_busy", str(self._detector_in_flight is not None))
@@ -1563,6 +1565,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         with self._lock:
             if not self._active:
                 return
+            callback_started = time.perf_counter()
             try:
                 ann = msg.camera
                 if (not ann.header.frame_id or not msg.cloud.header.frame_id
@@ -1598,12 +1601,14 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 camera = camera_labels_from_msg(ann, T_world_from_camera=world_from_camera,
                                                 allow_yoloe=True, limits=limits)
                 intr = camera.intrinsics
+                depth_started = time.perf_counter()
                 points = transform_points(invert_se3(world_from_camera) @ world_from_cloud,
                                           pointcloud_to_xyz(msg.cloud))
                 depth = rasterize_depth(points, intr.K, intr.width, intr.height,
                                         splat_radius_m=self._splat_radius_m, splat_max_px=self._splat_max_px,
                                         occlusion_gap_m=self._occlusion_gap_m,
                                         occlusion_grid_px=self._occlusion_grid_px)
+                depth_finished = time.perf_counter()
                 platform = None
                 detections = camera.detections
                 if len(msg.camera_track_ids):
@@ -1621,7 +1626,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
                     detections, _ = exclude_platform(detections, platform, self._platform_max_overlap)
                 for detection in detections:
                     detection.score *= weight
+                rgb_started = time.perf_counter()
                 rgb = self._decode_rgb(msg.image, intr) if msg.appearance_allowed else None
+                rgb_finished = time.perf_counter()
                 observation = Observation(stamp=stamp, pose=StampedPose(stamp, world_from_camera),
                                           intrinsics=intr, frame_id=self._next_frame_id, rgb=rgb, depth=depth,
                                           detections=detections, detections_evaluated=msg.detections_evaluated,
@@ -1653,10 +1660,14 @@ class SemanticMappingNode(AutostartLifecycleNode):
                     self._tick("detector")
                     with self._stats_lock:
                         self._stats["detections"] += 1
+                mapping_started = time.perf_counter()
                 result = self._process_and_publish(observation, ann.header)
+                mapping_finished = time.perf_counter()
                 self._capture_registry.commit({}, self.pipeline.used_captures())
+                image_started = time.perf_counter()
                 self._publish_annotated_image(observation, result, ann.header, platform)
                 self._publish_semantic_image(observation, result, ann.header)
+                image_finished = time.perf_counter()
                 if self._external_associations_pub is not None:
                     self._external_associations_pub.publish(String(data=json.dumps({
                         "stamp": stamp, "camera": ann.header.frame_id,
@@ -1674,6 +1685,17 @@ class SemanticMappingNode(AutostartLifecycleNode):
                                         if i in self.pipeline.object_map.objects else 0}
                                        for d, i in zip(detections, result.detection_instance_ids)],
                     })))
+                # Diagnostic-only timings: not part of the replayed map
+                # state, counters or association message schema.
+                self._external_phase_ms = {
+                    "external_callback_ms": (time.perf_counter()-callback_started)*1000.,
+                    "external_depth_ms": (depth_finished-depth_started)*1000.,
+                    "external_rgb_ms": (rgb_finished-rgb_started)*1000.,
+                    "external_preflight_ms": (mapping_started-callback_started)*1000.,
+                    "external_pipeline_ms": result.timings.get("total",0.)*1000.,
+                    "external_mapping_and_publish_ms": (mapping_finished-mapping_started)*1000.,
+                    "external_images_ms": (image_finished-image_started)*1000.,
+                }
             except Exception as exc:
                 self._count_failure("external observation fusion", exc)
 

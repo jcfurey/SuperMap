@@ -20,6 +20,8 @@ from enum import IntEnum
 
 import numpy as np
 
+from semantic_mapping import native
+
 from semantic_mapping.geometry_utils import invert_se3, project_points
 
 # Clamp bounds for the log-odds accumulator, standard practice in occupancy-grid
@@ -84,15 +86,22 @@ def project_and_classify(
         meaningful for points whose state is not ``OUT_OF_VIEW``.
     """
     n = points_world.shape[0]
+    if n:
+        # Keep the existing calibrated NumPy transform/matrix multiplication
+        # so a different FP contraction cannot change a measured gate.
+        T_cam_from_world = invert_se3(T_world_from_cam)
+        pixels, d_proj = project_points(K, T_cam_from_world, points_world)
+        kernels = native.object_kernels
+        if (kernels is not None and hasattr(kernels,"classify_object_projection")
+                and depth_image.dtype == np.float64 and np.isfinite(tau_eps) and tau_eps >= 0
+                and int(contradiction_window_px) >= 0):
+            return kernels.classify_object_projection(pixels,d_proj,depth_image,tau_eps,int(contradiction_window_px))
     states = np.full(n, int(GeometricState.OUT_OF_VIEW), dtype=np.int64)
     delta_d = np.full(n, np.nan, dtype=np.float64)
     pixels_int = np.full((n, 2), -1, dtype=np.int64)
 
     if n == 0:
         return states, delta_d, pixels_int
-
-    T_cam_from_world = invert_se3(T_world_from_cam)
-    pixels, d_proj = project_points(K, T_cam_from_world, points_world)
 
     h, w = depth_image.shape
     us = np.round(pixels[:, 0]).astype(np.int64)
