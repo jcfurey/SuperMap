@@ -45,3 +45,9 @@ try:
     from supermap_kernels._native import project_annotation_cpu, vote_camera_labels_cpu  # noqa: F401
 except ImportError:
     pass
+
+if CUDA_COMPILED:
+    try:
+        from supermap_kernels._native import CudaAnnotationWorkspace  # noqa: F401
+    except ImportError:
+        pass

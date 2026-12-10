@@ -439,3 +439,55 @@ def test_four_camera_vote_native_matches_reference(unknown):
             actual = K.vote_camera_labels_cpu(ids,weights,unknown)
             for a,b in zip(actual,expected):
                 np.testing.assert_array_equal(a,b)
+
+
+@pytest.mark.parametrize("radius,max_px", [(0.,8),(.05,0),(.05,8),(.5,8)])
+def test_cuda_compact_annotation_matches_cpu(radius, max_px):
+    if not getattr(K,"CUDA_COMPILED",False) or not hasattr(K,"CudaAnnotationWorkspace") or not K.cuda_projection_available():
+        pytest.skip("CUDA annotation unavailable")
+    rng = np.random.default_rng(287)
+    xyz = np.vstack(([[0,0,1], [0,0,2], [.5,.5,1], [0,0,-1], [0,0,1e-6],
+                      [np.nan,0,1], [0,np.inf,1]], rng.normal(size=(10000,3))*[2,2,4]))
+    poses = np.repeat(np.eye(4)[None],4,axis=0)
+    angle = .36
+    poses[1,:3,:3] = [[np.cos(angle),0,np.sin(angle)],[0,1,0],[-np.sin(angle),0,np.cos(angle)]]
+    poses[1:,:3,3] = rng.normal(size=(3,3))
+    intrinsics = np.array([[1,1,4,4],[180,120,80,60],[130,140,90,70],[240,250,100,60]],float)
+    sizes = np.array([[9,9],[160,120],[180,140],[200,120]],np.int32)
+    mapping = np.arange(len(xyz),dtype=np.int64)
+    mapping[::3] = -1
+    workspace = K.CudaAnnotationWorkspace()
+    old = None
+    for n,c,exclude in [(10,1,False),(len(xyz),4,False),(60,2,True),(0,4,False),(10,0,False),(len(xyz),4,False)]:
+        selected_map = np.full(n,-1,np.int64) if exclude else mapping[:n]
+        args = xyz[:n],selected_map,poses[:c],intrinsics[:c],sizes[:c],radius,max_px,.05,.3
+        actual = workspace.project(*args)
+        expected = [K.project_annotation_cpu(xyz[:n],selected_map,poses[i],*intrinsics[i],*sizes[i],radius,max_px,.05,.3)
+                    for i in range(c)]
+        assert len(actual)==len(expected)
+        for a,e in zip(actual,expected):
+            for aa,ee in zip(a,e):
+                np.testing.assert_array_equal(aa,ee)
+        assert workspace.last_timing["projected_points"] == sum(len(a[0]) for a in actual)
+        if old is None:
+            old = actual[0][0], actual[0][0].copy()
+        else:
+            np.testing.assert_array_equal(*old)  # returned arrays never alias reusable staging
+
+
+def test_cuda_annotation_rejects_invalid_input():
+    if not getattr(K,"CUDA_COMPILED",False) or not hasattr(K,"CudaAnnotationWorkspace") or not K.cuda_projection_available():
+        pytest.skip("CUDA annotation unavailable")
+    workspace = K.CudaAnnotationWorkspace()
+    points = np.ones((4,3))
+    mapping = np.arange(4,dtype=np.int64)
+    poses,intrinsics,sizes = np.eye(4)[None],np.array([[1.,1.,2.,2.]]),np.array([[5,5]],np.int32)
+    malformed = poses.copy(); malformed[0,0,0] = 2.
+    for args in [(points,mapping[:-1],poses,intrinsics,sizes,0.,8,.05,.3),
+                 (points,mapping,malformed,intrinsics,sizes,0.,8,.05,.3),
+                 (points,mapping,poses,intrinsics,sizes*0,0.,8,.05,.3),
+                 (points,mapping,poses,intrinsics,sizes,-1.,8,.05,.3)]:
+        with pytest.raises(ValueError):
+            workspace.project(*args)
+    result=workspace.project(points,mapping,poses,intrinsics,sizes,0.,8,.05,.3)
+    np.testing.assert_array_equal(result[0][0],mapping)

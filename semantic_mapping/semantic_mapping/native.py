@@ -10,6 +10,7 @@ package is missing, was built for another kernel API, or the environment sets
 from __future__ import annotations
 
 import os
+import threading
 
 API_VERSION = 1
 """Kernel API this code calls; a build reporting another version is ignored."""
@@ -25,3 +26,24 @@ if getattr(_module, "API_VERSION", None) == API_VERSION and os.environ.get("SUPE
 
 # Independently ablate the annotation migration while retaining native geometry.
 annotation_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_ANNOTATION", "1") != "0" else None
+
+# CUDA is explicit. Workspaces are per calling thread, not per scan or a
+# globally shared CUDA stream. CPU remains the operational default.
+annotation_backend = os.environ.get("SUPERMAP_ANNOTATION_BACKEND", "cpu").lower()
+if annotation_backend not in ("cpu", "cuda"):
+    raise ValueError("SUPERMAP_ANNOTATION_BACKEND must be cpu or cuda")
+
+_annotation_local = threading.local()
+
+
+def cuda_annotation_workspace():
+    """Return a lazily constructed per-worker workspace or None for CPU/reference."""
+    if (annotation_backend != "cuda" or os.environ.get("SUPERMAP_NATIVE_ANNOTATION", "1") == "0"
+            or os.environ.get("SUPERMAP_NATIVE_KERNELS", "1") == "0"):
+        return None
+    if not hasattr(_annotation_local, "workspace"):
+        if (annotation_kernels is None or not hasattr(annotation_kernels, "CudaAnnotationWorkspace")
+                or not annotation_kernels.cuda_projection_available()):
+            raise RuntimeError("CUDA annotation requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
+        _annotation_local.workspace = annotation_kernels.CudaAnnotationWorkspace()
+    return _annotation_local.workspace

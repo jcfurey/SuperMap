@@ -19,6 +19,7 @@
 #include "supermap_kernels/pinhole_projection.hpp"
 #ifdef SUPERMAP_HAS_CUDA
 #include "supermap_kernels/cuda_projection.hpp"
+#include "supermap_kernels/cuda_annotation.hpp"
 #endif
 
 #include <algorithm>
@@ -1043,15 +1044,8 @@ py::array_t<T> vector_array(std::vector<T>&& values) {
   return py::array_t<T>(static_cast<py::ssize_t>(raw->size()), raw->data(), owner);
 }
 
-py::tuple project_annotation_cpu(Points xyz, Indices input_map, Points pose,
-                                 double fx, double fy, double cx, double cy,
-                                 std::int32_t width, std::int32_t height,
-                                 double radius, Index max_px, double tolerance, double gap) {
-  if (xyz.ndim() != 2 || xyz.shape(1) != 3 || input_map.ndim() != 1 ||
-      input_map.shape(0) != xyz.shape(0) || pose.ndim() != 2 || pose.shape(0) != 4 || pose.shape(1) != 4) {
-    throw std::invalid_argument("expected Nx3 points, N input map indices and 4x4 pose");
-  }
-  const auto* t = pose.data();
+supermap_kernels::PinholeCamera annotation_camera(const double* t, double fx, double fy, double cx, double cy,
+                                                std::int32_t width, std::int32_t height) {
   for (int j = 0; j < 4; ++j) {
     const double target = j==3 ? 1. : 0.;
     if (!(std::abs(t[12+j]-target) <= 1e-8+1e-5*target)) {
@@ -1064,6 +1058,26 @@ py::tuple project_annotation_cpu(Points xyz, Indices input_map, Points pose,
     camera.translation[row] = t[4*row+3];
   }
   camera.fx=fx; camera.fy=fy; camera.cx=cx; camera.cy=cy; camera.width=width; camera.height=height;
+  return camera;
+}
+
+py::tuple compact_projection_tuple(supermap_kernels::CameraProjection&& result) {
+  py::array_t<bool> visible(static_cast<py::ssize_t>(result.visible.size()));
+  if (!result.visible.empty()) std::copy(result.visible.begin(), result.visible.end(), visible.mutable_data());
+  return py::make_tuple(vector_array(std::move(result.index)), vector_array(std::move(result.v)),
+      vector_array(std::move(result.u)), vector_array(std::move(result.depth)),
+      vector_array(std::move(result.nearest)), visible);
+}
+
+py::tuple project_annotation_cpu(Points xyz, Indices input_map, Points pose,
+                                 double fx, double fy, double cx, double cy,
+                                 std::int32_t width, std::int32_t height,
+                                 double radius, Index max_px, double tolerance, double gap) {
+  if (xyz.ndim() != 2 || xyz.shape(1) != 3 || input_map.ndim() != 1 ||
+      input_map.shape(0) != xyz.shape(0) || pose.ndim() != 2 || pose.shape(0) != 4 || pose.shape(1) != 4) {
+    throw std::invalid_argument("expected Nx3 points, N input map indices and 4x4 pose");
+  }
+  const auto camera=annotation_camera(pose.data(),fx,fy,cx,cy,width,height);
   supermap_kernels::CameraProjection result;
   const auto* points = xyz.data();
   const auto* map = input_map.data();
@@ -1072,12 +1086,43 @@ py::tuple project_annotation_cpu(Points xyz, Indices input_map, Points pose,
     py::gil_scoped_release release;
     result = supermap_kernels::project_annotation_cpu(points, map, n, camera, radius, max_px, tolerance, gap);
   }
-  py::array_t<bool> visible(static_cast<py::ssize_t>(result.visible.size()));
-  if (!result.visible.empty()) std::copy(result.visible.begin(), result.visible.end(), visible.mutable_data());
-  return py::make_tuple(vector_array(std::move(result.index)), vector_array(std::move(result.v)),
-      vector_array(std::move(result.u)), vector_array(std::move(result.depth)),
-      vector_array(std::move(result.nearest)), visible);
+  return compact_projection_tuple(std::move(result));
 }
+
+#ifdef SUPERMAP_HAS_CUDA
+py::list project_annotation_cuda(supermap_kernels::CudaAnnotationWorkspace& workspace,
+                                 Points xyz, Indices input_map, Points poses, Points intrinsics,
+                                 const py::array& image_sizes, double radius, Index max_px,
+                                 double tolerance, double gap) {
+  if (xyz.ndim()!=2 || xyz.shape(1)!=3 || input_map.ndim()!=1 || input_map.shape(0)!=xyz.shape(0) ||
+      poses.ndim()!=3 || poses.shape(1)!=4 || poses.shape(2)!=4 || poses.shape(0)>32 ||
+      intrinsics.ndim()!=2 || intrinsics.shape(1)!=4 || intrinsics.shape(0)!=poses.shape(0) ||
+      image_sizes.ndim()!=2 || image_sizes.shape(0)!=poses.shape(0) || image_sizes.shape(1)!=2 ||
+      !image_sizes.dtype().is(py::dtype::of<std::int32_t>())) {
+    throw std::invalid_argument("expected Nx3 points, N input map, Cx4x4 poses, Cx4 intrinsics, Cx2 int32 sizes");
+  }
+  Labels sizes(image_sizes);
+  const auto count=static_cast<std::size_t>(poses.shape(0));
+  std::vector<supermap_kernels::PinholeCamera> cameras;
+  cameras.reserve(count);
+  for (std::size_t c=0;c<count;++c) {
+    const auto* intr=intrinsics.data()+4*c;
+    const auto* size=sizes.data()+2*c;
+    cameras.push_back(annotation_camera(poses.data()+16*c,intr[0],intr[1],intr[2],intr[3],size[0],size[1]));
+  }
+  const auto n=static_cast<std::size_t>(xyz.shape(0));
+  const auto* points=xyz.data();
+  const auto* map=input_map.data();
+  std::vector<supermap_kernels::CameraProjection> projected;
+  {
+    py::gil_scoped_release release;
+    projected=workspace.project(points,map,n,cameras.data(),count,radius,max_px,tolerance,gap);
+  }
+  py::list result;
+  for (auto& camera : projected) result.append(compact_projection_tuple(std::move(camera)));
+  return result;
+}
+#endif
 
 py::tuple vote_camera_labels_cpu(Labels labels,
                                  py::array_t<float, py::array::c_style | py::array::forcecast> weights,
@@ -1178,6 +1223,21 @@ PYBIND11_MODULE(_native, m) {
         const auto t = workspace.last_timing();
         py::dict result;
         result["upload_ms"] = t.upload_ms; result["kernel_ms"] = t.kernel_ms; result["download_ms"] = t.download_ms;
+        return result;
+      });
+  py::class_<supermap_kernels::CudaAnnotationWorkspace>(m,"CudaAnnotationWorkspace")
+      .def(py::init<int>(),py::arg("device")=0)
+      .def("project",&project_annotation_cuda,py::arg("points"),py::arg("input_map"),
+           py::arg("world_from_camera"),py::arg("intrinsics"),py::arg("image_sizes"),
+           py::arg("radius_m"),py::arg("max_px"),py::arg("tolerance"),py::arg("gap_m"))
+      .def_property_readonly("last_timing",[](const supermap_kernels::CudaAnnotationWorkspace& workspace) {
+        const auto t=workspace.last_timing();
+        py::dict result;
+        result["wall_ms"]=t.wall_ms; result["upload_ms"]=t.upload_ms; result["kernel_ms"]=t.kernel_ms;
+        result["count_readback_ms"]=t.count_readback_ms; result["download_ms"]=t.download_ms;
+        result["host_unpack_ms"]=t.host_unpack_ms; result["upload_bytes"]=t.upload_bytes;
+        result["download_bytes"]=t.download_bytes; result["device_capacity_bytes"]=t.device_capacity_bytes;
+        result["projected_points"]=t.projected_points;
         return result;
       });
   m.attr("CUDA_COMPILED") = true;

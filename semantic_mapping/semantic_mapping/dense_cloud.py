@@ -637,7 +637,21 @@ class DenseCloudPipeline:
         self._input, self._input_map = raw, input_map
         return True
 
-    def annotate(self, camera: CameraLabels, *, return_result=True, record_projection=False) -> CloudResult | None:
+    def _cuda_projections(self, cameras):
+        """Batch only validated current-scan camera inputs via a worker-owned workspace."""
+        workspace = native.cuda_annotation_workspace() if self.config.native_kernels else None
+        if workspace is None:
+            return None
+        poses = np.stack([camera.T_world_from_camera for camera in cameras])
+        intrinsics = np.array([[c.intrinsics.fx,c.intrinsics.fy,c.intrinsics.cx,c.intrinsics.cy]
+                               for c in cameras], dtype=np.float64)
+        sizes = np.array([[c.intrinsics.width,c.intrinsics.height] for c in cameras], dtype=np.int32)
+        return workspace.project(self._input,self._input_map,poses,intrinsics,sizes,
+                                 self.config.camera_splat_radius,self.config.camera_max_splat_pixels,
+                                 self.config.camera_depth_tolerance,self.config.camera_splat_occlusion_gap)
+
+    def annotate(self, camera: CameraLabels, *, return_result=True, record_projection=False,
+                 _projection=None) -> CloudResult | None:
         camera.validate(allow_yoloe=self.config.allow_yoloe_labels)
         if not math.isfinite(self.stamp):
             raise ValueError("a cloud must arrive before camera labels")
@@ -646,7 +660,12 @@ class DenseCloudPipeline:
         transform = np.asarray(camera.T_world_from_camera)
         intr = camera.intrinsics
         kernels = native.annotation_kernels if self.config.native_kernels else None
-        if kernels is not None and hasattr(kernels, "project_annotation_cpu"):
+        if _projection is None:
+            batch = self._cuda_projections([camera])
+            _projection = batch[0] if batch is not None else None
+        if _projection is not None:
+            valid, v, u, depth, nearest, visible = _projection
+        elif kernels is not None and hasattr(kernels, "project_annotation_cpu"):
             valid, v, u, depth, nearest, visible = kernels.project_annotation_cpu(
                 self._input, self._input_map, transform, intr.fx, intr.fy, intr.cx, intr.cy,
                 intr.width, intr.height, self.config.camera_splat_radius, self.config.camera_max_splat_pixels,

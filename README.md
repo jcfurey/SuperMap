@@ -537,6 +537,24 @@ colcon build --packages-select supermap_kernels --cmake-args -DSUPERMAP_ENABLE_C
 colcon build --packages-select supermap_kernels --cmake-args -DSUPERMAP_ENABLE_CUDA=ON
 ```
 
+**CUDA compact visibility batch.** The same optional CUDA target now exports
+`CudaAnnotationWorkspace` (`cuda_annotation.hpp`) and a Python `.project`
+method accepting the world points, geometry-valid input map indices, batched
+poses/calibrations/image sizes and the existing footprint/tolerance settings.
+One upload feeds all cameras; nearest-pixel depth, footprint occlusion and
+stable CUB compaction remain on-device. Only compact valid projections are
+read back using reusable pinned buffers. The results match the CPU annotation
+tuple `(indices, v, u, depth, nearest, visible)` for each camera in input order.
+The workspace's `last_timing` includes wall, phase durations, transfer bytes
+and tracked device capacity. Output arrays own their memory.
+
+Use `SUPERMAP_ANNOTATION_BACKEND=cuda` to select this path in the mapper;
+`cpu` is the default and the existing native/reference overrides still work.
+Each worker owns a lazy workspace. Explicit CUDA selection requires a
+compatible compiled backend and available device; missing CUDA is reported
+as an error. This accelerates projection and visibility; mask/ground/foreground
+policy and semantic voting are still host-side.
+
 `AUTO` searches for a CUDA compiler/toolkit and otherwise builds the CPU
 path. For a particular GPU/host toolchain, specify
 `CMAKE_CUDA_ARCHITECTURES` and `CMAKE_CUDA_HOST_COMPILER` when configuring

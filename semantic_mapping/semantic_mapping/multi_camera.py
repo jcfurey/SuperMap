@@ -76,15 +76,20 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
                  if d.score>=pipeline.config.min_camera_score)
     if len(names)>pipeline.config.max_labels:
         raise ValueError("label vocabulary is full")
+    # Precompute all camera geometry before mutating retained map state. Each
+    # scan uploads the world points/map-validity once; mask policy still runs
+    # independently per camera with the same compact projection contract.
+    projected = pipeline._cuda_projections([camera for camera,_ in cameras])
     evidence = []
     stamps = []
-    for camera,weight in cameras:
+    for i,(camera,weight) in enumerate(cameras):
         if not 0 < weight <= 1:
             raise ValueError("Camera reliability must be in (0,1]")
         pipeline.semantic.fill(0)
         pipeline.confidence.fill(0)
         pipeline.label_stamp.fill(-np.inf)
-        pipeline.annotate(camera,return_result=False,record_projection=True)
+        pipeline.annotate(camera,return_result=False,record_projection=True,
+                          _projection=projected[i] if projected is not None else None)
         evidence.append(CameraEvidence(pipeline.semantic.copy(),pipeline.confidence.copy(),
                                        pipeline._visible.copy(),camera.stamp,pipeline.pixel_projection))
         stamps.append(pipeline.label_stamp.copy())

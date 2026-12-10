@@ -1,5 +1,6 @@
 #include "supermap_kernels/cuda_projection.hpp"
 #include "pinhole_math.hpp"
+#include "cuda_workspace.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -8,46 +9,8 @@
 #include <string>
 
 namespace supermap_kernels {
+using namespace cuda_detail;
 namespace {
-
-void check(cudaError_t error, const char* action) {
-  if (error != cudaSuccess) throw std::runtime_error(std::string(action)+": "+cudaGetErrorString(error));
-}
-
-class DeviceGuard {
- public:
-  explicit DeviceGuard(int device) {
-    check(cudaGetDevice(&previous_), "get CUDA device");
-    if (previous_ != device) {
-      check(cudaSetDevice(device), "select CUDA device");
-      changed_ = true;
-    }
-  }
-  ~DeviceGuard() { if (changed_) cudaSetDevice(previous_); }
- private:
-  int previous_ = 0;
-  bool changed_ = false;
-};
-
-template<class T> struct DeviceBuffer {
-  T* data = nullptr;
-  std::size_t capacity = 0;
-  void ensure(std::size_t count) {
-    if (count <= capacity) return;
-    T* fresh = nullptr;
-    check(cudaMalloc(reinterpret_cast<void**>(&fresh), count*sizeof(T)), "allocate projection workspace");
-    if (data) {
-      auto result = cudaFree(data);
-      if (result != cudaSuccess) {
-        cudaFree(fresh);
-        check(result, "free old projection workspace");
-      }
-    }
-    data = fresh;
-    capacity = count;
-  }
-  void release() noexcept { if (data) cudaFree(data); data = nullptr; capacity = 0; }
-};
 
 __global__ void projection_kernel(const double* xyz, std::size_t points, const PinholeCamera* cameras,
                                   std::size_t total, std::int32_t* u, std::int32_t* v, double* depth) {
