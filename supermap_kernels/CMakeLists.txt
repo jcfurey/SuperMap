@@ -17,7 +17,7 @@ find_package(OpenMP COMPONENTS CXX)
 
 # Reusable pure C++ kernel library. Python and future ROS/native users
 # share implementations instead of translating the same loops twice.
-add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp src/object_geometry.cpp)
+add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp src/object_geometry.cpp src/object_depth.cpp)
 set_target_properties(supermap_kernel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(supermap_kernel_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -51,7 +51,7 @@ if(NOT SUPERMAP_CUDA_MODE STREQUAL "OFF")
   endif()
 endif()
 if(SUPERMAP_HAS_CUDA)
-  add_library(supermap_cuda_projection STATIC src/cuda_projection.cu src/cuda_annotation.cu src/cuda_surface_graph.cu)
+  add_library(supermap_cuda_projection STATIC src/cuda_projection.cu src/cuda_annotation.cu src/cuda_surface_graph.cu src/cuda_object_depth.cu)
   set_target_properties(supermap_cuda_projection PROPERTIES
     POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_link_libraries(supermap_cuda_projection PUBLIC supermap_kernel_core CUDA::cudart)
@@ -117,7 +117,14 @@ else()
     add_executable(test_object_geometry test/test_object_geometry.cpp)
     target_link_libraries(test_object_geometry PRIVATE supermap_kernel_core)
     add_test(NAME native_object_geometry COMMAND test_object_geometry)
+    add_executable(test_object_depth test/test_object_depth.cpp)
+    target_link_libraries(test_object_depth PRIVATE supermap_kernel_core)
+    add_test(NAME native_object_depth COMMAND test_object_depth)
     if(SUPERMAP_HAS_CUDA)
+      add_executable(test_cuda_object_depth test/test_cuda_object_depth.cpp)
+      target_link_libraries(test_cuda_object_depth PRIVATE supermap_cuda_projection)
+      add_test(NAME cuda_object_depth COMMAND test_cuda_object_depth)
+      set_tests_properties(cuda_object_depth PROPERTIES SKIP_RETURN_CODE 77)
       add_executable(test_cuda_annotation test/test_cuda_annotation.cpp)
       target_link_libraries(test_cuda_annotation PRIVATE supermap_cuda_projection)
       add_test(NAME cuda_camera_annotation COMMAND test_cuda_annotation)

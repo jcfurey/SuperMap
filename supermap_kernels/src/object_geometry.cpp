@@ -169,6 +169,48 @@ std::array<double,6> object_bounds(const double* points,std::size_t n,double tri
   }
   return out;
 }
+namespace {
+// Median-split tree, with bounded leaf scans. The query asks only whether
+// one measured return exists within the strict radius, not its identity
+// or exact nearest distance. All pruning uses the same FP64 squared metric.
+class SupportTree {
+ public:
+  SupportTree(const double* points,std::size_t n):points_(points),order_(n),axes_(n){
+    std::iota(order_.begin(),order_.end(),std::size_t{0});build(0,n);
+  }
+  bool hit(const double* q,double r2)const{return hit_range(q,r2,0,order_.size());}
+ private:
+  static constexpr std::size_t leaf=16;
+  void build(std::size_t begin,std::size_t end){
+    if(end-begin<=leaf)return;
+    double low[3],high[3];
+    std::copy_n(points_+3*order_[begin],3,low);std::copy_n(low,3,high);
+    for(auto i=begin+1;i<end;++i)for(int d=0;d<3;++d){
+      const auto v=points_[3*order_[i]+d];low[d]=std::min(low[d],v);high[d]=std::max(high[d],v);}
+    int axis=0;for(int d=1;d<3;++d)if(high[d]-low[d]>high[axis]-low[axis])axis=d;
+    const auto mid=begin+(end-begin)/2;axes_[mid]=static_cast<std::uint8_t>(axis);
+    std::nth_element(order_.begin()+begin,order_.begin()+mid,order_.begin()+end,
+      [&](std::size_t a,std::size_t b){const auto x=points_[3*a+axis],y=points_[3*b+axis];return x<y||(x==y&&a<b);});
+    build(begin,mid);build(mid+1,end);
+  }
+  bool hit_range(const double* q,double r2,std::size_t begin,std::size_t end)const{
+    if(end-begin<=leaf){
+      for(auto i=begin;i<end;++i)if(detail::squared_distance(points_+3*order_[i],q)<r2)return true;
+      return false;
+    }
+    const auto mid=begin+(end-begin)/2;const auto* p=points_+3*order_[mid];
+    if(detail::squared_distance(p,q)<r2)return true;
+    const auto axis=axes_[mid];const double delta=q[axis]-p[axis];
+    if(delta<0){
+      if(hit_range(q,r2,begin,mid))return true;
+      return delta*delta<r2&&hit_range(q,r2,mid+1,end);
+    }
+    if(hit_range(q,r2,mid+1,end))return true;
+    return delta*delta<r2&&hit_range(q,r2,begin,mid);
+  }
+  const double* points_;std::vector<std::size_t> order_;std::vector<std::uint8_t> axes_;
+};
+}
 std::vector<std::uint8_t> object_radius_hits(const double* reference,std::size_t nr,
     const double* query,std::size_t nq,double radius) {
   if((nr&&!reference)||(nq&&!query)||!std::isfinite(radius)||radius<0||
@@ -184,15 +226,8 @@ std::vector<std::uint8_t> object_radius_hits(const double* reference,std::size_t
       if(detail::squared_distance(reference+3*j,query+3*i)<r2){out[i]=1;break;}
     return out;
   }
-  const detail::Grid grid(reference,static_cast<std::int64_t>(nr),radius);
-  std::vector<std::pair<std::size_t,std::size_t>> ranges;
-  for(std::size_t i=0;i<nq;++i) {
-    const auto* p=query+3*i;grid.neighbourhood(grid.cell_of(p),ranges);
-    for(const auto& r:ranges) {
-      for(auto j=r.first;j<r.second;++j)if(detail::squared_distance(grid.coords(j),p)<r2){out[i]=1;break;}
-      if(out[i])break;
-    }
-  }
+  const SupportTree tree(reference,nr);
+  for(std::size_t i=0;i<nq;++i)out[i]=tree.hit(query+3*i,r2);
   return out;
 }
 ObjectPointRecords fuse_object_records(const double* points,const double* log_odds,

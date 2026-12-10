@@ -76,6 +76,7 @@ from semantic_mapping.dense_cloud import rigid_transform
 from semantic_mapping.dense_cloud_io import (
     AnnotationLimits, camera_labels_from_msg, decode_mask_runs, _transform_msg_to_se3,
 )
+from semantic_mapping import native
 from semantic_mapping.geometry_utils import invert_se3, occlusion_grid_for, rasterize_depth, transform_points
 from semantic_mapping.pipeline import FrameResult, PipelineConfig, SemanticMappingPipeline
 from semantic_mapping.pose_graph import (
@@ -633,6 +634,16 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._dense_annotation_model = None if self._external_observation_topic else self._configure_dense_annotations()
 
         self.pipeline = SemanticMappingPipeline(self._build_pipeline_config())
+        # Initialize the selected external rasterizer before subscribing.
+        # In particular, CUDA context/stream startup should not consume a
+        # qualified capture or block the first active observation callback.
+        self._object_depth_workspace = (native.new_object_depth_workspace()
+                                        if self._external_observation_topic else None)
+        self._external_depth_native_timing = None
+        if self._external_observation_topic:
+            self.get_logger().info(
+                "Object depth rasterizer: " + (native.object_depth_backend if
+                    self._object_depth_workspace is not None else "reference"))
         self.detector = None if self._external_observation_topic else build_detector(detector_name, **self._detector_kwargs())
 
         self.tf_buffer = tf2_ros.Buffer()
@@ -743,6 +754,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
             self._active = False
             self._configured = False
             self._grounding_epoch += 1
+            self._object_depth_workspace = None
+            self._external_depth_native_timing = None
         self._stop_event.set()
         if hasattr(self, "_grounding_jobs"):
             self._grounding_jobs.put(None)  # wake the grounding worker
@@ -1566,6 +1579,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
             if not self._active:
                 return
             callback_started = time.perf_counter()
+            self._external_depth_native_timing = None
             try:
                 ann = msg.camera
                 if (not ann.header.frame_id or not msg.cloud.header.frame_id
@@ -1602,13 +1616,18 @@ class SemanticMappingNode(AutostartLifecycleNode):
                                                 allow_yoloe=True, limits=limits)
                 intr = camera.intrinsics
                 depth_started = time.perf_counter()
-                points = transform_points(invert_se3(world_from_camera) @ world_from_cloud,
-                                          pointcloud_to_xyz(msg.cloud))
+                homogeneous = pointcloud_to_xyz(msg.cloud, homogeneous=True)
+                depth_decoded = time.perf_counter()
+                points = ((invert_se3(world_from_camera) @ world_from_cloud) @ homogeneous.T).T[:, :3]
+                depth_transformed = time.perf_counter()
                 depth = rasterize_depth(points, intr.K, intr.width, intr.height,
                                         splat_radius_m=self._splat_radius_m, splat_max_px=self._splat_max_px,
                                         occlusion_gap_m=self._occlusion_gap_m,
-                                        occlusion_grid_px=self._occlusion_grid_px)
+                                        occlusion_grid_px=self._occlusion_grid_px,
+                                        workspace=self._object_depth_workspace)
                 depth_finished = time.perf_counter()
+                if self._object_depth_workspace is not None and np.any(points[:, 2] > 1e-6):
+                    self._external_depth_native_timing = self._object_depth_workspace.last_timing
                 platform = None
                 detections = camera.detections
                 if len(msg.camera_track_ids):
@@ -1690,12 +1709,19 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 self._external_phase_ms = {
                     "external_callback_ms": (time.perf_counter()-callback_started)*1000.,
                     "external_depth_ms": (depth_finished-depth_started)*1000.,
+                    "external_depth_decode_ms": (depth_decoded-depth_started)*1000.,
+                    "external_depth_transform_ms": (depth_transformed-depth_decoded)*1000.,
+                    "external_depth_raster_ms": (depth_finished-depth_transformed)*1000.,
                     "external_rgb_ms": (rgb_finished-rgb_started)*1000.,
                     "external_preflight_ms": (mapping_started-callback_started)*1000.,
                     "external_pipeline_ms": result.timings.get("total",0.)*1000.,
                     "external_mapping_and_publish_ms": (mapping_finished-mapping_started)*1000.,
                     "external_images_ms": (image_finished-image_started)*1000.,
                 }
+                if self._external_depth_native_timing is not None:
+                    for name, value in self._external_depth_native_timing.items():
+                        if name.endswith("_ms"):
+                            self._external_phase_ms["external_depth_native_" + name] = value
             except Exception as exc:
                 self._count_failure("external observation fusion", exc)
 

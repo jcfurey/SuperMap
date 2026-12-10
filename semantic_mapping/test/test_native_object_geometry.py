@@ -64,7 +64,7 @@ def test_object_voxel_selection_components_and_distinct_threshold(monkeypatch):
     np.testing.assert_array_equal(expected,actual)
 
 
-def test_support_radius_strict_boundary_and_spatial_hash():
+def test_support_radius_strict_boundary_and_tree():
     r=.25
     reference=np.zeros((1,3))
     query=np.array([[0.,0,0],[r,0,0],[np.nextafter(r,0.),0,0],[np.nextafter(r,np.inf),0,0]])
@@ -131,3 +131,23 @@ def test_native_association_candidate_gates_keep_assignment_ties(monkeypatch):
         boxes=np.hstack([low,high])
         ref,native_result=compare(monkeypatch,fn,boxes,boxes[::-1])
         np.testing.assert_array_equal(ref,native_result)
+
+
+@pytest.mark.parametrize("distribution", ["planar", "duplicate", "linear", "clustered"])
+def test_support_tree_degenerate_and_sparse_queries(distribution):
+    rng = np.random.default_rng(32)
+    reference = rng.normal(size=(2301, 3))
+    query = rng.normal(size=(3011, 3))
+    if distribution == "planar":
+        reference[:, 2] = 0.
+    elif distribution == "duplicate":
+        reference[:] = [1., 1., 1.]
+    elif distribution == "linear":
+        reference[:, 1:] = 0.
+    else:
+        reference[:2000] *= .01
+        reference[2000:] += 20.
+    query[:200] = reference[:200]
+    for radius in (.001, .08, .3):
+        expected = cKDTree(reference).query(query, distance_upper_bound=radius)[0] <= radius
+        np.testing.assert_array_equal(K.object_radius_hits(reference, query, radius), expected)

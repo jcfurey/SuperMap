@@ -1,0 +1,72 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace supermap_kernels {
+
+struct CloudField {
+  std::size_t offset;
+  int datatype;  // sensor_msgs PointField codes, scalar only
+};
+struct CloudLayout {
+  std::size_t width,height,point_step,row_step;
+  bool big_endian;
+  std::array<CloudField,3> xyz;
+};
+
+// Owned first-to-last finite returns, including organized row padding.
+// Homogeneous mode appends exactly 1.0 for the calibrated BLAS transform.
+std::vector<double> decode_object_cloud(const std::uint8_t* data,std::size_t bytes,
+                                        const CloudLayout& layout,bool homogeneous=false);
+
+struct ObjectDepthOptions {
+  std::int32_t width,height,grid_px,max_px;
+  double focal,radius_m,gap_m;
+};
+struct ObjectDepthTiming {
+  double wall_ms=0,project_ms=0,nearest_ms=0,footprint_ms=0,filter_ms=0,
+         upload_ms=0,kernel_ms=0,download_ms=0,scatter_ms=0;
+  std::size_t projected=0,surviving=0,upload_bytes=0,download_bytes=0,
+              scratch_bytes=0,device_capacity_bytes=0,pinned_capacity_bytes=0;
+};
+
+// The projection's homogeneous x/y and z come from the existing calibrated
+// matrix multiplication. The caller supplies a fresh zero-filled depth
+// image; output comprises only measured surviving returns, never splats.
+class ObjectDepthRasterizer {
+ public:
+  virtual ~ObjectDepthRasterizer()=default;
+  virtual void rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
+                         const ObjectDepthOptions& options,double* depth)=0;
+  virtual ObjectDepthTiming last_timing() const=0;
+};
+void validate_object_depth(const double* hx,const double* hy,const double* z,std::size_t n,
+                           const ObjectDepthOptions& options,const double* depth);
+class CpuObjectDepthWorkspace final : public ObjectDepthRasterizer {
+ public:
+  CpuObjectDepthWorkspace();
+  ~CpuObjectDepthWorkspace() override;
+  void rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
+                 const ObjectDepthOptions& options,double* depth) override;
+  ObjectDepthTiming last_timing() const override;
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+class CudaObjectDepthWorkspace final : public ObjectDepthRasterizer {
+ public:
+  explicit CudaObjectDepthWorkspace(int device=0);
+  ~CudaObjectDepthWorkspace() override;
+  void rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
+                 const ObjectDepthOptions& options,double* depth) override;
+  ObjectDepthTiming last_timing() const override;
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+}  // namespace supermap_kernels

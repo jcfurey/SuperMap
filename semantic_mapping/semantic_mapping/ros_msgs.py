@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from semantic_mapping import native
 from semantic_mapping.geometry_utils import se3_from_translation_quaternion
 from semantic_mapping.types import CameraIntrinsics
 
@@ -120,17 +121,16 @@ def pose_to_se3(pose) -> np.ndarray:
     return se3_from_translation_quaternion(np.array([p.x, p.y, p.z]), np.array([q.x, q.y, q.z, q.w]))
 
 
-def pointcloud_to_xyz(msg) -> np.ndarray:
-    """Owned (N, 3) float64 xyz from PointCloud2, non-finite points dropped.
+def pointcloud_to_xyz(msg, *, homogeneous: bool = False) -> np.ndarray:
+    """Owned finite float64 xyz (N, 3), or xyz1 (N, 4), from PointCloud2.
 
     Honor field offsets, point/row padding and wire byte order without
     modifying the message. Do not trust ``is_dense`` to exclude bad returns.
+    Homogeneous mode appends a unit column for the calibrated transform.
     """
-    from sensor_msgs_py import point_cloud2 as pc2
-
     height, width = int(msg.height), int(msg.width)
     if height == 0 or width == 0:
-        return np.zeros((0, 3), dtype=np.float64)
+        return np.zeros((0, 4 if homogeneous else 3), dtype=np.float64)
     selected = [field for field in msg.fields if field.name in ("x", "y", "z")]
     fields = {field.name: field for field in selected}
     if len(selected) != 3 or set(fields) != {"x", "y", "z"} or any(field.count != 1 for field in selected):
@@ -138,6 +138,22 @@ def pointcloud_to_xyz(msg) -> np.ndarray:
     point_step, row_step = int(msg.point_step), int(msg.row_step)
     if point_step <= 0 or row_step < width * point_step or len(msg.data) < height * row_step:
         raise ValueError("PointCloud2 point_step/row_step/data too small for its dimensions")
+    ordered = [fields[name] for name in ("x", "y", "z")]
+    if (native.kernels is not None and native.object_depth_backend != "reference"
+            and native.object_depth_kernels is not None and hasattr(native.object_depth_kernels, "decode_object_cloud")
+            and all(1 <= field.datatype <= 8 for field in ordered)):
+        try:
+            data = memoryview(msg.data).cast("B")
+        except (TypeError, ValueError):
+            data = None
+        if data is not None:
+            return native.object_depth_kernels.decode_object_cloud(
+                data, width, height, point_step, row_step,
+                np.array([field.offset for field in ordered], dtype=np.int64),
+                np.array([field.datatype for field in ordered], dtype=np.int64),
+                msg.is_bigendian, homogeneous)
+    from sensor_msgs_py import point_cloud2 as pc2
+
     dtype = pc2.dtype_from_fields(selected, point_step=point_step)
     dtype = dtype.newbyteorder(">" if msg.is_bigendian else "<")
     cloud = np.ndarray((height, width), dtype=dtype, buffer=msg.data, strides=(row_step, point_step))
@@ -148,7 +164,10 @@ def pointcloud_to_xyz(msg) -> np.ndarray:
         valid &= np.isfinite(cloud[name])
     xyz = xyz.reshape(-1, 3)
     valid = valid.reshape(-1)
-    return xyz if valid.all() else xyz[valid]
+    xyz = xyz if valid.all() else xyz[valid]
+    if homogeneous:
+        return np.concatenate([xyz, np.ones((len(xyz), 1), dtype=xyz.dtype)], axis=1)
+    return xyz
 
 
 def image_to_numpy(msg) -> np.ndarray:

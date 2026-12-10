@@ -570,6 +570,24 @@ fixed-map-frame bounding boxes or retained historical geometry.
 `SUPERMAP_NATIVE_OBJECT=0` restores the prior numerical object path
 independently from dense mapping and preexisting projection kernels.
 
+**Measured object depth (N4.2).** The C++17 `object_depth.hpp` API
+decodes finite XYZ/XYZ1 directly from PointCloud2 bytes (row/point padding,
+unaligned scalar fields, wire endianness). An owned raster workspace
+combines tie-even projection rounding, nearest measured depth, coarse
+footprint occlusion with the dense-neighbor exception, and measured-only
+pixel scatter. The CPU path is the portable default. With
+`SUPERMAP_ENABLE_CUDA=ON`, select `SUPERMAP_OBJECT_DEPTH_BACKEND=cuda`
+for explicit GPU rasterization; only compact indices return to the CPU,
+not a full image. The calibrated FP64 matrix products remain the existing
+NumPy/BLAS operations to preserve exact map state. Set
+`SUPERMAP_OBJECT_DEPTH_BACKEND=reference` to independently restore the
+previous decoding/rasterization path. Explicit CUDA setup failure reports
+an error; a failed raster cannot commit a partial observation. Native
+support queries use a balanced median-partition tree for sparse and
+clustered retained points and a small brute-force path, with the same
+strict radius boundary. The object rate ceiling and association/lifecycle
+policy are unchanged.
+
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
 runs by default with the compiled kernels. It filters the mapper's valid

@@ -201,3 +201,38 @@ def test_qualified_capture_waits_for_matching_registration_and_session(node_fact
     node._on_external_observation(msg)
     assert node._last_result.detection_instance_ids == [1]
     assert next(iter(node._capture_registry.captures.values())).session == 1
+
+
+def test_external_depth_workspace_owned_by_configure_and_cleanup(node_factory, monkeypatch):
+    import pytest
+    from rclpy.lifecycle import TransitionCallbackReturn
+    from semantic_mapping import native
+    if not hasattr(native.kernels, "CpuObjectDepthWorkspace"):
+        pytest.skip("native depth workspace unavailable")
+    monkeypatch.setattr(native, "object_depth_backend", "cpu")
+    monkeypatch.setattr(native, "object_depth_kernels", native.kernels)
+    node = node_factory("-p", "external_observation_topic:=/external")
+    first = node._object_depth_workspace
+    assert isinstance(first, native.kernels.CpuObjectDepthWorkspace)
+    node._on_external_observation(message(1., "left"))
+    assert node._external_depth_native_timing["projected"] > 0
+    assert node.trigger_deactivate() == TransitionCallbackReturn.SUCCESS
+    assert node.trigger_cleanup() == TransitionCallbackReturn.SUCCESS
+    assert node._object_depth_workspace is None
+    assert node.trigger_configure() == TransitionCallbackReturn.SUCCESS
+    assert node._object_depth_workspace is not first
+    assert node._external_depth_native_timing is None
+    assert node.trigger_activate() == TransitionCallbackReturn.SUCCESS
+
+
+def test_explicit_unavailable_depth_backend_fails_configuration(node_factory, monkeypatch):
+    import pytest
+    from rclpy.lifecycle import TransitionCallbackReturn
+    from semantic_mapping import native
+    if native.kernels is None:
+        pytest.skip("global reference mode disables optional backends")
+    monkeypatch.setattr(native, "object_depth_backend", "cuda")
+    monkeypatch.setattr(native, "object_depth_kernels", None)
+    node = node_factory("-p", "external_observation_topic:=/external", activate=False)
+    assert node.trigger_configure() == TransitionCallbackReturn.FAILURE
+    assert not node._active and node._object_depth_workspace is None

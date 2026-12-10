@@ -322,7 +322,7 @@ def occlusion_grid_for(width: int, height: int, cells_long_side: int = 640) -> i
 
 
 def rasterize_depth(points_cam: Array, K: Array, width: int, height: int, *, splat_radius_m: float = 0.0,
-                    splat_max_px: int = 8, occlusion_gap_m: float = 0.3, occlusion_grid_px: int = 1) -> Array:
+                    splat_max_px: int = 8, occlusion_gap_m: float = 0.3, occlusion_grid_px: int = 1, workspace=None) -> Array:
     """Z-buffer rasterization of camera-frame points into a dense depth image.
 
     Used in live mode to turn the synchronized LiDAR point cloud into the
@@ -332,18 +332,33 @@ def rasterize_depth(points_cam: Array, K: Array, width: int, height: int, *, spl
     keeping densely sampled surfaces); the image still holds only real
     readings, one per pixel.
     """
-    depth = np.zeros((height, width), dtype=np.float64)
     if points_cam.shape[0] == 0:
-        return depth
+        return np.zeros((height, width), dtype=np.float64)
 
     z = points_cam[:, 2]
     in_front = z > 1e-6
     points_cam = points_cam[in_front]
     z = z[in_front]
     if points_cam.shape[0] == 0:
-        return depth
+        return np.zeros((height, width), dtype=np.float64)
 
     homogeneous_pixels = (K @ points_cam.T).T
+    # Retain the reference calibrated matrix product and arithmetic; only
+    # projection rounding, measured-depth visibility and rasterization move
+    # into the owned CPU/CUDA workspace.
+    if workspace is None:
+        workspace = native.object_depth_workspace()
+    focal = max(K[0, 0], K[1, 1])
+    if (workspace is not None and homogeneous_pixels.dtype == np.float64 and z.dtype == np.float64
+            and 0 < width * height <= np.iinfo(np.int32).max and width > 0 and height > 0
+            and np.isfinite(focal) and focal > 0 and np.isfinite(z).all()
+            and np.isfinite(splat_radius_m) and splat_radius_m >= 0
+            and np.isfinite(occlusion_gap_m) and occlusion_gap_m >= 0
+            and 0 <= splat_max_px <= np.iinfo(np.int32).max
+            and int(occlusion_grid_px) <= np.iinfo(np.int32).max):
+        return workspace.rasterize(homogeneous_pixels[:, 0], homogeneous_pixels[:, 1], z,
+                                   width, height, focal, splat_radius_m, int(splat_max_px),
+                                   occlusion_gap_m, max(int(occlusion_grid_px), 1))
     pixels = homogeneous_pixels[:, :2] / z[:, None]
     us = np.round(pixels[:, 0]).astype(np.int64)
     vs = np.round(pixels[:, 1]).astype(np.int64)
@@ -362,8 +377,7 @@ def rasterize_depth(points_cam: Array, K: Array, width: int, height: int, *, spl
     # far-to-near z-buffer and the cost stays linear in the point count.
     flat = np.full(height * width, np.inf)
     np.minimum.at(flat, vs * width + us, z)
-    depth[:] = np.where(np.isfinite(flat), flat, 0.0).reshape(height, width)
-    return depth
+    return np.where(np.isfinite(flat), flat, 0.0).reshape(height, width)
 
 
 def fill_sparse_depth(depth: Array, radius_px: int) -> Array:

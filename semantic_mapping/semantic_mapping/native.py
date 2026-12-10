@@ -113,3 +113,33 @@ native_region_summary = os.environ.get("SUPERMAP_NATIVE_REGION_SUMMARY", "1") !=
 
 # N4.1 object geometry ablation, independent of dense graph and annotation.
 object_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT", "1") != "0" else None
+
+# Independent N4.2 ablation. CPU remains portable, CUDA must be explicitly
+# requested; an unavailable CUDA backend is not silently substituted.
+object_depth_backend = os.environ.get("SUPERMAP_OBJECT_DEPTH_BACKEND", "cpu").lower()
+if object_depth_backend not in ("reference", "cpu", "cuda"):
+    raise ValueError("SUPERMAP_OBJECT_DEPTH_BACKEND must be reference, cpu or cuda")
+object_depth_kernels = kernels if object_depth_backend != "reference" else None
+_object_depth_local = threading.local()
+
+
+def new_object_depth_workspace():
+    if object_depth_backend == "reference" or kernels is None:
+        return None
+    if object_depth_backend == "cuda":
+        if (object_depth_kernels is None or not hasattr(object_depth_kernels, "CudaObjectDepthWorkspace")
+                or not object_depth_kernels.cuda_projection_available()):
+            raise RuntimeError("CUDA object depth requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
+        return object_depth_kernels.CudaObjectDepthWorkspace()
+    if object_depth_kernels is not None and hasattr(object_depth_kernels, "CpuObjectDepthWorkspace"):
+        return object_depth_kernels.CpuObjectDepthWorkspace()
+    return None
+
+
+def object_depth_workspace():
+    """Per-thread scratch for helpers outside the owned live node."""
+    key = (object_depth_backend, object_depth_kernels, kernels)
+    if getattr(_object_depth_local, "key", None) != key:
+        _object_depth_local.workspace = new_object_depth_workspace()
+        _object_depth_local.key = key
+    return _object_depth_local.workspace

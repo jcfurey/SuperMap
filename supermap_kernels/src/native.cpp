@@ -21,6 +21,7 @@
 #include "supermap_kernels/persistent_map.hpp"
 #include "supermap_kernels/region_summary.hpp"
 #include "supermap_kernels/object_geometry.hpp"
+#include "supermap_kernels/object_depth.hpp"
 #include "spatial_grid.hpp"
 #include "surface_math.hpp"
 #include "supermap_kernels/pinhole_projection.hpp"
@@ -951,6 +952,65 @@ py::array_t<T> vector_array(std::vector<T>&& values) {
   return py::array_t<T>(static_cast<py::ssize_t>(raw->size()), raw->data(), owner);
 }
 
+py::array decode_object_cloud(py::buffer data,py::ssize_t width,py::ssize_t height,
+    py::ssize_t point_step,py::ssize_t row_step,Indices offsets,Indices types,bool big_endian,bool homogeneous) {
+  const auto info=data.request();
+  if(info.ndim!=1||info.itemsize!=1||(info.size&&info.strides[0]!=1)||
+     width<0||height<0||point_step<0||row_step<0||offsets.ndim()!=1||types.ndim()!=1||
+     offsets.size()!=3||types.size()!=3)throw std::invalid_argument("invalid PointCloud2 byte layout");
+  supermap_kernels::CloudLayout layout{static_cast<std::size_t>(width),static_cast<std::size_t>(height),
+    static_cast<std::size_t>(point_step),static_cast<std::size_t>(row_step),big_endian,{}};
+  for(int i=0;i<3;++i){
+    if(offsets.data()[i]<0||types.data()[i]<1||types.data()[i]>8)
+      throw std::invalid_argument("invalid PointCloud2 xyz field");
+    layout.xyz[i]={static_cast<std::size_t>(offsets.data()[i]),static_cast<int>(types.data()[i])};
+  }
+  std::vector<double> xyz;
+  {py::gil_scoped_release release;
+   xyz=supermap_kernels::decode_object_cloud(static_cast<const std::uint8_t*>(info.ptr),info.size,layout,homogeneous);}
+  const py::ssize_t stride=homogeneous?4:3,n=xyz.size()/stride;
+  return vector_array(std::move(xyz)).reshape({n,stride});
+}
+
+py::array_t<double> raster_object_depth(supermap_kernels::ObjectDepthRasterizer& workspace,
+    Points hx,Points hy,Points z,int width,int height,double focal,double radius_m,
+    int max_px,double gap_m,int grid_px) {
+  if(hx.ndim()!=1||hy.ndim()!=1||z.ndim()!=1||hx.size()!=z.size()||hy.size()!=z.size()||
+     width<=0||height<=0||static_cast<std::int64_t>(width)*height>std::numeric_limits<std::int32_t>::max())
+    throw std::invalid_argument("invalid object depth projection shape");
+  supermap_kernels::ObjectDepthOptions options{width,height,grid_px,max_px,focal,radius_m,gap_m};
+  double placeholder=0.;
+  supermap_kernels::validate_object_depth(hx.data(),hy.data(),z.data(),z.size(),options,&placeholder);
+  auto out=py::array_t<double>(py::module_::import("numpy").attr("zeros")(py::make_tuple(height,width)));
+  auto* output=out.mutable_data();
+  {py::gil_scoped_release release;
+   workspace.rasterize(hx.data(),hy.data(),z.data(),z.size(),options,output);}
+  return out;
+}
+
+py::dict object_depth_timing(const supermap_kernels::ObjectDepthRasterizer& workspace){
+  supermap_kernels::ObjectDepthTiming t;
+  {py::gil_scoped_release release;t=workspace.last_timing();}
+  py::dict result;
+  result["wall_ms"]=t.wall_ms;
+  result["project_ms"]=t.project_ms;
+  result["nearest_ms"]=t.nearest_ms;
+  result["footprint_ms"]=t.footprint_ms;
+  result["filter_ms"]=t.filter_ms;
+  result["upload_ms"]=t.upload_ms;
+  result["kernel_ms"]=t.kernel_ms;
+  result["download_ms"]=t.download_ms;
+  result["scatter_ms"]=t.scatter_ms;
+  result["projected"]=t.projected;
+  result["surviving"]=t.surviving;
+  result["upload_bytes"]=t.upload_bytes;
+  result["download_bytes"]=t.download_bytes;
+  result["scratch_bytes"]=t.scratch_bytes;
+  result["device_capacity_bytes"]=t.device_capacity_bytes;
+  result["pinned_capacity_bytes"]=t.pinned_capacity_bytes;
+  return result;
+}
+
 template<class T,class State>
 py::array_t<T> persistent_view(const std::shared_ptr<State>& state,
                                const T* data,std::vector<py::ssize_t> shape,bool writable=false) {
@@ -1432,6 +1492,18 @@ PYBIND11_MODULE(_native, m) {
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
   m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
         "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");
+  m.def("decode_object_cloud",&decode_object_cloud,py::arg("data"),py::arg("width"),py::arg("height"),
+    py::arg("point_step"),py::arg("row_step"),py::arg("offsets"),py::arg("types"),py::arg("big_endian"),py::arg("homogeneous")=false);
+  py::class_<supermap_kernels::ObjectDepthRasterizer>(m,"ObjectDepthRasterizer")
+    .def("rasterize",&raster_object_depth,py::arg("hx"),py::arg("hy"),py::arg("z"),py::arg("width"),
+      py::arg("height"),py::arg("focal"),py::arg("radius_m"),py::arg("max_px"),py::arg("gap_m"),py::arg("grid_px"))
+    .def_property_readonly("last_timing",&object_depth_timing);
+  py::class_<supermap_kernels::CpuObjectDepthWorkspace,supermap_kernels::ObjectDepthRasterizer>(m,"CpuObjectDepthWorkspace")
+    .def(py::init<>());
+#ifdef SUPERMAP_HAS_CUDA
+  py::class_<supermap_kernels::CudaObjectDepthWorkspace,supermap_kernels::ObjectDepthRasterizer>(m,"CudaObjectDepthWorkspace")
+    .def(py::init<int>(),py::arg("device")=0);
+#endif
   m.def("collect_object_depth",&collect_object_depth,py::arg("depth"),py::arg("mask"),py::arg("origin_u"),
     py::arg("origin_v"),py::arg("mad_factor"),py::arg("min_tolerance"));
   m.def("lift_object_depth",&lift_object_depth);

@@ -115,3 +115,13 @@ try:
     )
 except ImportError:
     pass
+
+try:
+    from supermap_kernels._native import decode_object_cloud, CpuObjectDepthWorkspace  # noqa: F401
+except ImportError:
+    pass
+if CUDA_COMPILED:
+    try:
+        from supermap_kernels._native import CudaObjectDepthWorkspace  # noqa: F401
+    except ImportError:
+        pass
