@@ -22,3 +22,21 @@ from supermap_kernels._native import (  # noqa: F401
     surface_normals,
     within,
 )
+
+# Additive API: bindings built before the mask decoder remain usable.
+try:
+    from supermap_kernels._native import decode_mask_spans  # noqa: F401
+except ImportError:
+    pass
+
+try:
+    from supermap_kernels._native import (  # noqa: F401
+        CUDA_COMPILED,
+        cuda_projection_available,
+        project_pinhole_cpu,
+    )
+except ImportError:
+    CUDA_COMPILED = False
+
+if CUDA_COMPILED:
+    from supermap_kernels._native import CudaProjectionWorkspace  # noqa: F401

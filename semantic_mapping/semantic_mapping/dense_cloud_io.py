@@ -22,6 +22,7 @@ import tempfile
 import numpy as np
 
 from semantic_mapping.dense_cloud import CameraLabels, CloudResult, rigid_transform
+from semantic_mapping.native import kernels
 from semantic_mapping.types import CameraIntrinsics, Detection2D
 from semantic_mapping.ros_msgs import stamp_to_seconds
 
@@ -75,15 +76,10 @@ def mask_runs(mask):
     return mask_runs_array(mask).tolist()
 
 
-def decode_mask_runs(runs, size: int, limits: AnnotationLimits = DEFAULT_LIMITS) -> np.ndarray:
-    """Flat bool mask from ``(k, 2)`` or flattened ``[start, length, ...]`` spans.
-
-    Vectorised; rejects floats, booleans, negative/zero lengths and spans that
-    leave the image. Overlapping spans are tolerated (they union).
-    """
+def _validated_run_array(runs, limits):
     runs = np.asarray(runs)
     if runs.size == 0:
-        return np.zeros(size, dtype=bool)
+        return np.empty((0, 2), dtype=np.int64)
     if runs.dtype.kind not in "iu" or runs.dtype == np.bool_:
         raise ValueError("mask_runs must contain integer [start, positive length] spans")
     runs = runs.reshape(-1, 2) if runs.ndim == 1 and runs.size % 2 == 0 else runs
@@ -91,14 +87,43 @@ def decode_mask_runs(runs, size: int, limits: AnnotationLimits = DEFAULT_LIMITS)
         raise ValueError("mask_runs must be [start, length] pairs")
     if len(runs) > limits.max_runs_per_detection:
         raise ValueError(f"mask has more than max_runs_per_detection={limits.max_runs_per_detection} spans")
-    runs = runs.astype(np.int64)
+    return runs.astype(np.int64, copy=False)
+
+
+def _decode_mask_reference(runs, size):
+    if len(runs) == 0:
+        return np.zeros(size, dtype=bool)
     start, length = runs[:, 0], runs[:, 1]
-    if (start < 0).any() or (length <= 0).any() or (start+length > size).any():
+    if (start < 0).any() or (start > size).any() or (length <= 0).any() or (length > size-start).any():
         raise ValueError("mask_runs must contain valid integer [start, positive length] spans")
     delta = np.zeros(size+1, dtype=np.int32)
     np.add.at(delta, start, 1)
     np.add.at(delta, start+length, -1)
     return np.cumsum(delta[:-1]) > 0
+
+
+def decode_mask_runs(runs, size: int, limits: AnnotationLimits = DEFAULT_LIMITS) -> np.ndarray:
+    """Flat bool mask from signed-safe integer pairs; overlapping spans union.
+
+    The optional native decoder fills the union of spans directly, avoiding
+    image-sized delta and prefix-sum temporaries. The NumPy path remains
+    the reference and works with previously built kernel modules.
+    """
+    runs = _validated_run_array(runs, limits)
+    if kernels is not None and hasattr(kernels, "decode_mask_spans"):
+        return kernels.decode_mask_spans(runs, size)[0]
+    return _decode_mask_reference(runs, size)
+
+
+def _decode_mask_and_box(runs, width, height, limits):
+    """Decode the image and its tight half-open xyxy bounds without rescanning."""
+    runs = _validated_run_array(runs, limits)
+    size = width*height
+    if kernels is not None and hasattr(kernels, "decode_mask_spans"):
+        mask, bounds = kernels.decode_mask_spans(runs, size, width)
+        return mask.reshape(height, width), np.asarray(bounds, dtype=float)
+    mask = _decode_mask_reference(runs, size).reshape(height, width)
+    return mask, _mask_box(mask)
 
 
 def _mask_box(mask):
@@ -337,8 +362,8 @@ def camera_labels_from_msg(msg, *, intrinsics=None, T_world_from_camera=None, al
             else np.asarray(item.mask_runs, dtype=np.int64)
         if runs.size % 2:
             raise ValueError("mask_runs must hold [start, length] pairs")
-        mask = decode_mask_runs(runs.astype(np.int64), size, limits).reshape(intrinsics.height, intrinsics.width)
-        detections.append(Detection2D(_mask_box(mask), label, float(item.score), mask=mask))
+        mask, bounds = _decode_mask_and_box(runs, intrinsics.width, intrinsics.height, limits)
+        detections.append(Detection2D(bounds, label, float(item.score), mask=mask))
     camera.detections = detections
     camera.validate(allow_yoloe=allow_yoloe)
     return camera

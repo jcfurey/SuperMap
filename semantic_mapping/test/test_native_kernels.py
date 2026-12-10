@@ -285,3 +285,102 @@ def test_rasterization_and_occlusion_are_bit_identical(monkeypatch):
                     np.testing.assert_array_equal(compiled, reference)
     with pytest.raises(IndexError):
         K.depth_image(np.array([5]), np.array([0]), np.array([1.0]), 5, 5)
+
+
+@pytest.mark.parametrize("order", ["original", "shuffled", "overlapping", "empty"])
+def test_native_mask_span_decode_and_bounds_match_reference(order):
+    from semantic_mapping.dense_cloud_io import (
+        DEFAULT_LIMITS, _decode_mask_and_box, _decode_mask_reference, _mask_box,
+        mask_runs_array,
+    )
+    rng = np.random.default_rng(123)
+    mask = rng.random((43, 53)) > .75
+    runs = mask_runs_array(mask)
+    if order == "shuffled":
+        rng.shuffle(runs)
+    elif order == "overlapping":
+        runs = np.vstack([runs, [[0, 60], [50, 18], [52, 1], [100, 1]]])
+    elif order == "empty":
+        runs = np.empty((0, 2), dtype=np.int64)
+    expected = _decode_mask_reference(runs, mask.size).reshape(mask.shape)
+    actual, bounds = K.decode_mask_spans(runs, mask.size, mask.shape[1])
+    np.testing.assert_array_equal(actual.reshape(mask.shape), expected)
+    np.testing.assert_array_equal(bounds, _mask_box(expected))
+    actual_mask, actual_box = _decode_mask_and_box(runs, mask.shape[1], mask.shape[0], DEFAULT_LIMITS)
+    np.testing.assert_array_equal(actual_mask, expected)
+    np.testing.assert_array_equal(actual_box, bounds)
+
+
+def test_native_mask_spans_validate_overflow_and_shape():
+    for runs in (np.array([[1, np.iinfo(np.int64).max]], dtype=np.int64),
+                 np.array([[0, 0]], dtype=np.int64), np.array([[-1, 2]], dtype=np.int64),
+                 np.array([[0., 2.]]), np.array([0, 2], dtype=np.int64)):
+        with pytest.raises(ValueError):
+            K.decode_mask_spans(runs, 20, 5)
+    with pytest.raises(ValueError):
+        K.decode_mask_spans(np.empty((0,2), dtype=np.int64), 20, 7)
+
+
+def _projection_reference(points, poses, intrinsics, sizes):
+    u = np.full((len(poses), len(points)), -1, dtype=np.int32)
+    v = u.copy()
+    depth = np.zeros(u.shape)
+    for i, (pose, (fx, fy, cx, cy), (w, h)) in enumerate(zip(poses, intrinsics, sizes)):
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            cam = (points - pose[:3, 3]) @ pose[:3, :3]
+            z = cam[:, 2]
+            x, y = np.round(fx * cam[:, 0] / z + cx), np.round(fy * cam[:, 1] / z + cy)
+        valid = (z > 1e-6) & np.isfinite(z) & (x >= 0) & (x < w) & (y >= 0) & (y < h)
+        u[i, valid], v[i, valid], depth[i, valid] = x[valid], y[valid], z[valid]
+    return u, v, depth
+
+
+@pytest.fixture(params=["cpu", "cuda"])
+def projector(request):
+    if not hasattr(K, "project_pinhole_cpu"):
+        pytest.skip("older native kernel build")
+    if request.param == "cpu":
+        return K.project_pinhole_cpu
+    if not K.CUDA_COMPILED or not K.cuda_projection_available():
+        pytest.skip("CUDA projection unavailable")
+    workspace = K.CudaProjectionWorkspace()
+    return workspace.project
+
+
+def test_batched_projection_matches_reference_and_reuses_buffers(projector):
+    rng = np.random.default_rng(72)
+    poses = np.repeat(np.eye(4)[None], 4, axis=0)
+    angle = .31
+    poses[1, :3, :3] = [[np.cos(angle), 0, np.sin(angle)], [0, 1, 0],
+                        [-np.sin(angle), 0, np.cos(angle)]]
+    poses[1:, :3, 3] = rng.normal(size=(3, 3))
+    intrinsics = np.array([[1, 1, 2, 2], [500, 600, 480, 320], [650, 600, 400, 300], [1, 1, 2, 2]], float)
+    sizes = np.array([[5, 5], [960, 640], [800, 600], [5, 5]], np.int32)
+    special = np.array([[.5, 1.5, 1], [-2.5, -2.5, 1], [2.5, 2.5, 1], [0, 0, 1e-6],
+                        [0, 0, np.nextafter(1e-6, np.inf)], [0, 0, -1], [np.nan, 0, 1],
+                        [0, np.inf, 1], [0, 0, -np.inf], [1e308, 1e308, 1]])
+    points = np.concatenate([special, rng.normal(size=(4096, 3)) * [5, 5, 10]])
+    # Grow, shrink and repeat the same instance; camera and point order stay fixed.
+    for n, c in [(10, 1), (len(points), 4), (37, 2), (0, 4), (10, 0), (len(points), 4)]:
+        args = points[:n], poses[:c], intrinsics[:c], sizes[:c]
+        expected, actual = _projection_reference(*args), projector(*args)
+        np.testing.assert_array_equal(actual[0], expected[0])
+        np.testing.assert_array_equal(actual[1], expected[1])
+        np.testing.assert_allclose(actual[2], expected[2], atol=1e-12, rtol=1e-12)
+        assert actual[0].dtype == actual[1].dtype == np.int32
+        assert actual[2].dtype == np.float64
+
+
+def test_batched_projection_rejects_invalid_inputs(projector):
+    points, poses = np.ones((4, 3)), np.eye(4)[None]
+    intrinsics, sizes = np.array([[1., 1., 2., 2.]]), np.array([[5, 5]], np.int32)
+    malformed = poses.copy()
+    malformed[0, 0, 0] = 2
+    nonhomogeneous = poses.copy()
+    nonhomogeneous[0, 3, 0] = 1
+    for args in [(points[:, :2], poses, intrinsics, sizes), (points, malformed, intrinsics, sizes),
+                 (points, nonhomogeneous, intrinsics, sizes), (points, poses, intrinsics * 0, sizes),
+                 (points, poses, intrinsics, sizes * 0), (points, poses, intrinsics, sizes.astype(float))]:
+        with pytest.raises(ValueError):
+            projector(*args)
+    np.testing.assert_array_equal(projector(points, poses, intrinsics, sizes)[0], np.full((1, 4), 3))

@@ -480,8 +480,14 @@ python examples/benchmark.py --data_dir <sequence> --detector yoloe --json runti
 (pybind11, OpenMP when available): the dense-cloud surface graph (normals and
 edges from one neighbour search, connected components, incremental updates),
 the image kernels (occlusion-aware LiDAR rasterization, the footprint z-buffer
-of dense camera labelling, sparse-depth filling), and the local ground-plane
-fit run for every detection. colcon builds it with the workspace; offline,
+of dense camera labelling, sparse-depth filling), the local ground-plane
+fit run for every detection, and foreground mask span decoding with tight
+image-space bounds. The mask decoder is a separate Python-independent C++
+library target (`supermap_kernels::supermap_kernel_core` when installed with
+ament), shared by the Python bindings and future native callers. It validates
+all spans before modifying the output, unions overlapping and unordered
+spans, and fills the final boolean image directly instead of allocating
+image-sized delta/prefix-sum buffers. colcon builds it with the workspace; offline,
 `pip install ./supermap_kernels` (from the repository root). Without it
 everything runs on the NumPy/SciPy code, which stays the reference: the tests
 compare every kernel with it, and CI runs the suite on both. The image kernels
@@ -494,6 +500,33 @@ thread team would cost more than it saves and compete with NumPy's BLAS threads.
 `SUPERMAP_NATIVE_KERNELS=0` or the dense node's `native_kernels: false` selects
 the fallback, and the dense result reports the backend in
 `stats["segmentation_backend"]`.
+
+**Optional batched projection prototype.** The core library also exports
+`project_pinhole_cpu`; the Python binding accepts `(N, 3)` world coordinates,
+`(C, 4, 4)` world-from-camera poses, `(C, 4)` `[fx, fy, cx, cy]` intrinsics,
+and `(C, 2)` int32 `[width, height]` image sizes. It returns `(C, N)` arrays
+of int32 `u, v` and float64 depth; invalid pixels are `-1` with depth zero.
+Pixel rounding is nearest-even. Camera calibration must be rectified and
+rigid. This API is separate from the production mapper for now.
+
+The optional build adds `supermap_kernels::supermap_cuda_projection` and
+`supermap_kernels.CudaProjectionWorkspace(device=0)`. Its `project` method
+has the same signature and owns reusable device buffers and a stream;
+`last_timing` reports upload, kernel and download event milliseconds.
+Check `CUDA_COMPILED` and `cuda_projection_available()` before creating a
+workspace. No implicit GPU selection or fallback occurs in this probe.
+
+```bash
+# From a ROS workspace containing this package; CPU-only remains the default.
+colcon build --packages-select supermap_kernels --cmake-args -DSUPERMAP_ENABLE_CUDA=OFF
+# Explicitly require a working CUDA toolkit and host compiler.
+colcon build --packages-select supermap_kernels --cmake-args -DSUPERMAP_ENABLE_CUDA=ON
+```
+
+`AUTO` searches for a CUDA compiler/toolkit and otherwise builds the CPU
+path. For a particular GPU/host toolchain, specify
+`CMAKE_CUDA_ARCHITECTURES` and `CMAKE_CUDA_HOST_COMPILER` when configuring
+CUDA for the first time. Standard installed/pip CPU builds need no CUDA.
 
 On a 4-core Xeon, with the kernels and without:
 

@@ -14,6 +14,11 @@
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include "supermap_kernels/mask_runs.hpp"
+#include "supermap_kernels/pinhole_projection.hpp"
+#ifdef SUPERMAP_HAS_CUDA
+#include "supermap_kernels/cuda_projection.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1007,10 +1012,102 @@ py::array_t<double> splat_depth_buffer(Indices us, Indices vs, Points z_in, doub
   return buffer;
 }
 
+py::tuple decode_mask_spans(const py::array& input, py::ssize_t size, py::ssize_t width) {
+  if (!input.dtype().is(py::dtype::of<std::int64_t>()) || input.ndim() != 2 ||
+      input.shape(1) != 2 || size < 0 || width < 0 || (width && size % width != 0)) {
+    throw std::invalid_argument("expected int64 [start, length] pairs and valid mask layout");
+  }
+  Indices runs(input);
+  py::array_t<bool> mask(size);
+  const auto* data = runs.data();
+  const auto count = static_cast<std::size_t>(runs.shape(0));
+  auto* output = mask.mutable_data();
+  supermap_kernels::MaskBounds bounds;
+  {
+    py::gil_scoped_release release;
+    bounds = supermap_kernels::decode_mask_runs(data, count,
+        static_cast<std::size_t>(size), static_cast<std::size_t>(width), output);
+  }
+  return py::make_tuple(mask, py::make_tuple(bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max));
+}
+
+template<class Project>
+py::tuple project_pinhole_batch(Points xyz, Points poses, Points intrinsics, const py::array& image_sizes, Project project) {
+  if (xyz.ndim() != 2 || xyz.shape(1) != 3 || poses.ndim() != 3 ||
+      poses.shape(1) != 4 || poses.shape(2) != 4 || intrinsics.ndim() != 2 ||
+      intrinsics.shape(1) != 4 || intrinsics.shape(0) != poses.shape(0) ||
+      image_sizes.ndim() != 2 || image_sizes.shape(0) != poses.shape(0) || image_sizes.shape(1) != 2 ||
+      !image_sizes.dtype().is(py::dtype::of<std::int32_t>()) || poses.shape(0) > 32) {
+    throw std::invalid_argument("expected Nx3 points, Cx4x4 poses, Cx4 intrinsics and Cx2 int32 image sizes (C<=32)");
+  }
+  const py::ssize_t n = xyz.shape(0), c = poses.shape(0);
+  if (c && n > std::numeric_limits<py::ssize_t>::max()/c/static_cast<py::ssize_t>(sizeof(double))) {
+    throw std::invalid_argument("projection output size overflow");
+  }
+  Labels sizes(image_sizes);
+  const auto* transforms = poses.data();
+  const auto* calibration = intrinsics.data();
+  const auto* resolutions = sizes.data();
+  std::vector<supermap_kernels::PinholeCamera> cameras(static_cast<std::size_t>(c));
+  for (py::ssize_t i = 0; i < c; ++i) {
+    auto& camera = cameras[i];
+    const auto* t = transforms+16*i;
+    for (int j = 0; j < 4; ++j) {
+      if (t[12+j] != (j==3 ? 1. : 0.)) throw std::invalid_argument("invalid homogeneous camera pose");
+    }
+    for (int row = 0; row < 3; ++row) {
+      for (int col = 0; col < 3; ++col) camera.rotation[3*row+col] = t[4*row+col];
+      camera.translation[row] = t[4*row+3];
+    }
+    camera.fx = calibration[4*i]; camera.fy = calibration[4*i+1];
+    camera.cx = calibration[4*i+2]; camera.cy = calibration[4*i+3];
+    camera.width = resolutions[2*i]; camera.height = resolutions[2*i+1];
+  }
+  std::vector<py::ssize_t> shape{c,n};
+  py::array_t<std::int32_t> u(shape), v(shape);
+  py::array_t<double> depth(shape);
+  const auto* points = xyz.data();
+  auto* us = u.mutable_data(); auto* vs = v.mutable_data(); auto* depths = depth.mutable_data();
+  {
+    py::gil_scoped_release release;
+    project(points, static_cast<std::size_t>(n), cameras.data(), static_cast<std::size_t>(c), us, vs, depths);
+  }
+  return py::make_tuple(u,v,depth);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_native, m) {
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
+  m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
+        "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");
+  m.def("project_pinhole_cpu", [](Points xyz, Points poses, Points intrinsics, const py::array& image_sizes) {
+    return project_pinhole_batch(xyz, poses, intrinsics, image_sizes, supermap_kernels::project_pinhole_cpu);
+  }, py::arg("points"), py::arg("world_from_camera"), py::arg("intrinsics"), py::arg("image_sizes"),
+  "Batched pinhole projection: (u,v,depth) in camera-major point order, invalid pixels -1.");
+#ifdef SUPERMAP_HAS_CUDA
+  m.def("cuda_projection_available", &supermap_kernels::cuda_projection_available);
+  py::class_<supermap_kernels::CudaProjectionWorkspace>(m, "CudaProjectionWorkspace")
+      .def(py::init<int>(), py::arg("device") = 0)
+      .def("project", [](supermap_kernels::CudaProjectionWorkspace& workspace, Points xyz, Points poses,
+                          Points intrinsics, const py::array& image_sizes) {
+        return project_pinhole_batch(xyz, poses, intrinsics, image_sizes,
+            [&workspace](const double* points, std::size_t n, const supermap_kernels::PinholeCamera* cams,
+                         std::size_t c, std::int32_t* u, std::int32_t* v, double* depth) {
+              workspace.project(points, n, cams, c, u, v, depth);
+            });
+      })
+      .def_property_readonly("last_timing", [](const supermap_kernels::CudaProjectionWorkspace& workspace) {
+        const auto t = workspace.last_timing();
+        py::dict result;
+        result["upload_ms"] = t.upload_ms; result["kernel_ms"] = t.kernel_ms; result["download_ms"] = t.download_ms;
+        return result;
+      });
+  m.attr("CUDA_COMPILED") = true;
+#else
+  m.def("cuda_projection_available", []() { return false; });
+  m.attr("CUDA_COMPILED") = false;
+#endif
   m.def("surface_normals", &surface_normals, py::arg("points"), py::arg("index"), py::arg("radius"),
         py::arg("max_neighbors"), py::arg("workers") = -1,
         "PCA normals and planarity flags of points[index] (semantic_mapping.dense_cloud._surface_normals).");

@@ -5,7 +5,8 @@
   <version>0.1.0</version>
   <description>
     Compiled (C++/pybind11) kernels for semantic_mapping: dense-cloud surface
-    normals, surface-graph edges and components, and depth-buffer splatting.
+    normals, surface-graph edges and components, depth-buffer splatting,
+    a reusable native mask-span decoder, and optional CUDA batched projection.
     The NumPy/SciPy implementations in semantic_mapping remain the reference
     and the fallback when this module is not installed.
   </description>
