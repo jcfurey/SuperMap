@@ -515,8 +515,9 @@ optional CUDA target uses the shared sparse grid sort and device-side group
 lookup, deterministic nearest lists, FP64 Jacobi normals and compact ordered
 edges. The CPU/device arithmetic shares implementation. Select
 `SUPERMAP_SURFACE_BACKEND=cuda` for full snapshots with up to 32 neighbors;
-partial graphs, persistent scan mode and wider queries retain the
-CPU path. The CPU backend remains the portable default. The public workspace
+wider snapshot queries retain the CPU path. Persistent scan geometry
+has its own independent backend selection below. The CPU backend
+remains the portable default. The public workspace
 accepts world voxel representatives and graph parameters; `.last_timing`
 reports host/device phases, explicit transfers and tracked device capacity.
 
@@ -538,8 +539,23 @@ into a new native commit after the existing pose/collision policy.
 Set `SUPERMAP_NATIVE_PERSISTENT_STATE=0` to restore the prior compiled
 graph with Python-orchestrated map transitions, or
 `SUPERMAP_NATIVE_PERSISTENT=0` to restore the earlier graph/metadata
-orchestration. This is CPU geometry, independent of CUDA snapshot
-and camera annotation selection.
+orchestration. Native CPU remains the portable default.
+`SUPERMAP_PERSISTENT_GEOMETRY=cuda` selects an independent, per-map
+CUDA workspace for the normal/edge halos and dirty nearest lists,
+normals and compact fresh edges. `cuda-neighbors` keeps CPU halo
+discovery while accelerating dirty geometry; wider-than-32 neighbor
+queries retain the CPU path. The CPU continues to own the authoritative
+map, edge remap, split/merge topology and stable IDs. Compact row runs
+and in-place nearest-list filtering are enabled by default
+(`SUPERMAP_PERSISTENT_EDGE_RUNS=0` ablates both).
+
+Persistent camera batches that do not request full per-camera arrays
+vote only on observed voxel IDs (`SUPERMAP_SPARSE_DENSE_EVIDENCE=0`
+restores the legacy full-map scratch path). Region publication uses one
+native bounds/count/label-histogram reduction for typed and JSON output
+(`SUPERMAP_NATIVE_REGION_SUMMARY=0` restores NumPy). CPU/CUDA geometry,
+live snapshot geometry, annotation and these output controls are
+independent.
 
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now

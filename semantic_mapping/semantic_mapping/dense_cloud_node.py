@@ -50,7 +50,7 @@ from semantic_mapping.pose_graph import (
 from semantic_mapping.dense_cloud_io import (
     ANNOTATION_FIELDS, AnnotationLimits, annotate_pointcloud_message, camera_labels_from_dict,
     camera_labels_from_msg, check_rectified_camera_info, dumps_json, full_pointcloud_xyz,
-    region_array_msg, result_metadata, voxel_map_message, _transform_msg_to_se3,
+    region_array_msg, region_statistics, result_metadata, voxel_map_message, _transform_msg_to_se3,
 )
 from semantic_mapping.platform_mask import exclude_platform
 from semantic_mapping.ros_msgs import camera_info_to_intrinsics, stamp_to_seconds, transform_to_se3
@@ -163,6 +163,8 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         self._last_publish = -math.inf
         self._last_annotation_model = None
         self._last_processing_seconds = 0.0
+        self._dense_phase_ms = {}
+        self._publication_phase_ms = {}
         self._diag_previous = ({}, time.monotonic())
         self.tf_buffer = None
         self.tf_listener = None
@@ -533,11 +535,17 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                     raise ValueError("label vocabulary full")
                 self._apply_pose_corrections()
                 capture_id = self._capture_registry.register(*capture) if capture is not None else -1
+                geometry_start=time.perf_counter()
                 self.pipeline.update(full_pointcloud_xyz(message),stamp,transform,return_result=False,
                                      capture_id=capture_id)
                 self._capture_registry.commit({}, self.pipeline.used_captures())
-                annotate_cameras(self.pipeline,cameras,preserve_previous=True)
+                annotation_start=time.perf_counter()
+                annotate_cameras(self.pipeline,cameras,preserve_previous=True,return_evidence=False)
+                result_start=time.perf_counter()
                 result=self.pipeline.result()
+                self._dense_phase_ms={"geometry_ms":(annotation_start-geometry_start)*1000,
+                                      "annotation_ms":(result_start-annotation_start)*1000,
+                                      "result_ms":(time.perf_counter()-result_start)*1000}
             except CaptureNotPlaced as exc:
                 self._stats.add("clouds_waiting_for_pose_graph")
                 self.get_logger().warning(str(exc), throttle_duration_sec=_THROTTLE)
@@ -855,19 +863,26 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             self._dirty = self._cloud_dirty = False
             last_cloud = self._latest_cloud
         self._last_publish = time.monotonic()
+        publish_start=time.perf_counter()
+        region_ms=0.
         try:
             if cloud_dirty:
                 self._publish_cloud(result, last_cloud)
             header = Header(stamp=last_cloud.header.stamp, frame_id=self.world_frame)
             if bool(self._param("publish_voxel_map")) and self.map_pub is not None:
                 self.map_pub.publish(voxel_map_message(result, header,colorize=bool(self._param("colorize_voxel_map"))))
+            region_start=time.perf_counter()
+            region_stats = region_statistics(result) if self.regions_pub is not None or self.regions_json_pub is not None else None
+            region_ms=(time.perf_counter()-region_start)*1000
             if self.regions_pub is not None:
-                self.regions_pub.publish(region_array_msg(result, header))
+                self.regions_pub.publish(region_array_msg(result, header, region_stats=region_stats))
             if self.regions_json_pub is not None:
-                metadata = result_metadata(result)
+                metadata = result_metadata(result, region_stats=region_stats)
                 metadata.update(world_frame=self.world_frame, input_frame=last_cloud.header.frame_id,
                                 counters=self._stats.snapshot(), last_annotation_model=self._last_annotation_model)
                 self.regions_json_pub.publish(String(data=dumps_json(metadata)))
+            self._publication_phase_ms={"map_publication_ms":(time.perf_counter()-publish_start)*1000,
+                                        "region_summary_ms":region_ms}
         except Exception as exc:  # noqa: BLE001
             self.get_logger().error(f"Publishing the map failed ({type(exc).__name__}): {exc}",
                                     throttle_duration_sec=_THROTTLE)
@@ -899,6 +914,15 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         stat.add("map_voxels", str(len(self.pipeline.points) if self.pipeline is not None else 0))
         for key in sorted(counters):
             stat.add(key, f"{counters[key]:g}")
+        # Wall timing is diagnostic only, not part of deterministic map state
+        # counters or serialized semantic/region metadata.
+        for key,value in (self._dense_phase_ms | self._publication_phase_ms).items():
+            stat.add(key,f"{value:.3f}")
+        surface = self.pipeline._surface if self.pipeline is not None else None
+        if surface is not None and surface.timing is not None:
+            for key in ("used_gpu","gpu_device_capacity_bytes","gpu_pinned_capacity_bytes"):
+                if key in surface.timing:
+                    stat.add(key,str(surface.timing[key]))
         return stat
 
 

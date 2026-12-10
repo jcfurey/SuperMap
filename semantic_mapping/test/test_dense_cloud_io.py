@@ -437,3 +437,43 @@ def test_packed_camera_mask_limits_preserve_detection_positions():
     assert packed_camera_masks(camera,.5,max_bytes=1) is None
     camera.detections=detections*33
     assert packed_camera_masks(camera,.5) is None
+
+
+def test_native_region_summary_matches_reference(monkeypatch):
+    from semantic_mapping import native
+    from semantic_mapping.dense_cloud_io import region_statistics
+    from types import SimpleNamespace
+    rng = np.random.default_rng(51)
+    for n in (0, 1, 10000):
+        result = SimpleNamespace(map_points_world=rng.normal(size=(n,3)),
+            map_region_ids=rng.choice(np.array([-1,3,10,2000000000],np.int32),n),
+            map_semantic_ids=rng.integers(0,20,n,dtype=np.int32))
+        monkeypatch.setattr(native,"native_region_summary",False)
+        reference=region_statistics(result)
+        monkeypatch.setattr(native,"native_region_summary",True)
+        actual=region_statistics(result)
+        for key in reference:
+            np.testing.assert_array_equal(actual[key],reference[key],err_msg=key)
+
+
+def test_native_region_summary_typed_and_json_output_parity(monkeypatch):
+    from semantic_mapping import native
+    from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline
+    from semantic_mapping.dense_cloud_io import region_array_msg, result_metadata, region_statistics
+    from rclpy.serialization import serialize_message
+    from std_msgs.msg import Header
+    rng = np.random.default_rng(54)
+    p = DenseCloudPipeline(DenseCloudConfig(input_mode="scan", voxel_size=.1,
+                                           min_region_voxels=1))
+    p.update(np.vstack([rng.uniform(.1,1.,(1000,3)),
+                        rng.uniform(.1,1.,(1000,3))+[4.,0.,0.]]),1.)
+    p.labels.update({1:"road",2:"tree"})
+    p.semantic[:] = rng.integers(0,3,len(p.cells),dtype=np.int32)
+    result = p.result()
+    header = Header(frame_id="map")
+    def pack(enabled):
+        monkeypatch.setattr(native,"native_region_summary",enabled)
+        stats = region_statistics(result)
+        msg = region_array_msg(result,header,region_stats=stats)
+        return serialize_message(msg),result_metadata(result,region_stats=stats)
+    assert pack(False)==pack(True)

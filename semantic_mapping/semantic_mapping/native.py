@@ -57,8 +57,8 @@ voxel_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_VOXEL", "1") != "0" e
 
 surface_grid_reuse = os.environ.get("SUPERMAP_SURFACE_GRID_REUSE", "1") != "0"
 
-# Full snapshot CUDA surface graph is explicit; partial/persistent graph
-# updates retain the CPU path until their own device ownership is implemented.
+# Full-snapshot CUDA surface graph is independently selectable from the
+# persistent CUDA workspace configured below.
 surface_backend = os.environ.get("SUPERMAP_SURFACE_BACKEND", "cpu").lower()
 if surface_backend not in ("cpu", "cuda"):
     raise ValueError("SUPERMAP_SURFACE_BACKEND must be cpu or cuda")
@@ -80,3 +80,33 @@ persistent_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_PERSISTENT", "1"
 # Retained grid/component state and fused map transaction can be ablated
 # independently from the N3.1 native graph and metadata primitives.
 persistent_state = os.environ.get("SUPERMAP_NATIVE_PERSISTENT_STATE", "1") != "0"
+
+# Persistent CUDA acceleration is independently opt-in. CPU retains exact
+# topology/reconciliation and the portable reference path.
+persistent_geometry = os.environ.get("SUPERMAP_PERSISTENT_GEOMETRY", "cpu").lower()
+if persistent_geometry not in ("cpu", "cuda", "cuda-neighbors"):
+    raise ValueError("SUPERMAP_PERSISTENT_GEOMETRY must be cpu, cuda or cuda-neighbors")
+persistent_edge_runs = os.environ.get("SUPERMAP_PERSISTENT_EDGE_RUNS", "1") != "0"
+_persistent_local = threading.local()
+
+
+def new_cuda_persistent_workspace():
+    if persistent_geometry == "cpu" or persistent_kernels is None:
+        return None
+    if (not hasattr(persistent_kernels, "CudaPersistentWorkspace")
+            or not persistent_kernels.cuda_projection_available()):
+        raise RuntimeError("CUDA persistent geometry requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
+    return persistent_kernels.CudaPersistentWorkspace(gpu_halo=persistent_geometry=="cuda")
+
+
+def cuda_persistent_workspace():
+    """Thread-local helper for standalone graph calls (not map ownership)."""
+    if persistent_geometry == "cpu" or persistent_kernels is None:
+        return None
+    if not hasattr(_persistent_local, "workspace"):
+        _persistent_local.workspace = new_cuda_persistent_workspace()
+    return _persistent_local.workspace
+
+
+sparse_dense_evidence = os.environ.get("SUPERMAP_SPARSE_DENSE_EVIDENCE", "1") != "0"
+native_region_summary = os.environ.get("SUPERMAP_NATIVE_REGION_SUMMARY", "1") != "0"

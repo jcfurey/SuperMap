@@ -91,3 +91,18 @@ try:
     )
 except ImportError:
     pass
+
+try:
+    from supermap_kernels._native import PERSISTENT_GEOMETRY_ACCELERATOR  # noqa: F401
+except ImportError:
+    PERSISTENT_GEOMETRY_ACCELERATOR = False
+if CUDA_COMPILED:
+    try:
+        from supermap_kernels._native import CudaPersistentWorkspace  # noqa: F401
+    except ImportError:
+        pass
+
+try:
+    from supermap_kernels._native import summarize_regions  # noqa: F401
+except ImportError:
+    pass

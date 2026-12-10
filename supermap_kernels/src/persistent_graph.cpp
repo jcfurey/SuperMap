@@ -93,10 +93,10 @@ void mark_halo(const Grid& current,const std::vector<double>& seeds,double grid_
 
 // All query rows remain in original point index order. Spatial groups
 // determine work scheduling only; nearest lists use (d^2,index) ties.
-struct FreshEdges {std::vector<std::int32_t> rows,cols;};
+using FreshEdges=FreshSurfaceEdges;
 FreshEdges recalculate(PersistentSurfaceSnapshot& out,const Grid& grid,
                        const std::vector<Byte>& normal_dirty,const std::vector<Byte>& edge_dirty,
-                       PersistentGraphTiming& timing){
+                       PersistentGraphTiming& timing,bool compact){
   const auto n=out.size();const auto& opts=out.options;
   const auto k=std::min(n,static_cast<std::size_t>(opts.max_neighbors));
   std::vector<std::int32_t> slot(n,-1),queries,normal_index,edge_index;
@@ -143,23 +143,31 @@ FreshEdges recalculate(PersistentSurfaceSnapshot& out,const Grid& grid,
     detail::normal_from(out.points.data(),normals_count[q],[&](std::size_t j){return static_cast<std::int64_t>(list[j]);},out.normals.data()+3*a,out.reliable.get()+a);
   }
   timing.normals_ms=ms(Clock::now()-normal_start);const auto edge_start=Clock::now();
-  std::vector<std::int32_t> kept(edge_index.size()*k);std::vector<std::size_t> offsets(edge_index.size()+1,0);
+  std::vector<std::int32_t> kept(compact?0:edge_index.size()*k);std::vector<std::size_t> offsets(edge_index.size()+1,0);
 #pragma omp parallel for num_threads(threads) schedule(dynamic,256)
   for(std::int64_t i=0;i<static_cast<std::int64_t>(edge_index.size());++i){
-    const auto a=edge_index[i],q=slot[a];const auto* list=lists.data()+static_cast<std::size_t>(q)*k;std::size_t count=0;
+    const auto a=edge_index[i],q=slot[a];auto* list=lists.data()+static_cast<std::size_t>(q)*k;
+    auto* target=compact?list:kept.data()+static_cast<std::size_t>(i)*k;
+    std::size_t count=0;
     for(std::uint32_t j=0;j<edges_count[q];++j){const auto b=list[j];
-      if(b!=a&&detail::keep_edge(out.points.data(),out.normals.data(),out.reliable.get(),a,b,opts.cosine,opts.plane_tolerance))kept[static_cast<std::size_t>(i)*k+count++]=b;}
+      if(b!=a&&detail::keep_edge(out.points.data(),out.normals.data(),out.reliable.get(),a,b,opts.cosine,opts.plane_tolerance))target[count++]=b;}
     offsets[i+1]=count;
   }
   std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());FreshEdges fresh;fresh.rows.resize(offsets.back());fresh.cols.resize(offsets.back());
 #pragma omp parallel for num_threads(threads) schedule(static)
   for(std::int64_t i=0;i<static_cast<std::int64_t>(edge_index.size());++i)for(auto j=offsets[i];j<offsets[i+1];++j){
-    fresh.rows[j]=edge_index[i];fresh.cols[j]=kept[static_cast<std::size_t>(i)*k+j-offsets[i]];}
+    fresh.rows[j]=edge_index[i];
+    const auto* target=compact?lists.data()+static_cast<std::size_t>(slot[edge_index[i]])*k:kept.data()+static_cast<std::size_t>(i)*k;
+    fresh.cols[j]=target[j-offsets[i]];}
+  if(compact){
+    fresh.runs.reserve(edge_index.size()+1);fresh.runs.push_back(0);
+    for(std::size_t i=0;i<edge_index.size();++i)if(offsets[i+1]>offsets[i])fresh.runs.push_back(offsets[i+1]);
+  }
   timing.edges_ms=ms(Clock::now()-edge_start);
   timing.scratch_bytes_peak=std::max(timing.scratch_bytes_peak,
     (slot.capacity()+queries.capacity()+normal_index.capacity()+edge_index.capacity()+lists.capacity()+
      kept.capacity()+fresh.rows.capacity()+fresh.cols.capacity())*sizeof(std::int32_t)+
-    (normals_count.capacity()+edges_count.capacity())*sizeof(std::uint32_t)+offsets.capacity()*sizeof(std::size_t));
+    (normals_count.capacity()+edges_count.capacity())*sizeof(std::uint32_t)+(offsets.capacity()+fresh.runs.capacity())*sizeof(std::size_t));
   return fresh;
 }
 
@@ -183,6 +191,52 @@ void remap_edges(PersistentSurfaceSnapshot& out,const PersistentSurfaceSnapshot&
       const auto a=mapping[old.rows[i]],d=mapping[old.cols[i]];if(a>=0&&d>=0&&!dirty[a]){out.rows[o]=a;out.cols[o++]=d;}}}
   std::copy(fresh.rows.begin(),fresh.rows.end(),out.rows.begin()+offsets.back());
   std::copy(fresh.cols.begin(),fresh.cols.end(),out.cols.begin()+offsets.back());
+}
+
+// Preserve exact row order. Unchanged retained rows have no vanished
+// endpoints (a removed/moved neighbor would seed their edge halo). Check
+// this invariant while copying columns; fall back to the general two-pass
+// remap on any unexpected endpoint without publishing partial output.
+bool remap_edge_runs(PersistentSurfaceSnapshot& out,const PersistentSurfaceSnapshot& old,
+                     const std::vector<std::int32_t>& mapping,const std::vector<Byte>& dirty,
+                     const FreshEdges& fresh,int workers,PersistentGraphTiming& timing){
+  if(old.edge_runs.empty()||old.edge_runs.back()!=old.rows.size())return false;
+  std::vector<std::size_t> retained;
+  retained.reserve(old.edge_runs.size());
+  out.edge_runs.clear();out.edge_runs.reserve(old.edge_runs.size()+fresh.runs.size());out.edge_runs.push_back(0);
+  for(std::size_t i=0;i+1<old.edge_runs.size();++i) {
+    const auto start=old.edge_runs[i],end=old.edge_runs[i+1];
+    const auto a=mapping[old.rows[start]];
+    if(a<0||dirty[a])continue;
+    retained.push_back(i);
+    out.edge_runs.push_back(out.edge_runs.back()+end-start);
+  }
+  const auto old_edges=out.edge_runs.back();
+  out.rows.resize(old_edges+fresh.rows.size());out.cols.resize(old_edges+fresh.cols.size());
+  int invalid=0;const int threads=threads_for(workers,old_edges,1u<<20);
+#pragma omp parallel for num_threads(threads) schedule(static) reduction(|:invalid)
+  for(std::int64_t i=0;i<static_cast<std::int64_t>(retained.size());++i) {
+    const auto run=retained[i],begin=old.edge_runs[run],end=old.edge_runs[run+1],target=out.edge_runs[i];
+    const auto a=mapping[old.rows[begin]];
+    for(auto j=begin;j<end;++j) {
+      const auto d=mapping[old.cols[j]];
+      invalid|=d<0;
+      out.rows[target+j-begin]=a;out.cols[target+j-begin]=d;
+    }
+  }
+  if(invalid){out.edge_runs.clear();return false;}
+  std::copy(fresh.rows.begin(),fresh.rows.end(),out.rows.begin()+old_edges);
+  std::copy(fresh.cols.begin(),fresh.cols.end(),out.cols.begin()+old_edges);
+  for(std::size_t i=1;i<fresh.runs.size();++i)out.edge_runs.push_back(old_edges+fresh.runs[i]);
+  timing.edge_runs_retained=retained.size();
+  timing.scratch_bytes_peak=std::max(timing.scratch_bytes_peak,retained.capacity()*sizeof(std::size_t));
+  return true;
+}
+
+void derive_edge_runs(PersistentSurfaceSnapshot& out){
+  out.edge_runs.clear();out.edge_runs.push_back(0);
+  for(std::size_t i=1;i<out.rows.size();++i)if(out.rows[i]!=out.rows[i-1])out.edge_runs.push_back(i);
+  if(!out.rows.empty())out.edge_runs.push_back(out.rows.size());
 }
 
 // A previous spanning forest is only a connectivity shortcut, never an
@@ -242,14 +296,14 @@ void filter_components(PersistentSurfaceSnapshot& out,const PersistentSurfaceSna
 std::size_t PersistentSurfaceSnapshot::storage_bytes() const {
   return points.capacity()*sizeof(double)+normals.capacity()*sizeof(double)+size()*sizeof(bool)+
     (rows.capacity()+cols.capacity()+components.capacity()+forest_rows.capacity()+forest_cols.capacity())*sizeof(std::int32_t)+
-    (grid?grid->storage_bytes():0);
+    edge_runs.capacity()*sizeof(std::size_t)+(grid?grid->storage_bytes():0);
 }
 
 namespace {
 PersistentSurfaceUpdate update_surface_impl(const std::shared_ptr<PersistentSurfaceSnapshot>& previous,
   const double* points,std::size_t n,const std::int64_t* old_index,const std::int64_t* new_index,
   std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction,bool reuse_state,
-  std::vector<double>* owned_points){
+  std::vector<double>* owned_points,PersistentGraphExecution execution){
   const auto begin=Clock::now();validate_options(options);
   const double radius=std::max(options.normal_radius,options.neighbor_radius);
   // Shared grid cell size is set by the largest radius, as in the
@@ -285,21 +339,31 @@ PersistentSurfaceUpdate update_surface_impl(const std::shared_ptr<PersistentSurf
   points=snapshot->points.data();
   snapshot->normals.resize(3*n);snapshot->reliable=std::make_unique<bool[]>(n);
   if(!n){result.snapshot=std::move(snapshot);timing.wall_ms=ms(Clock::now()-begin);return result;}
+  auto* accelerator=execution.accelerator;
+  if(accelerator&&!accelerator->supports(n,options))accelerator=nullptr;
+  const bool gpu_halo=accelerator&&accelerator->accelerates_halo();
+  std::unique_lock<std::mutex> lease;
+  if(accelerator){lease=std::unique_lock<std::mutex>(accelerator->transaction_mutex());timing.used_gpu=true;}
   const auto grid_start=Clock::now();
   std::shared_ptr<Grid> grid_owner;
   if(reuse_state&&!full&&previous->grid) {
-    grid_owner=std::make_shared<Grid>(points,n,radius,*previous->grid,old_to_new);
+    grid_owner=std::make_shared<Grid>(points,n,radius,*previous->grid,old_to_new,!gpu_halo);
     timing.grid_retained=n-count_set(changed);
-  } else grid_owner=std::make_shared<Grid>(points,n,radius,true);
+  } else grid_owner=std::make_shared<Grid>(points,n,radius,true,!gpu_halo);
   const auto& grid=*grid_owner;
   if(reuse_state)snapshot->grid=grid_owner;
   timing.grid_ms=ms(Clock::now()-grid_start);
+  if(accelerator)accelerator->prepare(*snapshot,grid,timing);
+  const auto halo=[&](double halo_radius,std::vector<Byte>& dirty){
+    if(gpu_halo)accelerator->mark_halo(seeds,halo_radius,dirty,timing);
+    else mark_halo(grid,seeds,radius,halo_radius,dirty,options.workers);
+  };
   if(!full){
-    normal_dirty=changed;auto start=Clock::now();mark_halo(grid,seeds,radius,options.normal_radius,normal_dirty,options.workers);
+    normal_dirty=changed;auto start=Clock::now();halo(options.normal_radius,normal_dirty);
     timing.normal_halo_ms=ms(Clock::now()-start);timing.normal_dirty=count_set(normal_dirty);
     if(static_cast<double>(timing.normal_dirty)/n>max_dirty_fraction)full=true;
     else{edge_dirty=normal_dirty;for(std::size_t i=0;i<n;++i)if(normal_dirty[i]&&(!reuse_state||!changed[i]))seeds.insert(seeds.end(),points+3*i,points+3*i+3);
-      start=Clock::now();mark_halo(grid,seeds,radius,options.neighbor_radius,edge_dirty,options.workers);
+      start=Clock::now();halo(options.neighbor_radius,edge_dirty);
       timing.edge_halo_ms=ms(Clock::now()-start);timing.edge_dirty=count_set(edge_dirty);
       if(static_cast<double>(timing.edge_dirty)/n>max_dirty_fraction)full=true;}
   }
@@ -308,15 +372,22 @@ PersistentSurfaceUpdate update_surface_impl(const std::shared_ptr<PersistentSurf
     for(std::size_t a=0;a<old_to_new.size();++a)if(old_to_new[a]>=0){const auto b=old_to_new[a];
       std::copy_n(previous->normals.data()+3*a,3,snapshot->normals.data()+3*b);snapshot->reliable[b]=previous->reliable[a];}
   }
-  auto fresh=recalculate(*snapshot,grid,normal_dirty,edge_dirty,timing);
+  auto fresh=accelerator?accelerator->recalculate(*snapshot,normal_dirty,edge_dirty,timing):
+    recalculate(*snapshot,grid,normal_dirty,edge_dirty,timing,execution.compact_edges);
   const auto fresh_count=fresh.rows.size();
-  const auto remap_start=Clock::now();if(full){snapshot->rows=std::move(fresh.rows);snapshot->cols=std::move(fresh.cols);}
-  else remap_edges(*snapshot,*previous,old_to_new,edge_dirty,std::move(fresh),options.workers);
+  const auto remap_start=Clock::now();
+  if(full){
+    snapshot->rows=std::move(fresh.rows);snapshot->cols=std::move(fresh.cols);
+    if(execution.compact_edges)snapshot->edge_runs=std::move(fresh.runs);
+  } else if(!execution.compact_edges||!remap_edge_runs(*snapshot,*previous,old_to_new,edge_dirty,fresh,options.workers,timing)) {
+    remap_edges(*snapshot,*previous,old_to_new,edge_dirty,std::move(fresh),options.workers);
+  }
+  if(execution.compact_edges&&snapshot->edge_runs.empty())derive_edge_runs(*snapshot);
   timing.remap_ms=ms(Clock::now()-remap_start);
   const auto component_start=Clock::now();
   filter_components(*snapshot,full?nullptr:previous.get(),old_to_new,edge_dirty,snapshot->rows.size()-fresh_count,reuse_state,timing);
   timing.components_ms=ms(Clock::now()-component_start);
-  if(reuse_state)grid_owner->release_query_storage();
+  if(reuse_state&&!gpu_halo)grid_owner->release_query_storage();
   timing.retained_bytes=snapshot->storage_bytes();
   result.snapshot=std::move(snapshot);result.incremental=!full;result.dirty_voxels=full?n:timing.edge_dirty;timing.wall_ms=ms(Clock::now()-begin);return result;
 }
@@ -325,14 +396,14 @@ PersistentSurfaceUpdate update_surface_impl(const std::shared_ptr<PersistentSurf
 
 PersistentSurfaceUpdate update_persistent_surface(const std::shared_ptr<PersistentSurfaceSnapshot>& previous,
   const double* points,std::size_t n,const std::int64_t* old_index,const std::int64_t* new_index,
-  std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction,bool reuse_state) {
-  return update_surface_impl(previous,points,n,old_index,new_index,matches,options,max_dirty_fraction,reuse_state,nullptr);
+  std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction,bool reuse_state,PersistentGraphExecution execution) {
+  return update_surface_impl(previous,points,n,old_index,new_index,matches,options,max_dirty_fraction,reuse_state,nullptr,execution);
 }
 PersistentSurfaceUpdate update_persistent_surface_owned(const std::shared_ptr<PersistentSurfaceSnapshot>& previous,
   std::vector<double>&& points,const std::int64_t* old_index,const std::int64_t* new_index,
-  std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction,bool reuse_state) {
+  std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction,bool reuse_state,PersistentGraphExecution execution) {
   if(points.size()%3)throw std::invalid_argument("expected Nx3 owned points");
-  return update_surface_impl(previous,points.data(),points.size()/3,old_index,new_index,matches,options,max_dirty_fraction,reuse_state,&points);
+  return update_surface_impl(previous,points.data(),points.size()/3,old_index,new_index,matches,options,max_dirty_fraction,reuse_state,&points,execution);
 }
 
 StableRegions assign_stable_regions(const std::int32_t* components,const std::int32_t* old_regions,

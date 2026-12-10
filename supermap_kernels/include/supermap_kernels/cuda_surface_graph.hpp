@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include "supermap_kernels/persistent_graph.hpp"
 
 namespace supermap_kernels {
 
@@ -29,6 +30,26 @@ class CudaSurfaceWorkspace {
   CudaSurfaceGraph graph(const double* xyz,std::size_t points,double normal_radius,
                          double neighbor_radius,int max_neighbors,double cosine,double plane_tolerance);
   SurfaceTiming last_timing() const;
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+// Per-worker device workspace for a native persistent graph transaction.
+// The CPU retains topology/provenance; only dirty halos and fresh geometry
+// are offloaded. No second full grid build or map history on the device.
+class CudaPersistentWorkspace final : public PersistentGraphAccelerator {
+ public:
+  explicit CudaPersistentWorkspace(int device=0,bool gpu_halo=true);
+  ~CudaPersistentWorkspace() override;
+  bool supports(std::size_t n,const SurfaceOptions& options) const override;
+  bool accelerates_halo() const override;
+  void prepare(const PersistentSurfaceSnapshot& out,const detail::Grid& grid,
+               PersistentGraphTiming& timing) override;
+  void mark_halo(const std::vector<double>& seeds,double radius,
+                 std::vector<std::uint8_t>& dirty,PersistentGraphTiming& timing) override;
+  FreshSurfaceEdges recalculate(PersistentSurfaceSnapshot& out,
+      const std::vector<std::uint8_t>& normal_dirty,const std::vector<std::uint8_t>& edge_dirty,
+      PersistentGraphTiming& timing) override;
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

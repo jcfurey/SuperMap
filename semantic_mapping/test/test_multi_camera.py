@@ -88,3 +88,35 @@ def test_persistent_camera_batch_preserves_unseen_and_older_evidence():
     pipeline.update(np.array([[2.,0.,2.]]),1.2,pose,return_result=False)
     annotate_cameras(pipeline,[],preserve_previous=True)
     np.testing.assert_array_equal(pipeline.semantic,[gravel,grass,0])
+
+
+def test_compact_persistent_batch_preserves_full_vote_and_history(monkeypatch):
+    from semantic_mapping import native
+    from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline, CameraLabels
+    from semantic_mapping.types import Detection2D, CameraIntrinsics
+    from semantic_mapping.multi_camera import annotate_cameras
+
+    cfg = DenseCloudConfig(input_mode="scan", voxel_size=.1, ground_exclusion=False,
+                           mask_depth_gap=0., min_region_voxels=1, allow_yoloe_labels=True)
+    intr = CameraIntrinsics(10.,10.,10.,10.,21,21)
+    left = np.zeros((21,21),bool); left[:,:11] = True
+    right = ~left
+    def cam(t, label, mask, score):
+        return CameraLabels(t,intr,np.eye(4),[
+            Detection2D(np.array([0,0,21,21]),label,score,mask)],source="yoloe")
+    def run(compact):
+        monkeypatch.setattr(native,"sparse_dense_evidence",compact)
+        p=DenseCloudPipeline(cfg)
+        p.update(np.array([[x,0.,2.] for x in np.linspace(-1,1,40)]),1.)
+        p.annotate(cam(1.,"old",np.ones((21,21),bool),.9))
+        p.update(np.array([[-.6,0.,2.],[.6,0.,2.],[0.,0.,2.]]),1.1)
+        # Older annotation, competing labels, agreement and invisible history.
+        cameras=[(cam(1.05,"other",left,.8),.8),(cam(1.12,"new",right,.7),1.),
+                 (cam(1.1,"new",right,.8),.6)]
+        _,sources=annotate_cameras(p,cameras,preserve_previous=True,return_evidence=False)
+        return p,sources
+    ref,r=run(False); actual,s=run(True)
+    for name in ("semantic","confidence","label_stamp","_visible"):
+        np.testing.assert_array_equal(getattr(ref,name),getattr(actual,name))
+    np.testing.assert_array_equal(r,s)
+    assert ref.labels == actual.labels and ref._last_camera == actual._last_camera

@@ -49,7 +49,36 @@ class CameraEvidence:
     pixel_projection: tuple
 
 
-def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
+def _annotate_sparse_batch(pipeline, cameras, projected):
+    """Vote only on observed voxel IDs; untouched historical evidence stays in place."""
+    compact = []
+    for i, (camera, _) in enumerate(cameras):
+        compact.append(pipeline.annotate(camera, return_result=False, _compact_evidence=True,
+            _projection=projected[i] if projected is not None else None))
+    union = np.unique(np.concatenate([e[0] for e in compact]))
+    sources = np.zeros(len(pipeline.cells), np.uint32)
+    if len(union):
+        shape = (len(cameras), len(union))
+        ids, confidence = np.zeros(shape, np.int32), np.zeros(shape, np.float32)
+        stamps = np.full(shape, -np.inf)
+        for i, ((camera, _), (index, labels, scores, _visible)) in enumerate(zip(cameras, compact)):
+            pos = np.searchsorted(union, index)
+            ids[i, pos], confidence[i, pos], stamps[i, pos] = labels, scores, camera.stamp
+        reliability = np.asarray([weight for _,weight in cameras],np.float32)[:,None]
+        chosen, _, bits = vote_labels(ids, confidence*reliability,use_native=pipeline.config.native_kernels)
+        agrees = (ids==chosen)&(ids>0)
+        score = np.max(np.where(agrees,confidence,0.),axis=0)
+        latest = np.max(np.where(agrees,stamps,-np.inf),axis=0)
+        accepted = (chosen>0)&(latest>=pipeline.label_stamp[union])
+        index = union[accepted]
+        pipeline.semantic[index], pipeline.confidence[index] = chosen[accepted], score[accepted]
+        pipeline.label_stamp[index], sources[index] = latest[accepted], bits[accepted]
+    pipeline._visible = np.logical_or.reduce([e[3] for e in compact])
+    pipeline._last_camera = max(camera.stamp for camera,_ in cameras)
+    return [], sources
+
+
+def annotate_cameras(pipeline, cameras, *, preserve_previous=False, return_evidence=True):
     """Fuse multiple calibrated camera annotations on an already built surface graph.
 
     Each camera is independently projected by DenseCloudPipeline.annotate,
@@ -58,6 +87,8 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
     cameras: sequence of (CameraLabels, reliability weight).
     preserve_previous: retain unseen or more recent world-voxel evidence
     from prior snapshots/scans; use for persistent mapping, not fresh scans.
+    return_evidence: false for callers needing only the retained map and
+    source bits; persistent batches can then vote on sparse observed voxels.
     """
     cameras = list(cameras)
     if not cameras:
@@ -68,8 +99,6 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
         camera.validate(allow_yoloe=pipeline.config.allow_yoloe_labels)
         if abs(camera.stamp-pipeline.stamp)>pipeline.config.max_camera_time_delta:
             raise ValueError("Camera annotation is not synchronized with the latest cloud")
-    previous = (pipeline.semantic.copy(), pipeline.confidence.copy(), pipeline.label_stamp.copy()) \
-        if preserve_previous else None
     # Check all labels before clearing any retained state.
     names = set(pipeline.labels.values())
     names.update(d.label for camera,_ in cameras for d in camera.detections
@@ -80,6 +109,10 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
     # scan uploads the world points/map-validity once; mask policy still runs
     # independently per camera with the same compact projection contract.
     projected = pipeline._cuda_projections([camera for camera,_ in cameras])
+    if preserve_previous and not return_evidence and pipeline.config.native_kernels and native.kernels is not None and native.sparse_dense_evidence:
+        return _annotate_sparse_batch(pipeline, cameras, projected)
+    previous = (pipeline.semantic.copy(), pipeline.confidence.copy(), pipeline.label_stamp.copy()) \
+        if preserve_previous else None
     evidence = []
     stamps = []
     for i,(camera,weight) in enumerate(cameras):
@@ -113,7 +146,7 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False):
         sources[keep]=0
     pipeline._visible = np.logical_or.reduce([e.visible for e in evidence])
     pipeline._last_camera = max(e.stamp for e in evidence)
-    return evidence,sources
+    return (evidence if return_evidence else []),sources
 
 
 def pixel_visible(projection, width, height, near=.1, tolerance=.1):

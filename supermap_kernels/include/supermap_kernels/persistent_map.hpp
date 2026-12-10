@@ -32,7 +32,7 @@ PersistentMapUpdate advance_persistent_map(
   const std::shared_ptr<PersistentMapState>& previous,
   const double* world,std::size_t count,double voxel_size,std::size_t capacity,
   const SurfaceOptions& options,bool incremental,std::int64_t capture_id,double stamp,
-  double ttl,std::int64_t next_region);
+  double ttl,std::int64_t next_region,PersistentGraphExecution execution={});
 
 // Adopt a checked externally corrected compact commit. Graph computation and
 // collision winner policy may be performed by the existing correction path.

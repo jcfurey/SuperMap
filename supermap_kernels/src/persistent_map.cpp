@@ -25,7 +25,7 @@ std::size_t PersistentMapState::storage_bytes() const {
 PersistentMapUpdate advance_persistent_map(
   const std::shared_ptr<PersistentMapState>& previous,const double* world,std::size_t count,
   double voxel_size,std::size_t capacity,const SurfaceOptions& options,bool incremental,
-  std::int64_t capture_id,double stamp,double ttl,std::int64_t next_region) {
+  std::int64_t capture_id,double stamp,double ttl,std::int64_t next_region,PersistentGraphExecution execution) {
   if(!std::isfinite(stamp)||(previous&&stamp<previous->stamp)||!std::isfinite(ttl)||ttl<0)
     throw std::invalid_argument("invalid persistent map timestamp or TTL");
   validate_region_counter(next_region);
@@ -48,7 +48,7 @@ PersistentMapUpdate advance_persistent_map(
     previous?previous->confidence.data():nullptr,previous?previous->label_stamp.data():nullptr,capture_id,stamp,ttl);
   out.metadata_ms=ms(Clock::now()-metadata_start);
   out.surface=update_persistent_surface_owned(incremental&&previous?previous->graph:nullptr,std::move(scan.points),
-    scan.old_index.data(),scan.new_index.data(),incremental&&previous?scan.old_index.size():0,options);
+    scan.old_index.data(),scan.new_index.data(),incremental&&previous?scan.old_index.size():0,options,.5,true,execution);
   const auto region_start=Clock::now();
   auto regions=assign_stable_regions(out.surface.snapshot->components.data(),metadata.old_regions.data(),
                                      scan.cells.size()/3,next_region);

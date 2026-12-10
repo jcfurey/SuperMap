@@ -389,12 +389,15 @@ def _surface_options(config):
             config.min_region_voxels, config.workers)
 
 
-def _native_persistent_graph(kernels, previous, points, old_index, new_index, config, max_dirty_fraction=.5):
+def _native_persistent_graph(kernels, previous, points, old_index, new_index, config, max_dirty_fraction=.5, *, accelerator=None):
     args = (previous.owner if previous is not None else None, points, old_index, new_index,
             *_surface_options(config), max_dirty_fraction)
     # Older compiled extensions have the N3.1 signature without reuse_state.
     if hasattr(kernels, "advance_persistent_map"):
         args += (native.persistent_state,)
+    if getattr(kernels, "PERSISTENT_GEOMETRY_ACCELERATOR", False):
+        args += (accelerator if accelerator is not None else native.cuda_persistent_workspace(),
+                 native.persistent_state and native.persistent_edge_runs)
     owner, incremental, dirty, timing = kernels.update_persistent_surface(*args)
     return _native_surface_view(owner, timing), {"incremental": incremental, "dirty_voxels": dirty}
 
@@ -410,16 +413,17 @@ def graph_components(graph, config):
     return graph.components if graph.components is not None else _surface_components(len(graph.points),graph.rows,graph.cols,config)
 
 
-def build_surface_graph(points: np.ndarray, config: DenseCloudConfig) -> SurfaceGraph:
+def build_surface_graph(points: np.ndarray, config: DenseCloudConfig, *, accelerator=None) -> SurfaceGraph:
     n = len(points)
     persistent = _persistent_kernels(config)
     if persistent is not None:
         empty = np.empty(0,np.int64)
-        return _native_persistent_graph(persistent,None,points,empty,empty,config)[0]
+        return _native_persistent_graph(persistent,None,points,empty,empty,config,accelerator=accelerator)[0]
     if not n:
         return SurfaceGraph.empty()
-    # CUDA graph is a full-snapshot path. Wider neighborhoods and persistent
-    # scan updates retain their existing CPU semantics rather than truncate.
+    # This CUDA graph is exclusively the full-snapshot path. Wider
+    # neighborhoods retain CPU semantics rather than truncate; persistent
+    # scan geometry was dispatched above.
     if (config.native_kernels and config.input_mode == "snapshot" and config.max_neighbors <= 32
             and n <= np.iinfo(np.int32).max//32 and native.surface_backend == "cuda"):
         workspace = native.cuda_surface_workspace()
@@ -615,6 +619,7 @@ class DenseCloudPipeline:
         self._surface = SurfaceGraph.empty()
         self._native_map = None
         self._native_arrays = None
+        self._persistent_workspace = None
         self.last_segmentation = {"incremental": False, "dirty_voxels": 0}
 
     def _stable_regions(self, components, old_region):
@@ -658,6 +663,14 @@ class DenseCloudPipeline:
         self._native_map = state
         self._native_arrays = arrays
 
+    def _graph_workspace(self):
+        # The ROS executor can migrate callbacks between worker threads.
+        # Keep one bounded device allocation per persistent pipeline, not
+        # one per executor thread. Native transactions take an exclusive lease.
+        if self._persistent_workspace is None and _persistent_kernels(self.config) is not None:
+            self._persistent_workspace = native.new_cuda_persistent_workspace()
+        return self._persistent_workspace
+
     def _advance_native_map(self, kernels, points, stamp, capture_id):
         previous = self._native_map
         current_arrays = (self.cells, self.capture_ids, self.regions, self.semantic,
@@ -674,9 +687,11 @@ class DenseCloudPipeline:
                 self.semantic, self.confidence, self.label_stamp, self._input_map,
                 self._next_region, self.stamp)
         cfg = self.config
-        state, incremental, dirty, timing = kernels.advance_persistent_map(
-            previous, points, cfg.voxel_size, cfg.max_map_voxels, *_surface_options(cfg),
-            cfg.incremental_segmentation, capture_id, float(stamp), cfg.label_ttl_sec, self._next_region)
+        args = (previous, points, cfg.voxel_size, cfg.max_map_voxels, *_surface_options(cfg),
+                cfg.incremental_segmentation, capture_id, float(stamp), cfg.label_ttl_sec, self._next_region)
+        if getattr(kernels, "PERSISTENT_GEOMETRY_ACCELERATOR", False):
+            args += (self._graph_workspace(), native.persistent_edge_runs)
+        state, incremental, dirty, timing = kernels.advance_persistent_map(*args)
         surface = _native_surface_view(state.graph, timing)
         arrays = state.arrays()
         visible = np.zeros(len(points), dtype=bool)
@@ -775,7 +790,7 @@ class DenseCloudPipeline:
         else:
             winners = np.empty(0, np.int64)
         corrected = points[winners]
-        surface = build_surface_graph(corrected, self.config)
+        surface = build_surface_graph(corrected, self.config, accelerator=self._graph_workspace())
         components = graph_components(surface,self.config)
         regions, next_region = self._stable_regions(components, self.regions[winners])
         input_cells, raw_inverse = _unique_cells(
@@ -824,7 +839,7 @@ class DenseCloudPipeline:
 
 
     def annotate(self, camera: CameraLabels, *, return_result=True, record_projection=False,
-                 _projection=None) -> CloudResult | None:
+                 _projection=None, _compact_evidence=False) -> CloudResult | tuple | None:
         camera.validate(allow_yoloe=self.config.allow_yoloe_labels)
         if not math.isfinite(self.stamp):
             raise ValueError("a cloud must arrive before camera labels")
@@ -921,13 +936,19 @@ class DenseCloudPipeline:
         point_label[conflicted], point_score[conflicted] = 0, 0
         map_index, labels, scores = reduce_camera_voxel_evidence(
             self._input_map[valid],point_label,point_score,len(self.cells),kernels)
-        current = camera.stamp >= self.label_stamp[map_index]
-        map_index, labels, scores = map_index[current], labels[current], scores[current]
-        self.semantic[map_index] = labels
-        self.confidence[map_index] = scores
-        self.label_stamp[map_index] = camera.stamp
+        # Compact batch evidence is staged without clearing/writing the map.
+        # Its timestamp is reconciled after all camera votes, just like the
+        # old scratch-array batch path initialized with -inf stamps.
+        if not _compact_evidence:
+            current = camera.stamp >= self.label_stamp[map_index]
+            map_index, labels, scores = map_index[current], labels[current], scores[current]
+            self.semantic[map_index] = labels
+            self.confidence[map_index] = scores
+            self.label_stamp[map_index] = camera.stamp
         self.labels, self._visible, self._last_camera = new_labels, visible_points, float(camera.stamp)
         self._annotation_sources.add(camera.source)
+        if _compact_evidence:
+            return map_index, labels, scores, visible_points
         return self.result() if return_result else None
 
     def result(self) -> CloudResult:

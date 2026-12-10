@@ -413,7 +413,15 @@ def camera_labels_from_msg(msg, *, intrinsics=None, T_world_from_camera=None, al
 
 # ------------------------------------------------------------- region metadata
 def region_statistics(result: CloudResult) -> dict:
-    """Vectorised per-region voxel counts, bounds and label histograms."""
+    """Ordered per-region voxel counts, bounds and label histograms."""
+    from semantic_mapping import native
+    if native.native_region_summary and kernels is not None and hasattr(kernels, "summarize_regions"):
+        return kernels.summarize_regions(result.map_points_world, result.map_region_ids, result.map_semantic_ids)
+    return _region_statistics_reference(result)
+
+
+def _region_statistics_reference(result: CloudResult) -> dict:
+    """NumPy reference, including sorted region/label pairs."""
     ids = result.map_region_ids
     valid = np.flatnonzero(ids >= 0)
     if not len(valid):
@@ -434,9 +442,9 @@ def region_statistics(result: CloudResult) -> dict:
             "label_counts": pair_counts, "label_offsets": offsets}
 
 
-def result_metadata(result: CloudResult) -> dict:
+def result_metadata(result: CloudResult, *, region_stats=None) -> dict:
     """Regions are surfaces, and class distributions may be mixed within one region."""
-    stats = region_statistics(result)
+    stats = region_statistics(result) if region_stats is None else region_stats
     regions = []
     labels = result.labels
     bounds = np.hstack([stats["min"], stats["max"]]).tolist()
@@ -451,12 +459,12 @@ def result_metadata(result: CloudResult) -> dict:
                       "stats": result.stats, "regions": regions})
 
 
-def region_array_msg(result: CloudResult, header):
+def region_array_msg(result: CloudResult, header, *, region_stats=None):
     """``supermap_msgs/RegionArray`` for the map (header frame = world frame)."""
     from supermap_msgs.msg import Region, RegionArray
     from vision_msgs.msg import BoundingBox3D
 
-    stats = region_statistics(result)
+    stats = region_statistics(result) if region_stats is None else region_stats
     vocabulary = [result.labels[k] for k in sorted(result.labels)]
     centers = ((stats["min"]+stats["max"])/2).tolist()
     sizes = (stats["max"]-stats["min"]).tolist()

@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace supermap_kernels {
@@ -20,6 +21,9 @@ struct PersistentSurfaceSnapshot {
   std::vector<double> points,normals;
   std::unique_ptr<bool[]> reliable;
   std::vector<std::int32_t> rows,cols,components;
+  // Nonempty contiguous directed row runs, in the existing edge order.
+  // Used to count retained edges without scanning every endpoint twice.
+  std::vector<std::size_t> edge_runs;
   // A spanning forest of actual directed graph edges, including unsupported
   // small components. Surviving tree edges seed the next exact connectivity
   // rebuild; removed tree edges are never carried across a transaction.
@@ -30,11 +34,42 @@ struct PersistentSurfaceSnapshot {
 };
 struct PersistentGraphTiming {
   double wall_ms=0,grid_ms=0,changes_ms=0,normal_halo_ms=0,edge_halo_ms=0,
-         neighbors_ms=0,normals_ms=0,edges_ms=0,remap_ms=0,components_ms=0;
+         neighbors_ms=0,normals_ms=0,edges_ms=0,remap_ms=0,components_ms=0,
+         gpu_prepare_ms=0,gpu_halo_ms=0,gpu_recalculate_ms=0,gpu_upload_ms=0,
+         gpu_download_ms=0,gpu_group_ms=0,gpu_compact_ms=0;
   std::size_t normal_dirty=0,edge_dirty=0,grid_retained=0,
               component_forest_retained=0,component_edges_visited=0,retained_bytes=0,
-              scratch_bytes_peak=0;
-  bool local_components=false;
+              scratch_bytes_peak=0,edge_runs_retained=0,gpu_upload_bytes=0,
+              gpu_download_bytes=0,gpu_device_capacity_bytes=0,gpu_pinned_capacity_bytes=0;
+  bool local_components=false,used_gpu=false;
+};
+struct FreshSurfaceEdges {
+  std::vector<std::int32_t> rows,cols;
+  std::vector<std::size_t> runs;
+};
+
+// Optional accelerator interface; the C++ core itself has no CUDA
+// dependency. The CPU owns dirty decisions, graph history and publication.
+// A workspace is exclusively leased across a complete graph transaction.
+class PersistentGraphAccelerator {
+ public:
+  virtual ~PersistentGraphAccelerator()=default;
+  virtual bool supports(std::size_t n,const SurfaceOptions& options) const=0;
+  virtual bool accelerates_halo() const=0;
+  virtual void prepare(const PersistentSurfaceSnapshot& out,const detail::Grid& grid,
+                       PersistentGraphTiming& timing)=0;
+  virtual void mark_halo(const std::vector<double>& seeds,double radius,
+                         std::vector<std::uint8_t>& dirty,PersistentGraphTiming& timing)=0;
+  virtual FreshSurfaceEdges recalculate(PersistentSurfaceSnapshot& out,
+      const std::vector<std::uint8_t>& normal_dirty,const std::vector<std::uint8_t>& edge_dirty,
+      PersistentGraphTiming& timing)=0;
+  std::mutex& transaction_mutex(){return mutex_;}
+ private:
+  std::mutex mutex_;
+};
+struct PersistentGraphExecution {
+  PersistentGraphAccelerator* accelerator=nullptr;
+  bool compact_edges=true;
 };
 struct PersistentSurfaceUpdate {
   std::shared_ptr<PersistentSurfaceSnapshot> snapshot;
@@ -49,13 +84,15 @@ struct PersistentSurfaceUpdate {
 PersistentSurfaceUpdate update_persistent_surface(
   const std::shared_ptr<PersistentSurfaceSnapshot>& previous,
   const double* points,std::size_t n,const std::int64_t* old_index,const std::int64_t* new_index,
-  std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction=.5,bool reuse_state=true);
+  std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction=.5,bool reuse_state=true,
+  PersistentGraphExecution execution={});
 // The fused map transaction can move voxel representatives into the graph
 // rather than allocate and copy another whole point array.
 PersistentSurfaceUpdate update_persistent_surface_owned(
   const std::shared_ptr<PersistentSurfaceSnapshot>& previous,
   std::vector<double>&& points,const std::int64_t* old_index,const std::int64_t* new_index,
-  std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction=.5,bool reuse_state=true);
+  std::size_t matches,const SurfaceOptions& options,double max_dirty_fraction=.5,bool reuse_state=true,
+  PersistentGraphExecution execution={});
 
 struct StableRegions {
   std::vector<std::int32_t> regions;

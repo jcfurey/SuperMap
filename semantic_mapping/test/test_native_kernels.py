@@ -873,3 +873,59 @@ def test_retained_forest_and_grid_match_full_reconciliation(monkeypatch):
     for a, b in ((split, legacy_split), (merged, legacy_merged)):
         for field in ("points", "normals", "reliable", "rows", "cols", "components"):
             np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
+
+
+@pytest.mark.skipif(not hasattr(K, "CudaPersistentWorkspace") or not K.cuda_projection_available(),
+                    reason="CUDA persistent workspace unavailable")
+@pytest.mark.parametrize("gpu_halo", [False, True])
+def test_cuda_persistent_dirty_graph_matches_cpu_exactly(gpu_halo):
+    cfg = dc.DenseCloudConfig(input_mode="scan", normal_radius=.31, neighbor_radius=.19,
+                              min_region_voxels=2, max_neighbors=24, workers=2)
+    rng = np.random.default_rng(53)
+    # Three spatially separated groups, including negative cells; insert,
+    # remove and move local representatives while retaining their other rows.
+    points = np.vstack([rng.uniform(0, 1, (1000, 3)) + [5*i-5, -1., 0.]
+                        for i in range(3)])
+    order = np.lexsort(points.T[::-1]); points = points[order]
+    changed = points.copy(); changed[700:730, 2] += .025
+    kept = np.flatnonzero(np.arange(len(points)) != 30)
+    newer = np.vstack([changed[kept], [[15., 0., 0.]]])
+    a = np.arange(len(points),dtype=np.int64)[:0]
+    indices = np.arange(len(kept),dtype=np.int64)
+    args = (*dc._surface_options(cfg), .5, True)
+    accelerator = K.CudaPersistentWorkspace(gpu_halo=gpu_halo)
+    ref = K.update_persistent_surface(None,points,a,a,*args,None,False)
+    gpu = K.update_persistent_surface(None,points,a,a,*args,accelerator,True)
+    for old,new,matches_old,matches_new in ((points,newer,kept,indices),
+                                           (newer,points,indices,kept)):
+        ref = K.update_persistent_surface(ref[0],new,matches_old,matches_new,*args,None,False)
+        gpu = K.update_persistent_surface(gpu[0],new,matches_old,matches_new,*args,accelerator,True)
+        assert ref[1:3] == gpu[1:3] and gpu[3]["used_gpu"]
+        assert gpu[3]["gpu_device_capacity_bytes"] > 0 and gpu[3]["gpu_download_bytes"] > 0
+        for expected,actual in zip(ref[0].arrays(),gpu[0].arrays()):
+            np.testing.assert_array_equal(actual,expected)
+        if gpu_halo:
+            assert gpu[3]["gpu_halo_ms"] > 0
+    # Wider CPU neighborhoods keep their exact semantics with no GPU truncation.
+    wide = list(args); wide[2] = 40
+    fallback = K.update_persistent_surface(None,points,a,a,*wide,accelerator,True)
+    expected = K.update_persistent_surface(None,points,a,a,*wide,None,False)
+    assert not fallback[3]["used_gpu"]
+    for a,b in zip(fallback[0].arrays(),expected[0].arrays()):
+        np.testing.assert_array_equal(a,b)
+
+
+@pytest.mark.skipif(not getattr(K, "PERSISTENT_GEOMETRY_ACCELERATOR", False), reason="edge runs not built")
+def test_cpu_edge_run_remap_keeps_exact_rows_and_splits():
+    points = np.column_stack([np.arange(601)*.1,np.zeros((601,2))])
+    a = np.arange(len(points),dtype=np.int64)
+    kept = a[a!=300]
+    opts = (.11,.11,8,.9,.05,2,2,.5,True)
+    legacy = K.update_persistent_surface(None,points,a[:0],a[:0],*opts,None,False)
+    compact = K.update_persistent_surface(None,points,a[:0],a[:0],*opts,None,True)
+    legacy = K.update_persistent_surface(legacy[0],points[kept],kept,a[:-1],*opts,None,False)
+    compact = K.update_persistent_surface(compact[0],points[kept],kept,a[:-1],*opts,None,True)
+    assert compact[3]["edge_runs_retained"]>500
+    for x,y in zip(legacy[0].arrays(),compact[0].arrays()):
+        np.testing.assert_array_equal(x,y)
+    np.testing.assert_array_equal(compact[0].arrays()[-1],np.repeat([0,1],300))

@@ -46,7 +46,7 @@ class Grid {
   // representatives to increasing current indices, or -1 for removed/moved
   // ones. Only added/moved points require a cell calculation and a sort.
   Grid(const double* points, Index n, double radius, const Grid& previous,
-       const std::vector<std::int32_t>& retained) : cell_size_(radius * (1.0 + 1e-6)) {
+       const std::vector<std::int32_t>& retained,bool host_queries=true) : cell_size_(radius * (1.0 + 1e-6)) {
     if (previous.cell_size_ != cell_size_ || retained.size()!=previous.index_.size())
       throw std::invalid_argument("incompatible retained grid");
     std::vector<std::pair<Cell, Index>> keyed;
@@ -69,7 +69,7 @@ class Grid {
     auto split=keyed.begin()+static_cast<std::ptrdiff_t>(retained_count);
     std::sort(split,keyed.end(),less);
     std::inplace_merge(keyed.begin(),split,keyed.end(),less);
-    populate(points,keyed,true,true);
+    populate(points,keyed,true,host_queries);
   }
 
   // Only the spatial order is required to remap this index in a subsequent
