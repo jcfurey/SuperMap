@@ -608,7 +608,7 @@ Global `SUPERMAP_NATIVE_OBJECT=0` also disables this path. The Python
 instance metadata, identity, track lifecycle, exact calibrated
 transforms, seeded cap and association assignment remain authoritative.
 
-**Observed normal-aligned boxes (O1/O2).** Set
+**Observed normal-aligned boxes (O1–O3).** Set
 `object_box_mode:=normal_obb_shadow` on the object node to add native
 CPU object-specific reliable normals, robust map-Z-up oriented-box
 wireframes and observed envelope centers. The shadow mode reuses the
@@ -619,6 +619,23 @@ output are unchanged. `SUPERMAP_NATIVE_OBJECT_OBB=0` selects the
 NumPy/SciPy shadow reference independently. The optional OBB details
 output reports fit evidence and explicitly marks every envelope as
 not localization qualified.
+
+Set `object_box_mode:=normal_obb` to retain versioned envelopes on the
+existing object IDs. The initial static direction and large changes need
+two independent accepted 3D measurements; quarter-turn equivalent axes
+are aligned and a small, well-supported yaw deadband refits bounds to
+current points rather than averaging extents. Current boxes are cyan,
+provisional candidates amber, retained boxes blue; `obb_show_history:=true`
+also shows placed historical boxes in gray. Unplaced history is never drawn.
+Dynamic bodies use the latest accepted geometry without static hysteresis.
+`obj_obb_typed_topic` publishes a separate current-only Detection3DArray;
+the original AABB topic and association path are unchanged. Optional
+version-1 OBB records persist full pose, local dimensions, raw-fit evidence,
+generation, geometry stamp, graph revision and bounded capture anchors.
+Graph correction refits current measured points or applies a coherent
+rigid correction to historical estimates; inconsistent history is unplaced.
+Resumed records require fresh measurements to become current. The observed
+center is not a canonical landmark center or a localization constraint.
 
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now

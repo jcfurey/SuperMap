@@ -154,6 +154,20 @@ ObjectObb fit_gravity_object_box(const double* points,const double* normals,
     const double previous=wrap(previous_yaw,2.*pi);
     yaw=wrap(yaw+std::round((previous-yaw)/quarter)*quarter,2.*pi);
   }
+  const auto bounds=gravity_obb_bounds(points,n,o.voxel_size,o.trim_percentile,yaw);
+  std::copy_n(bounds.begin(),3,out.center.begin());
+  std::copy_n(bounds.begin()+3,3,out.dimensions.begin());
+  out.yaw=yaw;out.status=ObjectObbStatus::Valid;
+  return out;
+}
+std::array<double,6> gravity_obb_bounds(const double* points,std::size_t n,
+    double voxel_size,double trim_percentile,double yaw){
+  if(!n||!points||n>std::numeric_limits<std::size_t>::max()/3||
+     !(voxel_size>0.&&std::isfinite(voxel_size))||
+     !(trim_percentile>=0.&&trim_percentile<50.)||!std::isfinite(yaw))
+    throw std::invalid_argument("invalid fixed-yaw oriented box input");
+  for(std::size_t i=0;i<3*n;++i)if(!std::isfinite(points[i]))
+    throw std::invalid_argument("nonfinite oriented box point");
   const double c=std::cos(yaw),s=std::sin(yaw);
   std::vector<double> local(3*n);
   for(std::size_t i=0;i<n;++i){
@@ -161,14 +175,14 @@ ObjectObb fit_gravity_object_box(const double* points,const double* normals,
     local[3*i]=c*dx+s*dy;local[3*i+1]=-s*dx+c*dy;local[3*i+2]=dz;
     for(int d=0;d<3;++d)if(local[3*i+d]==0.)local[3*i+d]=0.; // canonical signed zero
   }
-  const auto bounds=object_bounds(local.data(),n,o.trim_percentile);
+  const auto bounds=object_bounds(local.data(),n,trim_percentile);
   const double mx=(bounds[0]+bounds[3])/2.,my=(bounds[1]+bounds[4])/2.;
-  out.center={points[0]+c*mx-s*my,points[1]+s*mx+c*my,points[2]+(bounds[2]+bounds[5])/2.};
-  const double pad_xy=o.voxel_size*(std::abs(c)+std::abs(s));
-  out.dimensions={bounds[3]-bounds[0]+pad_xy,bounds[4]-bounds[1]+pad_xy,bounds[5]-bounds[2]+o.voxel_size};
-  for(auto d:out.dimensions)if(!(d>0.&&std::isfinite(d)))throw std::invalid_argument("invalid oriented box extent");
-  for(auto d:out.center)if(!std::isfinite(d))throw std::invalid_argument("invalid oriented box center");
-  out.yaw=yaw;out.status=ObjectObbStatus::Valid;
-  return out;
+  const std::array<double,3> center{points[0]+c*mx-s*my,points[1]+s*mx+c*my,points[2]+(bounds[2]+bounds[5])/2.};
+  const double pad_xy=voxel_size*(std::abs(c)+std::abs(s));
+  const std::array<double,3> dimensions{bounds[3]-bounds[0]+pad_xy,bounds[4]-bounds[1]+pad_xy,bounds[5]-bounds[2]+voxel_size};
+  for(auto d:dimensions)if(!(d>0.&&std::isfinite(d)))throw std::invalid_argument("invalid oriented box extent");
+  for(auto d:center)if(!std::isfinite(d))throw std::invalid_argument("invalid oriented box center");
+  return {center[0],center[1],center[2],dimensions[0],dimensions[1],dimensions[2]};
 }
+
 } // namespace supermap_kernels

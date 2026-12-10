@@ -1,6 +1,10 @@
 """Shared data types for the SuperMap instance-layer and topological-layer pipeline."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from semantic_mapping.persistent_obb import ObbState
+
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -254,6 +258,8 @@ class ObjectInstance:
     box_capture: int = -1
     box_corners: np.ndarray | None = None
     trajectory_capture: list[int] = field(default_factory=list)
+    obb_state: "ObbState | None" = None
+    """Optional O3 oriented-envelope extension; never used by AABB association."""
 
     def __getstate__(self):
         """Persist only the Python instance, never transient native handles."""

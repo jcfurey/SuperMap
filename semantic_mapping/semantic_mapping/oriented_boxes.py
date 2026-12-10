@@ -211,13 +211,26 @@ def fit_gravity_box(points, normals, reliable, planarity, weight, voxel_size, tr
         # C++ round is nearest, ties away from zero.
         shifts = math.copysign(math.floor(abs(delta)+.5),delta)
         yaw = _wrap(yaw+shifts*period,2.*math.pi)
+    center,dimensions=bounds_at_yaw(points,voxel_size,trim_percentile,yaw)
+    return BoxFit(BoxStatus.VALID,center,dimensions,yaw=yaw,supported_points=n,**stats)
+
+
+def bounds_at_yaw(points, voxel_size, trim_percentile, yaw):
+    """Fit only measured extents in an established gravity-aligned basis."""
+    points=_points_array(points)
+    if (not len(points) or not np.isfinite(voxel_size) or voxel_size<=0
+            or not 0<=trim_percentile<50 or not math.isfinite(yaw)):
+        raise ValueError("invalid fixed-yaw bounds")
+    k=backend()
+    if k is not None and hasattr(k,"gravity_obb_bounds"):
+        return k.gravity_obb_bounds(points,voxel_size,trim_percentile,yaw)
     c,s = math.cos(yaw),math.sin(yaw)
     basis = np.array([[c,-s,0.],[s,c,0.],[0.,0.,1.]])
     local=(points-points[0])@basis
     lo,hi=np.percentile(local,[trim_percentile,100.-trim_percentile],axis=0)
     center=points[0]+basis@((lo+hi)/2.)
     dimensions=hi-lo+voxel_size*np.array([abs(c)+abs(s),abs(c)+abs(s),1.])
-    return BoxFit(BoxStatus.VALID,center,dimensions,yaw=yaw,supported_points=n,**stats)
+    return center,dimensions
 
 
 def _digest(a):

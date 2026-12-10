@@ -1689,6 +1689,15 @@ PYBIND11_MODULE(_native, m) {
   m.def("classify_object_projection",&classify_object_projection);
   m.def("object_box_iou_matrix",&object_box_iou_matrix);
   m.def("object_3d_candidates",&object_3d_candidates);
+  m.def("gravity_obb_bounds",[](Points points,double voxel,double trim,double yaw){
+    const auto n=rows_of(points,"object points");
+    std::array<double,6> bounds;
+    {py::gil_scoped_release release;bounds=supermap_kernels::gravity_obb_bounds(points.data(),n,voxel,trim,yaw);}
+    auto center=py::array_t<double>(3),dimensions=py::array_t<double>(3);
+    std::copy_n(bounds.begin(),3,center.mutable_data());
+    std::copy_n(bounds.begin()+3,3,dimensions.mutable_data());
+    return py::make_tuple(center,dimensions);
+  });
   m.def("object_surface_normals",&object_surface_normals,py::arg("points"),py::arg("radius"),
     py::arg("max_neighbors"),py::arg("min_neighbors"),py::arg("min_planarity"));
   m.def("fit_gravity_object_box",&fit_gravity_object_box,py::arg("points"),py::arg("normals"),py::arg("reliable"),

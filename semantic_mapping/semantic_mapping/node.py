@@ -76,7 +76,7 @@ from semantic_mapping.dense_cloud import rigid_transform
 from semantic_mapping.dense_cloud_io import (
     AnnotationLimits, camera_labels_from_msg, decode_mask_runs, _transform_msg_to_se3,
 )
-from semantic_mapping import native, object_records, oriented_boxes
+from semantic_mapping import native, object_records, oriented_boxes, persistent_obb
 from semantic_mapping.geometry_utils import invert_se3, occlusion_grid_for, rasterize_depth, transform_points
 from semantic_mapping.pipeline import FrameResult, PipelineConfig, SemanticMappingPipeline
 from semantic_mapping.pose_graph import (
@@ -411,9 +411,13 @@ class SemanticMappingNode(AutostartLifecycleNode):
         d("pose_correction_topic", "", "Optional correction field for capture-provenance object observations.")
         d("obj_points_topic", "obj_points", "Label-coloured object points (latched).")
         d("obj_boxes_topic", "obj_boxes", "RViz MarkerArray of object boxes and labels (latched).")
-        d("object_box_mode", "aabb", "aabb or normal_obb_shadow (observed gravity-aligned envelopes; no association changes).")
-        d("obj_obb_topic", "object_obb", "Shadow oriented-box wireframes and observed centers (latched).")
-        d("obj_obb_details_topic", "object_obb_details", "Shadow fit confidence and measured-support JSON (latched).")
+        d("object_box_mode", "aabb", "aabb, normal_obb_shadow, or normal_obb (persistent observed envelopes; AABB association unchanged).")
+        d("obj_obb_topic", "object_obb", "Observed oriented-box wireframes and centers (latched).")
+        d("obj_obb_details_topic", "object_obb_details", "Observed fit confidence, state, and measured-support JSON (latched).")
+        d("obj_obb_typed_topic", "object_obb_current", "Current persistent observed OBB Detection3DArray (not localization landmarks).")
+        d("obb_show_history", False, "Show explicitly historical, placed OBBs in persistent mode.")
+        for name,value in vars(persistent_obb.ObbTemporalPolicy()).items():
+            d("obb_"+name,value,"Persistent oriented box policy: "+name)
         for name, value in vars(oriented_boxes.ObbPolicy()).items():
             d("obb_" + name, value, "Oriented object box policy: " + name)
         d("objects_topic", "objects", "vision_msgs/Detection3DArray of mapped objects (latched).")
@@ -640,18 +644,25 @@ class SemanticMappingNode(AutostartLifecycleNode):
 
         self.pipeline = SemanticMappingPipeline(self._build_pipeline_config())
         self._object_box_mode = self._param_str("object_box_mode")
-        if self._object_box_mode not in ("aabb", "normal_obb_shadow"):
-            raise ValueError("object_box_mode must be aabb or normal_obb_shadow")
-        self._obb_cache = (oriented_boxes.OrientedBoxCache(oriented_boxes.ObbPolicy(
-            **{name: self._param("obb_" + name) for name in vars(oriented_boxes.ObbPolicy())}))
-            if self._object_box_mode == "normal_obb_shadow" else None)
-        self._obb_marker_ids = set()
-        self._obb_reset_pending = True
-        self._obb_metrics = {}
-        if self._obb_cache is not None:
-            self.get_logger().info("Shadow normal-aligned object boxes: " +
-                ("native CPU" if oriented_boxes.backend() is not None else "reference CPU") +
+        if self._object_box_mode not in ("aabb", "normal_obb_shadow", "normal_obb"):
+            raise ValueError("object_box_mode must be aabb, normal_obb_shadow, or normal_obb")
+        self._obb_cache = None
+        self._obb_show_history=bool(self._param("obb_show_history"))
+        if self._object_box_mode!="aabb":
+            normal_policy=oriented_boxes.ObbPolicy(
+                **{name:self._param("obb_"+name) for name in vars(oriented_boxes.ObbPolicy())})
+            if self._object_box_mode=="normal_obb_shadow":
+                self._obb_cache=oriented_boxes.OrientedBoxCache(normal_policy)
+            else:
+                temporal=persistent_obb.ObbTemporalPolicy(
+                    **{name:self._param("obb_"+name) for name in vars(persistent_obb.ObbTemporalPolicy())})
+                self.pipeline.enable_persistent_obb(normal_policy,temporal,persistent_obb.ObbContext(self.world_frame))
+            self.get_logger().info("Normal-aligned object boxes ("+self._object_box_mode+"): "+
+                ("native CPU" if oriented_boxes.backend() is not None else "reference CPU")+
                 "; fixed world-frame +Z, AABB association unchanged")
+        self._obb_marker_ids=set()
+        self._obb_reset_pending=True
+        self._obb_metrics={}
         # Initialize the selected external rasterizer before subscribing.
         # In particular, CUDA context/stream startup should not consume a
         # qualified capture or block the first active observation callback.
@@ -976,9 +987,11 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self.obj_points_pub = self._publisher(PointCloud2, "obj_points_topic", _MAP_QOS)
         self.obj_boxes_pub = self._publisher(MarkerArray, "obj_boxes_topic", _MAP_QOS)
         self.obj_obb_pub = (self._publisher(MarkerArray, "obj_obb_topic", _MAP_QOS)
-                            if self._obb_cache is not None else None)
+                            if self._object_box_mode!="aabb" else None)
         self.obj_obb_details_pub = (self._publisher(String, "obj_obb_details_topic", _MAP_QOS)
-                                    if self._obb_cache is not None else None)
+                                    if self._object_box_mode!="aabb" else None)
+        self.obj_obb_typed_pub=(self._publisher(Detection3DArray,"obj_obb_typed_topic",_MAP_QOS)
+                                if self._object_box_mode=="normal_obb" else None)
         self.objects_pub = self._publisher(Detection3DArray, "objects_topic", _MAP_QOS)
         self.annotated_image_pub = self._publisher(Image, "annotated_image_topic", _IMAGE_QOS)
         self.semantic_image_pub = (
@@ -1098,11 +1111,15 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._last_input_stamp = self._last_detector_stamp = self._last_publish_stamp = -float("inf")
         self._last_external_cloud_stamp = -float("inf")
         self._last_capture_session = None
-        if getattr(self, "_obb_cache", None) is not None:
-            self._obb_cache.clear()
+        if getattr(self, "_object_box_mode", "aabb")!="aabb":
+            if self._obb_cache is not None:
+                self._obb_cache.clear()
+            tracker=getattr(getattr(self,"pipeline",None),"_obb_tracker",None)
+            if tracker is not None:
+                tracker.clear()
             self._obb_marker_ids.clear()
-            self._obb_reset_pending = True
-            self._obb_metrics = {}
+            self._obb_reset_pending=True
+            self._obb_metrics={}
 
     def _restart_clock_epoch(self) -> None:
         """Time went backwards: forget queued input and let the pipeline accept the new
@@ -1190,6 +1207,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
             self.obj_obb_details_pub.publish(String(data=json.dumps({"world_frame": self.world_frame,
                                                                    "objects": []})))
             self._obb_reset_pending = False
+            if self.obj_obb_typed_pub is not None:
+                self.obj_obb_typed_pub.publish(Detection3DArray(header=header))
         self.objects_pub.publish(Detection3DArray(header=header))
         self._marker_reset_pending = False
 
@@ -1570,7 +1589,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
                for c in self._capture_registry.captures.values()):
             raise ValueError("saved captures disagree with the graph's odometry sessions")
         delta, replacements = self._capture_registry.plan(field, self.pipeline.used_captures())
-        changed = self.pipeline.apply_pose_corrections(delta)
+        changed = self.pipeline.apply_pose_corrections(delta,obb_context=persistent_obb.ObbContext(
+            field.world_frame,field.graph_id,int(field.revision)))
         self._capture_registry.commit(replacements, self.pipeline.used_captures())
         self._pending_pose_provenance = None
         return changed
@@ -1594,15 +1614,20 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 self._pose_graph_blocked = False
                 if previous is not None and field.revision <= previous.revision:
                     return
+                restoring=self._pending_pose_provenance is not None
                 restored = self._restore_pose_provenance(field)
+                restored_obb=restoring and self.pipeline._obb_correction_changed
                 delta, replacements = self._capture_registry.plan(
                     field, self.pipeline.used_captures(), translation_tol=.005, rotation_tol=.0001)
-                changed = self.pipeline.apply_pose_corrections(delta) or restored
+                changed = self.pipeline.apply_pose_corrections(delta,obb_context=persistent_obb.ObbContext(
+                    field.world_frame,field.graph_id,int(field.revision))) or restored
+                obb_changed=restored_obb or self.pipeline._obb_correction_changed
                 self._capture_registry.commit(replacements, self.pipeline.used_captures())
                 self._correction_field = field
                 if changed:
                     self._pose_graph_rebuilds += 1
                     self._pose_graph_corrected_captures += len(delta)
+                if changed or obb_changed:
                     if self._last_result is not None:
                         self._last_result.scene_graph = self.pipeline.build_graph()
                         self._cloud_signature = None
@@ -2156,13 +2181,17 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._publish_object_points(result, header)
         self._publish_object_boxes(result, header, displayed)
         self._publish_objects(header, displayed)
-        if self._obb_cache is not None:
+        if self.obj_obb_pub is not None:
             try:
-                self._publish_oriented_boxes(header, displayed)
+                if self._object_box_mode=="normal_obb":
+                    self._publish_persistent_oriented_boxes(header,displayed)
+                else:
+                    self._publish_oriented_boxes(header, displayed)
             except Exception as exc:
                 # Shadow output failures cannot reject an already committed
                 # AABB observation or suppress its association message.
-                self._obb_cache.clear()
+                if self._obb_cache is not None:
+                    self._obb_cache.clear()
                 self._obb_reset_pending = True
                 self._obb_metrics = {"errors": self._obb_metrics.get("errors",0)+1}
                 self.get_logger().warning(f"shadow OBB publication failed: {exc}", throttle_duration_sec=5.)
@@ -2322,6 +2351,88 @@ class SemanticMappingNode(AutostartLifecycleNode):
             "pose_graph_revision": self._correction_field.revision if self._correction_field else 0,
             "objects": details}, allow_nan=False)))
         self._obb_marker_ids = valid_ids
+
+    def _publish_persistent_oriented_boxes(self,header:Header,displayed:list)->None:
+        """Versioned observed-envelope output; typed current only, never landmark-qualified."""
+        from semantic_mapping.persistent_obb import ObbPhase
+        objects=list(displayed)
+        if self._obb_show_history:
+            present={o.instance_id for o in objects}
+            objects.extend(o for o in self.pipeline.object_map.objects.values()
+                           if o.instance_id not in present and o.obb_state is not None)
+        markers=MarkerArray()
+        typed=Detection3DArray(header=header)
+        if self._obb_reset_pending:
+            markers.markers.append(Marker(header=header,action=Marker.DELETEALL))
+            self._obb_marker_ids.clear()
+            self._obb_reset_pending=False
+        colors={ObbPhase.CURRENT:(.12,.95,1.,.95),ObbPhase.RETAINED:(.25,.55,1.,.8),
+                ObbPhase.PROVISIONAL:(1.,.72,.12,.9),ObbPhase.HISTORICAL:(.65,.65,.65,.55)}
+        details=[];shown=set()
+        for obj in objects:
+            state=obj.obb_state
+            if state is None:
+                continue
+            phase=state.phase
+            estimate=(state.candidate if phase==ObbPhase.PROVISIONAL else
+                      state.estimate if state.placement_valid else None)
+            # Independent map state metadata, including the last accepted
+            # estimate if the candidate is waiting for confirmation.
+            details.append({"id":obj.instance_id,"label":obj.label,"status":phase.value,
+                            "reason":state.reason,"generation":state.generation,"pending_hits":state.pending_hits,
+                            "placement_valid":state.placement_valid,"record":persistent_obb.state_record(state),
+                            "observed_center":list(estimate.center) if estimate else None,
+                            "dimensions":list(estimate.dimensions) if estimate else None,
+                            "yaw":estimate.yaw if estimate else None,"localization_qualified":False})
+            if (estimate is None or phase not in colors or
+                    (phase==ObbPhase.HISTORICAL and not self._obb_show_history) or
+                    (phase!=ObbPhase.PROVISIONAL and not state.placement_valid)):
+                continue
+            i=obj.instance_id;shown.add(i)
+            if estimate.context.world_frame!=header.frame_id:
+                shown.discard(i)
+                continue
+            marker=Marker(header=header,ns="observed_obb",id=i,type=Marker.LINE_LIST,action=Marker.ADD)
+            marker.pose.position.x,marker.pose.position.y,marker.pose.position.z=estimate.center
+            (marker.pose.orientation.x,marker.pose.orientation.y,
+             marker.pose.orientation.z,marker.pose.orientation.w)=estimate.quaternion
+            marker.scale.x=.025
+            r,g,b,a=colors[phase];marker.color=ColorRGBA(r=r,g=g,b=b,a=a)
+            half=np.asarray(estimate.dimensions)/2.
+            corners=[Point(x=float(x*half[0]),y=float(y*half[1]),z=float(z*half[2]))
+                     for x in (-1,1) for y in (-1,1) for z in (-1,1)]
+            marker.points=[corners[k] for j in range(8) for axis in (1,2,4)
+                           if not j&axis for k in (j,j|axis)]
+            markers.markers.append(marker)
+            center=Marker(header=header,ns="observed_centroid",id=i,type=Marker.SPHERE,action=Marker.ADD)
+            center.pose.position=marker.pose.position
+            center.pose.orientation.w=1.
+            center.scale.x=center.scale.y=center.scale.z=.10
+            center.color=marker.color
+            markers.markers.append(center)
+            if (phase==ObbPhase.CURRENT and obj.status==ObjectStatus.ACTIVE and
+                    self.pipeline.object_map.has_trusted_geometry(obj)):
+                detection=Detection3D(header=header,id=str(i))
+                detection.bbox.center=marker.pose
+                detection.bbox.size.x,detection.bbox.size.y,detection.bbox.size.z=estimate.dimensions
+                for label,score in sorted(obj.label_belief.items(),key=lambda p:p[1],reverse=True)[:_MAX_HYPOTHESES]:
+                    hypothesis=ObjectHypothesisWithPose()
+                    hypothesis.hypothesis.class_id=str(label)
+                    hypothesis.hypothesis.score=float(score)
+                    hypothesis.pose.pose=marker.pose
+                    detection.results.append(hypothesis)
+                typed.detections.append(detection)
+        for i in sorted(self._obb_marker_ids-shown):
+            for ns in ("observed_obb","observed_centroid"):
+                markers.markers.append(Marker(header=header,ns=ns,id=i,action=Marker.DELETE))
+        self.obj_obb_pub.publish(markers)
+        self.obj_obb_typed_pub.publish(typed)
+        self.obj_obb_details_pub.publish(String(data=json.dumps({"world_frame":header.frame_id,
+            "stamp":_stamp_to_seconds(header.stamp),
+            "pose_graph_revision":self._correction_field.revision if self._correction_field else 0,
+            "objects":details},allow_nan=False)))
+        self._obb_marker_ids=shown
+        self._obb_metrics=dict(self.pipeline._obb_tracker.last_metrics)
 
     def _publish_objects(self, header: Header, displayed: list) -> None:
         """Typed map output (R12): one Detection3D per object, its box in the world frame."""

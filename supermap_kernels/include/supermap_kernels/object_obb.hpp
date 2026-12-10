@@ -35,6 +35,11 @@ struct ObjectObb {
   bool valid()const noexcept{return status==ObjectObbStatus::Valid;}
 };
 
+// Robust observed bounds in a caller-selected, gravity-aligned yaw basis.
+// Output is center xyz followed by local dimensions xyz.
+std::array<double,6> gravity_obb_bounds(const double* points,std::size_t count,
+    double voxel_size,double trim_percentile,double yaw);
+
 // Sign/orthogonal-axis-invariant robust direction consensus, spatially
 // capped patch weights and robust bounds in the estimated local basis.
 // previous_yaw chooses only an equivalent axis representative; it cannot

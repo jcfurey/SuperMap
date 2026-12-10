@@ -133,5 +133,6 @@ except ImportError:
 
 try:
     from supermap_kernels._native import object_surface_normals, fit_gravity_object_box  # noqa: F401
+    from supermap_kernels._native import gravity_obb_bounds  # noqa: F401
 except ImportError:
     pass

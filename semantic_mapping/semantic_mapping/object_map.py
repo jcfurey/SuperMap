@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 
-from semantic_mapping import geometric_consistency as gc, native, object_records
+from semantic_mapping import geometric_consistency as gc, native, object_records, persistent_obb
 from semantic_mapping.association import DEFAULT_LABEL_MIN_MASS, beliefs_compatible
 from semantic_mapping import semantic_fusion as sf
 from semantic_mapping.appearance import cosine_similarity, update_running_embedding
@@ -294,6 +294,7 @@ class ObjectMap:
         if instance.status != ObjectStatus.UNLOCALIZED:
             self.stats["unlocalized_boxes"] += 1
         instance.status = ObjectStatus.UNLOCALIZED if instance.geometry_stamp is not None else ObjectStatus.TENTATIVE
+        instance.obb_state = persistent_obb.historical(instance.obb_state,"geometry_untrusted")
         instance.geometry_hits = 0
         instance.geometry_match_stamps = []
         instance.motion_tracks.clear()
@@ -955,6 +956,7 @@ class ObjectMap:
                 instance.geometry_match_stamps = []
             if dynamic:
                 # Latest supported body, not its swept historical volume.
+                instance.obb_state = persistent_obb.historical(instance.obb_state,"body_replaced")
                 object_records.cleared(instance)
             else:
                 self._reinforce_support(instance, new_points_world, K, T_world_from_cam, depth_image)
@@ -1009,6 +1011,7 @@ class ObjectMap:
                 instance.geometry_hits = 0
                 instance.geometry_match_stamps = []
             instance.motion_tracks.clear()
+            instance.obb_state = persistent_obb.historical(instance.obb_state,"body_replaced")
             object_records.cleared(instance)
         self.update_matched(
             instance, init_track(detection.bbox), new_points_world, detection, stamp, K, T_world_from_cam, depth_image,
@@ -1216,10 +1219,13 @@ class ObjectMap:
         geometry_hits = max(keep.geometry_hits, drop.geometry_hits,
                             keep.geometry_hits + drop.geometry_hits - shared_geometry)
         geometry_stamps = _recent_matches(keep.geometry_match_stamps + drop.geometry_match_stamps)
+        prior_obb = keep.obb_state
+        merged_obb = keep.obb_state or drop.obb_state
         if self.is_dynamic(keep) or self.is_dynamic(drop):
             # Preserve the oldest ID without reviving an older body position.
             newest = max((keep, drop), key=lambda o: (o.geometry_stamp if o.geometry_stamp is not None else -np.inf,
                                                      len(o.points_world)))
+            merged_obb = newest.obb_state
             object_records.copy_geometry(keep, newest, copy=True)
             keep.bbox3d = newest.bbox3d.copy()
             keep.geometry_stamp = newest.geometry_stamp
@@ -1297,6 +1303,7 @@ class ObjectMap:
             keep.track = drop.track
         if _STATUS_RANK[drop.status] > _STATUS_RANK[keep.status]:
             keep.status = drop.status
+        keep.obb_state=persistent_obb.transferred(prior_obb,merged_obb,"duplicate_merge")
         del self.objects[drop.instance_id]
 
     def merge_duplicates(self, iou_threshold: float = 0.3, distance_threshold: float = 0.25,
@@ -1438,6 +1445,7 @@ class ObjectMap:
     def _absorb_relocated(self, keep: ObjectInstance, moved: ObjectInstance) -> None:
         """``keep`` (retired) takes over ``moved``'s geometry and tracking state."""
         object_records.copy_geometry(keep, moved, copy=False)
+        keep.obb_state=persistent_obb.transferred(keep.obb_state,moved.obb_state,"relocated_body")
         keep.box_capture = moved.box_capture
         keep.box_corners = moved.box_corners
         keep.bbox3d = moved.bbox3d
@@ -1495,6 +1503,9 @@ class ObjectMap:
             instance.frames_since_seen += 1
             if instance.frames_since_seen > grace_period_frames and instance.points_world.shape[0] > 0:
                 object_records.cleared(instance)
+            if instance.obb_state is not None and instance.obb_state.phase in (
+                    persistent_obb.ObbPhase.CURRENT,persistent_obb.ObbPhase.RETAINED,persistent_obb.ObbPhase.PROVISIONAL):
+                instance.obb_state=persistent_obb.historical(instance.obb_state,"disappeared")
         evicted: list[int] = []
         if len(retired) > max_retired:
             for instance in sorted(retired, key=lambda o: o.latest_stamp)[: len(retired) - max_retired]:
@@ -1516,6 +1527,7 @@ class ObjectMap:
             obj.match_stamps = [stamp + offset for stamp in obj.match_stamps]
             obj.geometry_match_stamps = [stamp + offset for stamp in obj.geometry_match_stamps]
             obj.motion_tracks.clear()
+            obj.obb_state=persistent_obb.shift_stamps(obj.obb_state,offset)
             obj.trajectory = [(stamp + offset, center, status) for stamp, center, status in obj.trajectory]
 
     def newest_stamp(self) -> float | None:

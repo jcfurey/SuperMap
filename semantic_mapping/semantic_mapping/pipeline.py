@@ -32,6 +32,7 @@ from semantic_mapping.geometry_utils import (
     parse_size_limits,
     transform_points,
 )
+from semantic_mapping import persistent_obb
 from semantic_mapping.object_map import ObjectMap
 from semantic_mapping.types import Detection2D, ObjectInstance, ObjectStatus, Observation
 
@@ -464,6 +465,8 @@ class SemanticMappingPipeline:
             geometric_consistency=self.config.use_geometric_consistency,
             semantic_fusion=self.config.use_semantic_fusion,
         )
+        self._obb_tracker = None
+        self._obb_correction_changed = False
         self._frame_index = 0
         self._last_stamp: float | None = None
         self._camera_tracks: dict[tuple[int, str], tuple[tracking.TrackKalmanState, float]] = {}
@@ -473,6 +476,9 @@ class SemanticMappingPipeline:
             self.config.appearance_embedder, device=self.config.embedder_device,
             model_name=self.config.clip_model, pretrained=self.config.clip_pretrained,
         )
+
+    def enable_persistent_obb(self, normal_policy, temporal_policy, context):
+        self._obb_tracker=persistent_obb.PersistentObbTracker(normal_policy,temporal_policy,context)
 
     # ------------------------------------------------------------ persistence
     def save(self, path: str | Path, metadata: dict | None = None) -> Path:
@@ -504,6 +510,8 @@ class SemanticMappingPipeline:
                 if self.object_map.has_measured_geometry(obj) and obj.status != ObjectStatus.UNLOCALIZED:
                     obj.bbox3d = self.object_map._instance_bbox(obj)
         self._frame_index = int(header.get("metadata", {}).get("frame_index", 0))
+        if self._obb_tracker is not None:
+            self._obb_tracker.clear()
         self.begin_new_epoch()
         return header
 
@@ -810,6 +818,7 @@ class SemanticMappingPipeline:
             used.update(np.unique(obj.point_capture).tolist())
             used.add(obj.box_capture)
             used.update(obj.trajectory_capture)
+            used.update(persistent_obb.used_anchors(obj.obb_state))
         return used
 
     def clear_pose_provenance(self):
@@ -821,12 +830,25 @@ class SemanticMappingPipeline:
             obj.box_capture = -1
             obj.box_corners = None
             obj.trajectory_capture = []
+            obj.obb_state=persistent_obb.clear_provenance(obj.obb_state)
+        if self._obb_tracker is not None:
+            self._obb_tracker.clear()
+            self._obb_tracker.context=persistent_obb.ObbContext(self._obb_tracker.context.world_frame)
 
-    def apply_pose_corrections(self, deltas):
+    def apply_pose_corrections(self, deltas, *, obb_context=None):
         """Reproject each acquired point and temporal location without changing ID/evidence."""
         from semantic_mapping.pose_graph import apply_point_deltas
         from semantic_mapping import object_records
+        self._obb_correction_changed=False
         if not deltas:
+            if obb_context is not None:
+                for obj in self.object_map.objects.values():
+                    state=obj.obb_state
+                    if not persistent_obb.context_compatible(state,obb_context):
+                        obj.obb_state=persistent_obb.invalidate_context(state)
+                        self._obb_correction_changed=True
+                if self._obb_tracker is not None:
+                    self._obb_tracker.context=obb_context
             return False
         updates = []
         for obj in self.object_map.objects.values():
@@ -854,16 +876,33 @@ class SemanticMappingPipeline:
                 if history_changed:
                     trajectory = [(t, center, status) for (t, _, status), center in zip(obj.trajectory, hist)]
                     changed = True
-            if changed:
-                updates.append((obj, object_records.stage_points(obj, points), box, corners, trajectory))
-        for obj, records, box, corners, trajectory in updates:
+            state=obj.obb_state
+            if state is not None:
+                context=obb_context or (self._obb_tracker.context if self._obb_tracker is not None else
+                    (state.estimate or state.candidate).context if (state.estimate or state.candidate) is not None else
+                    persistent_obb.ObbContext())
+                corrected=dataclasses.replace(obj,points_world=points,bbox3d=box)
+                state=persistent_obb.stage_correction(obj,corrected,self.object_map,moved,deltas,context,self._obb_tracker)
+            if changed or state is not obj.obb_state:
+                updates.append((obj, object_records.stage_points(obj, points), box, corners, trajectory,state,changed))
+        canonical_changed=False
+        for obj, records, box, corners, trajectory,state,changed in updates:
             if records is not None:
                 object_records.commit(obj, records)
-            obj.bbox3d, obj.box_corners, obj.trajectory = box, corners, trajectory
-            obj.motion_tracks.clear()
-        if updates:
+            if changed:
+                obj.bbox3d, obj.box_corners, obj.trajectory = box, corners, trajectory
+                obj.motion_tracks.clear()
+                canonical_changed=True
+            if state is not obj.obb_state:
+                obj.obb_state=state
+                self._obb_correction_changed=True
+        if canonical_changed:
             self.object_map.discard_prepared_evidence()
-        return bool(updates)
+        if self._obb_tracker is not None:
+            if obb_context is not None:
+                self._obb_tracker.context=obb_context
+            self._obb_tracker.clear()
+        return canonical_changed
 
     def build_graph(self):
         """Rebuild spatial relations after a graph correction, with no synthetic observation."""
@@ -1291,8 +1330,23 @@ class SemanticMappingPipeline:
         t_update = time.perf_counter()
 
         graph = self.build_graph()
-
         t_graph = time.perf_counter()
+        if self._obb_tracker is not None:
+            try:
+                self._obb_tracker.update(self.object_map,float(observation.stamp),observation.capture_id)
+            except Exception:
+                # OBB geometry is an independent extension. No optional fit
+                # failure may invalidate an already-completed AABB frame.
+                self._obb_tracker.clear()
+                self._obb_tracker.last_metrics={"errors":1}
+                for obj in self.object_map.objects.values():
+                    obj.obb_state=persistent_obb.historical(obj.obb_state,"fit_error")
+        else:
+            for obj in self.object_map.objects.values():
+                if obj.obb_state is not None and obj.obb_state.phase in (
+                        persistent_obb.ObbPhase.CURRENT,persistent_obb.ObbPhase.RETAINED,persistent_obb.ObbPhase.PROVISIONAL):
+                    obj.obb_state=persistent_obb.historical(obj.obb_state,"obb_disabled")
+        t_obb=time.perf_counter()
 
         return FrameResult(
             objects=list(self.object_map.objects.values()),
@@ -1307,6 +1361,7 @@ class SemanticMappingPipeline:
                 "associate": t_associate - t_backproject,
                 "map_update": t_update - t_associate,
                 "scene_graph": t_graph - t_update,
-                "total": t_graph - t_start,
+                "total": t_obb - t_start if self._obb_tracker is not None else t_graph - t_start,
+                **({"obb":t_obb-t_graph} if self._obb_tracker is not None else {}),
             },
         )

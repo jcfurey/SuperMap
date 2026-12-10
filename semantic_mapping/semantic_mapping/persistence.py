@@ -48,6 +48,7 @@ from pathlib import Path
 import numpy as np
 
 from semantic_mapping.object_map import ObjectMap
+from semantic_mapping import persistent_obb
 from semantic_mapping.tracking import current_bbox, init_track
 from semantic_mapping.types import ObjectInstance, ObjectStatus, TrackKalmanState
 
@@ -62,9 +63,9 @@ def _floats(values) -> list[float]:
     return [float(v) for v in np.asarray(values, dtype=np.float64).ravel()]
 
 
-def instance_to_record(obj: ObjectInstance) -> dict:
+def instance_to_record(obj: ObjectInstance, *, include_obb=True) -> dict:
     """Everything about an instance except its per-point arrays, as JSON-safe values."""
-    return {
+    record = {
         "instance_id": int(obj.instance_id),
         "label_belief": {str(k): float(v) for k, v in obj.label_belief.items()},
         "bbox3d": _floats(obj.bbox3d),
@@ -90,6 +91,9 @@ def instance_to_record(obj: ObjectInstance) -> dict:
         "match_stamps": _floats(obj.match_stamps),
         "seen_through_frames": int(obj.seen_through_frames),
     }
+    if include_obb and obj.obb_state is not None:
+        record["obb_state"]=persistent_obb.state_record(obj.obb_state)
+    return record
 
 
 def instance_from_record(
@@ -131,12 +135,14 @@ def instance_from_record(
         embedding_count=int(record.get("embedding_count", 0)),
         match_stamps=[float(s) for s in record.get("match_stamps", [])],
         seen_through_frames=int(record.get("seen_through_frames", 0)),
+        obb_state=persistent_obb.state_from_record(record["obb_state"]) if "obb_state" in record else None,
     )
 
 
 def prepare_for_resume(obj: ObjectInstance) -> None:
     """Make a restored instance safe to track from a fresh, unrelated viewpoint."""
     obj.track = init_track(current_bbox(obj.track))
+    obj.obb_state=persistent_obb.historical(obj.obb_state,"restored_requires_measurement")
     if obj.status == ObjectStatus.ACTIVE:
         obj.status = ObjectStatus.OCCLUDED
 
@@ -258,22 +264,40 @@ def load_map(path: str | Path, object_map: ObjectMap, resume: bool = True, valid
                     or len(obj.trajectory_capture) not in (0, len(obj.trajectory))
                     or (obj.box_corners is not None and not np.isfinite(obj.box_corners).all())):
                 raise ValueError(f"instance {instance_id}: invalid box/trajectory provenance")
-            if resume:
-                prepare_for_resume(obj)
+            if (obj.obb_state is not None and obj.obb_state.phase in (
+                    persistent_obb.ObbPhase.CURRENT,persistent_obb.ObbPhase.RETAINED)
+                    and (obj.status not in (ObjectStatus.ACTIVE,ObjectStatus.OCCLUDED) or not len(obj.points_world))):
+                raise ValueError("current persistent OBB lacks current object geometry")
             objects[instance_id] = obj
 
-    provenance = header.get("metadata", {}).get("pose_provenance")
+    metadata=header.get("metadata",{})
+    provenance = metadata.get("pose_provenance")
+    for obj in objects.values():
+        if obj.obb_state is None:
+            continue
+        for estimate in (obj.obb_state.estimate,obj.obb_state.candidate):
+            if estimate is None:
+                continue
+            if "world_frame" in metadata and estimate.context.world_frame!=metadata["world_frame"]:
+                raise ValueError("saved OBB world frame mismatch")
+            if provenance is not None and estimate.anchors and (
+                    estimate.context.graph_id!=provenance["graph_id"]
+                    or estimate.context.graph_revision>provenance["revision"]):
+                raise ValueError("saved OBB belongs to a different or newer graph")
     if provenance is not None:
         from semantic_mapping.pose_graph import CaptureRegistry
         registry = CaptureRegistry.from_record(provenance)
         used = {i for obj in objects.values()
-                for i in (*np.unique(obj.point_capture), obj.box_capture, *obj.trajectory_capture) if i >= 0}
+                for i in (*np.unique(obj.point_capture), obj.box_capture, *obj.trajectory_capture,
+                          *persistent_obb.used_anchors(obj.obb_state)) if i >= 0}
         if not used <= registry.captures.keys():
             raise ValueError("saved capture registry does not cover all geometry anchors")
     if validate_header is not None:
         validate_header(header)
     from semantic_mapping import object_records
     for obj in objects.values():
+        if resume:
+            prepare_for_resume(obj)
         object_records.adopt(obj)
     object_map.objects = objects
     object_map._next_id = max(int(header.get("next_instance_id", 1)), *(i + 1 for i in objects), 1)
