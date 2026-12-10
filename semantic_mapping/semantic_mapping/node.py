@@ -51,7 +51,7 @@ import rclpy.time
 import tf2_ros
 import yaml
 from diagnostic_msgs.msg import DiagnosticStatus
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import Point, PoseStamped
 from message_filters import ApproximateTimeSynchronizer, Subscriber
 from nav_msgs.msg import Odometry, Path
 from rcl_interfaces.msg import SetParametersResult
@@ -76,7 +76,7 @@ from semantic_mapping.dense_cloud import rigid_transform
 from semantic_mapping.dense_cloud_io import (
     AnnotationLimits, camera_labels_from_msg, decode_mask_runs, _transform_msg_to_se3,
 )
-from semantic_mapping import native, object_records
+from semantic_mapping import native, object_records, oriented_boxes
 from semantic_mapping.geometry_utils import invert_se3, occlusion_grid_for, rasterize_depth, transform_points
 from semantic_mapping.pipeline import FrameResult, PipelineConfig, SemanticMappingPipeline
 from semantic_mapping.pose_graph import (
@@ -411,6 +411,11 @@ class SemanticMappingNode(AutostartLifecycleNode):
         d("pose_correction_topic", "", "Optional correction field for capture-provenance object observations.")
         d("obj_points_topic", "obj_points", "Label-coloured object points (latched).")
         d("obj_boxes_topic", "obj_boxes", "RViz MarkerArray of object boxes and labels (latched).")
+        d("object_box_mode", "aabb", "aabb or normal_obb_shadow (observed gravity-aligned envelopes; no association changes).")
+        d("obj_obb_topic", "object_obb", "Shadow oriented-box wireframes and observed centers (latched).")
+        d("obj_obb_details_topic", "object_obb_details", "Shadow fit confidence and measured-support JSON (latched).")
+        for name, value in vars(oriented_boxes.ObbPolicy()).items():
+            d("obb_" + name, value, "Oriented object box policy: " + name)
         d("objects_topic", "objects", "vision_msgs/Detection3DArray of mapped objects (latched).")
         d("annotated_image_topic", "semantic_mapping/annotated_image", "Detections drawn on the RGB image.")
         d("semantic_image_topic", "", "PNG of mapped instance masks in camera coordinates. Empty disables it.")
@@ -634,6 +639,19 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._dense_annotation_model = None if self._external_observation_topic else self._configure_dense_annotations()
 
         self.pipeline = SemanticMappingPipeline(self._build_pipeline_config())
+        self._object_box_mode = self._param_str("object_box_mode")
+        if self._object_box_mode not in ("aabb", "normal_obb_shadow"):
+            raise ValueError("object_box_mode must be aabb or normal_obb_shadow")
+        self._obb_cache = (oriented_boxes.OrientedBoxCache(oriented_boxes.ObbPolicy(
+            **{name: self._param("obb_" + name) for name in vars(oriented_boxes.ObbPolicy())}))
+            if self._object_box_mode == "normal_obb_shadow" else None)
+        self._obb_marker_ids = set()
+        self._obb_reset_pending = True
+        self._obb_metrics = {}
+        if self._obb_cache is not None:
+            self.get_logger().info("Shadow normal-aligned object boxes: " +
+                ("native CPU" if oriented_boxes.backend() is not None else "reference CPU") +
+                "; fixed world-frame +Z, AABB association unchanged")
         # Initialize the selected external rasterizer before subscribing.
         # In particular, CUDA context/stream startup should not consume a
         # qualified capture or block the first active observation callback.
@@ -758,6 +776,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
             self._grounding_epoch += 1
             self._object_depth_workspace = None
             self._external_depth_native_timing = None
+            self._obb_cache = None
         self._stop_event.set()
         if hasattr(self, "_grounding_jobs"):
             self._grounding_jobs.put(None)  # wake the grounding worker
@@ -956,6 +975,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
 
         self.obj_points_pub = self._publisher(PointCloud2, "obj_points_topic", _MAP_QOS)
         self.obj_boxes_pub = self._publisher(MarkerArray, "obj_boxes_topic", _MAP_QOS)
+        self.obj_obb_pub = (self._publisher(MarkerArray, "obj_obb_topic", _MAP_QOS)
+                            if self._obb_cache is not None else None)
+        self.obj_obb_details_pub = (self._publisher(String, "obj_obb_details_topic", _MAP_QOS)
+                                    if self._obb_cache is not None else None)
         self.objects_pub = self._publisher(Detection3DArray, "objects_topic", _MAP_QOS)
         self.annotated_image_pub = self._publisher(Image, "annotated_image_topic", _IMAGE_QOS)
         self.semantic_image_pub = (
@@ -1028,6 +1051,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
             stat.add(f"failures.{stage}", str(value))
         for phase,value in getattr(self,"_external_phase_ms",{}).items():
             stat.add(phase,f"{value:.3f}")
+        for key, value in getattr(self, "_obb_metrics", {}).items():
+            stat.add("obb_" + key, str(value))
         stat.add("pending_frames", str(len(self._pending_frames)))
         stat.add("frames_waiting_for_tf", str(len(self._tf_waiting)))
         stat.add("detector_busy", str(self._detector_in_flight is not None))
@@ -1073,6 +1098,11 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._last_input_stamp = self._last_detector_stamp = self._last_publish_stamp = -float("inf")
         self._last_external_cloud_stamp = -float("inf")
         self._last_capture_session = None
+        if getattr(self, "_obb_cache", None) is not None:
+            self._obb_cache.clear()
+            self._obb_marker_ids.clear()
+            self._obb_reset_pending = True
+            self._obb_metrics = {}
 
     def _restart_clock_epoch(self) -> None:
         """Time went backwards: forget queued input and let the pipeline accept the new
@@ -1155,6 +1185,11 @@ class SemanticMappingNode(AutostartLifecycleNode):
     def _publish_marker_reset(self) -> None:
         header = Header(stamp=self.get_clock().now().to_msg(), frame_id=self.world_frame)
         self.obj_boxes_pub.publish(MarkerArray(markers=[Marker(header=header, action=Marker.DELETEALL)]))
+        if self.obj_obb_pub is not None:
+            self.obj_obb_pub.publish(MarkerArray(markers=[Marker(header=header, action=Marker.DELETEALL)]))
+            self.obj_obb_details_pub.publish(String(data=json.dumps({"world_frame": self.world_frame,
+                                                                   "objects": []})))
+            self._obb_reset_pending = False
         self.objects_pub.publish(Detection3DArray(header=header))
         self._marker_reset_pending = False
 
@@ -2121,6 +2156,16 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._publish_object_points(result, header)
         self._publish_object_boxes(result, header, displayed)
         self._publish_objects(header, displayed)
+        if self._obb_cache is not None:
+            try:
+                self._publish_oriented_boxes(header, displayed)
+            except Exception as exc:
+                # Shadow output failures cannot reject an already committed
+                # AABB observation or suppress its association message.
+                self._obb_cache.clear()
+                self._obb_reset_pending = True
+                self._obb_metrics = {"errors": self._obb_metrics.get("errors",0)+1}
+                self.get_logger().warning(f"shadow OBB publication failed: {exc}", throttle_duration_sec=5.)
         # JSON consumers use semantic_mapping.serialization on demand. Do not
         # serialize the entire history here only to discard it at sensor rate.
 
@@ -2212,6 +2257,71 @@ class SemanticMappingNode(AutostartLifecycleNode):
 
         self.obj_boxes_pub.publish(marker_array)
         self._published_marker_ids = node_ids
+
+    def _publish_oriented_boxes(self, header: Header, displayed: list) -> None:
+        """Independent OBB shadow output; never write to an object/evidence record."""
+        markers = MarkerArray()
+        if self._obb_reset_pending:
+            markers.markers.append(Marker(header=header, action=Marker.DELETEALL))
+            self._obb_reset_pending = False
+            self._obb_marker_ids.clear()
+        try:
+            fits = self._obb_cache.evaluate(self.pipeline.object_map, displayed)
+        except Exception as exc:  # a diagnostic overlay must not block the authoritative AABB map
+            self.get_logger().warning(f"shadow OBB computation failed: {exc}", throttle_duration_sec=5.)
+            errors = self._obb_metrics.get("errors", 0) + 1
+            self._obb_cache.clear()
+            self._obb_metrics = {"errors": errors}
+            fits = {}
+        else:
+            self._obb_metrics = dict(self._obb_cache.last_metrics)
+            for status in oriented_boxes.BoxStatus:
+                self._obb_metrics[status.name.lower()] = sum(f.status == status for f in fits.values())
+        valid_ids = {i for i, fit in fits.items() if fit.valid}
+        for i in sorted(self._obb_marker_ids - valid_ids):
+            for ns in ("observed_obb", "observed_centroid"):
+                markers.markers.append(Marker(header=header, ns=ns, id=i, action=Marker.DELETE))
+        details = []
+        for obj in displayed:
+            fit = fits.get(obj.instance_id)
+            if fit is None:
+                continue
+            details.append({"id": obj.instance_id, "label": obj.label, "status": fit.status.name.lower(),
+                            "geometry_stamp": obj.geometry_stamp, "supported_points": fit.supported_points,
+                            "reliable_normals": fit.reliable_normals, "horizontal_normals": fit.horizontal_normals,
+                            "patches": fit.patches, "capture_count": fit.capture_count,
+                            "consensus": fit.consensus, "inlier_fraction": fit.inlier_fraction,
+                            "angular_rms_deg": math.degrees(fit.angular_rms),
+                            "observed_center": fit.center.tolist() if fit.valid else None,
+                            "dimensions": fit.dimensions.tolist() if fit.valid else None,
+                            "yaw": fit.yaw if fit.valid else None, "localization_qualified": False})
+            if not fit.valid:
+                continue
+            i = obj.instance_id
+            marker = Marker(header=header, ns="observed_obb", id=i, type=Marker.LINE_LIST, action=Marker.ADD)
+            marker.pose.position.x, marker.pose.position.y, marker.pose.position.z = map(float, fit.center)
+            marker.pose.orientation.z = math.sin(fit.yaw/2.)
+            marker.pose.orientation.w = math.cos(fit.yaw/2.)
+            marker.scale.x = .025
+            marker.color = ColorRGBA(r=.12, g=.95, b=1., a=.95)
+            half = fit.dimensions/2.
+            corners = [Point(x=float(x*half[0]), y=float(y*half[1]), z=float(z*half[2]))
+                       for x in (-1,1) for y in (-1,1) for z in (-1,1)]
+            marker.points = [corners[k] for a in range(8) for axis in (1,2,4)
+                             if not a & axis for k in (a, a | axis)]
+            markers.markers.append(marker)
+            center = Marker(header=header, ns="observed_centroid", id=i, type=Marker.SPHERE, action=Marker.ADD)
+            center.pose.position = marker.pose.position
+            center.pose.orientation.w = 1.
+            center.scale.x = center.scale.y = center.scale.z = .10
+            center.color = marker.color
+            markers.markers.append(center)
+        self.obj_obb_pub.publish(markers)
+        self.obj_obb_details_pub.publish(String(data=json.dumps({
+            "world_frame": header.frame_id, "stamp": _stamp_to_seconds(header.stamp),
+            "pose_graph_revision": self._correction_field.revision if self._correction_field else 0,
+            "objects": details}, allow_nan=False)))
+        self._obb_marker_ids = valid_ids
 
     def _publish_objects(self, header: Header, displayed: list) -> None:
         """Typed map output (R12): one Detection3D per object, its box in the world frame."""

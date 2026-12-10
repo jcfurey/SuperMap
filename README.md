@@ -608,6 +608,18 @@ Global `SUPERMAP_NATIVE_OBJECT=0` also disables this path. The Python
 instance metadata, identity, track lifecycle, exact calibrated
 transforms, seeded cap and association assignment remain authoritative.
 
+**Observed normal-aligned boxes (O1/O2).** Set
+`object_box_mode:=normal_obb_shadow` on the object node to add native
+CPU object-specific reliable normals, robust map-Z-up oriented-box
+wireframes and observed envelope centers. The shadow mode reuses the
+measured voxel/support selection and caches normals across unchanged
+geometry. It rejects weak or ambiguous directions rather than inventing
+orientation. The AABB map, association, lifecycle and typed object
+output are unchanged. `SUPERMAP_NATIVE_OBJECT_OBB=0` selects the
+NumPy/SciPy shadow reference independently. The optional OBB details
+output reports fit evidence and explicitly marks every envelope as
+not localization qualified.
+
 **Native camera annotation.** The compact C++ projection/visibility path
 (`project_annotation_cpu`, also exported in `camera_annotation.hpp`) now
 runs by default with the compiled kernels. It filters the mapper's valid

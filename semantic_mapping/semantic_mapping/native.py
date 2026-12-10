@@ -147,3 +147,6 @@ def object_depth_workspace():
 # Independent N4.3 ownership/evidence transition ablation. Keep N4.1
 # numerical kernels independently selectable from persistent record state.
 object_record_kernels = object_kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT_STATE", "1") != "0" else None
+
+# O1/O2: optional, independent object normal/OBB numerical backend.
+object_obb_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT_OBB", "1") != "0" else None

@@ -23,6 +23,7 @@
 #include "supermap_kernels/object_geometry.hpp"
 #include "supermap_kernels/object_depth.hpp"
 #include "supermap_kernels/object_records.hpp"
+#include "supermap_kernels/object_obb.hpp"
 #include "spatial_grid.hpp"
 #include "surface_math.hpp"
 #include "supermap_kernels/pinhole_projection.hpp"
@@ -1220,6 +1221,40 @@ py::tuple object_3d_candidates(Points objects,Points detections,Flags compatible
   return py::make_tuple(vector_array(std::move(out.iou)).reshape({no,nd}), object_flags(out.admissible).reshape({no,nd}));
 }
 
+py::tuple object_surface_normals(Points points,double radius,int max_neighbors,int min_neighbors,double min_planarity){
+  const auto n=rows_of(points,"object points");
+  supermap_kernels::ObjectNormalCloud out;
+  {py::gil_scoped_release release;
+   out=supermap_kernels::object_surface_normals(points.data(),n,radius,max_neighbors,min_neighbors,min_planarity);}
+  return py::make_tuple(vector_array(std::move(out.normals)).reshape({n,static_cast<Index>(3)}),
+    object_flags(out.reliable),vector_array(std::move(out.planarity)),vector_array(std::move(out.neighbors)));
+}
+py::dict fit_gravity_object_box(Points points,Points normals,
+    py::array_t<std::uint8_t,py::array::c_style|py::array::forcecast> reliable,Points planarity,Points weights,
+    double voxel_size,double trim_percentile,double patch_size,double patch_vote_cap,double min_horizontal,
+    double angular_tolerance,double min_consensus,double min_inlier_fraction,std::size_t min_normals,
+    std::size_t min_patches,double previous_yaw){
+  const auto n=rows_of(points,"object points");
+  if(rows_of(normals,"object normals")!=n||reliable.ndim()!=1||reliable.size()!=n||
+     planarity.ndim()!=1||planarity.size()!=n||weights.ndim()!=1||weights.size()!=n)
+    throw std::invalid_argument("object OBB inputs must align");
+  const supermap_kernels::ObjectObbOptions options{voxel_size,trim_percentile,patch_size,patch_vote_cap,min_horizontal,
+    angular_tolerance,min_consensus,min_inlier_fraction,min_normals,min_patches};
+  supermap_kernels::ObjectObb result;
+  {py::gil_scoped_release release;result=supermap_kernels::fit_gravity_object_box(points.data(),normals.data(),
+     reliable.data(),planarity.data(),weights.data(),n,options,previous_yaw);}
+  py::dict o;
+  o["status"]=static_cast<int>(result.status);
+  auto center=py::array_t<double>(3),dims=py::array_t<double>(3);
+  std::copy(result.center.begin(),result.center.end(),center.mutable_data());
+  std::copy(result.dimensions.begin(),result.dimensions.end(),dims.mutable_data());
+  o["center"]=center;o["dimensions"]=dims;o["yaw"]=result.yaw;o["consensus"]=result.consensus;
+  o["inlier_fraction"]=result.inlier_fraction;o["angular_rms"]=result.angular_rms;
+  o["supported_points"]=result.supported_points;o["reliable_normals"]=result.reliable_normals;
+  o["horizontal_normals"]=result.horizontal_normals;o["patches"]=result.patches;
+  return o;
+}
+
 py::tuple object_3d_candidate_pairs(Points objects,Points detections,Indices offsets,Indices labels,
     Indices detection_labels,double threshold,double margin) {
   if(objects.ndim()!=2||detections.ndim()!=2||objects.shape(1)!=6||detections.shape(1)!=6||
@@ -1654,6 +1689,13 @@ PYBIND11_MODULE(_native, m) {
   m.def("classify_object_projection",&classify_object_projection);
   m.def("object_box_iou_matrix",&object_box_iou_matrix);
   m.def("object_3d_candidates",&object_3d_candidates);
+  m.def("object_surface_normals",&object_surface_normals,py::arg("points"),py::arg("radius"),
+    py::arg("max_neighbors"),py::arg("min_neighbors"),py::arg("min_planarity"));
+  m.def("fit_gravity_object_box",&fit_gravity_object_box,py::arg("points"),py::arg("normals"),py::arg("reliable"),
+    py::arg("planarity"),py::arg("weights"),py::arg("voxel_size"),py::arg("trim_percentile"),py::arg("patch_size"),
+    py::arg("patch_vote_cap"),py::arg("min_horizontal"),py::arg("angular_tolerance"),py::arg("min_consensus"),
+    py::arg("min_inlier_fraction"),py::arg("min_normals"),py::arg("min_patches"),
+    py::arg("previous_yaw")=std::numeric_limits<double>::quiet_NaN());
   m.def("object_3d_candidate_pairs",&object_3d_candidate_pairs);
   m.def("summarize_regions",&summarize_regions,py::arg("points"),py::arg("regions"),py::arg("labels"));
   m.attr("PERSISTENT_GEOMETRY_ACCELERATOR")=true;

@@ -130,3 +130,8 @@ try:
     from supermap_kernels._native import ObjectRecordState, object_3d_candidate_pairs  # noqa: F401
 except ImportError:
     pass
+
+try:
+    from supermap_kernels._native import object_surface_normals, fit_gravity_object_box  # noqa: F401
+except ImportError:
+    pass

@@ -85,7 +85,8 @@ SM_SURFACE_HD inline void symmetric_eigen3(const double m[3][3], double w[3], do
 // indices, nearest first; neighbour(j) gives the j-th), exactly as
 // semantic_mapping.dense_cloud._surface_normals computes them.
 template <class Neighbour>
-SM_SURFACE_HD inline void normal_from(const double* p, std::size_t count, Neighbour neighbour, double* normal, bool* reliable) {
+SM_SURFACE_HD inline void normal_from(const double* p, std::size_t count, Neighbour neighbour, double* normal, bool* reliable,
+                                        double* eigenvalues=nullptr) {
   const double denominator = static_cast<double>((count>1?count:1));
   double mean[3] = {0.0, 0.0, 0.0};
   for (std::size_t j = 0; j < count; ++j)
@@ -102,7 +103,10 @@ SM_SURFACE_HD inline void normal_from(const double* p, std::size_t count, Neighb
     for (int b = 0; b < 3; ++b) cov[a][b] /= denominator;
   double w[3], v[3][3];
   symmetric_eigen3(cov, w, v);
-  for (int d = 0; d < 3; ++d) normal[d] = v[d][0];
+  for (int d = 0; d < 3; ++d) {
+    normal[d] = v[d][0];
+    if(eigenvalues)eigenvalues[d]=w[d];
+  }
   *reliable = count >= 3 && w[1] > 1e-10 && w[0] <= 0.1 * ((w[0] + w[1] + w[2])<1e-12 ? 1e-12 : (w[0] + w[1] + w[2]));
 }
 

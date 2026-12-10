@@ -351,15 +351,31 @@ class ObjectMap:
         caught in one mask) stop inflating it and the box shrinks once they are
         not re-supported. Young instances, moving classes, and instances with
         too few supported points use all points."""
+        return self._bbox(self._box_points(instance))
+
+    def _box_points(self, instance: ObjectInstance, *, with_indices: bool = False):
+        """Existing box support policy; optional read-only aligned selection.
+
+        The shadow fit must not normalize or otherwise mutate authoritative
+        object records. None indices denote the whole original array.
+        """
         points = instance.points_world
+        indices = None
         if (self.tracks_support and instance.hits >= self.bbox_min_support
                 and not self.is_dynamic(instance)):
-            supported = self._support(instance) >= self.bbox_min_support
+            support = (instance.point_support if len(instance.point_support) == len(points) else np.ones(len(points))) \
+                if with_indices else self._support(instance)
+            supported = support >= self.bbox_min_support
             if np.count_nonzero(supported) >= _MIN_SUPPORTED_POINTS:
+                if with_indices:
+                    indices = np.flatnonzero(supported)
                 points = points[supported]
         if self.geometry_cluster_voxel_m > 0 and instance.label not in self.geometry_cluster_exempt_labels:
-            points = points[dominant_spatial_component(points, self.geometry_cluster_voxel_m)]
-        return self._bbox(points)
+            component = dominant_spatial_component(points, self.geometry_cluster_voxel_m)
+            if with_indices:
+                indices = np.flatnonzero(component) if indices is None else indices[component]
+            points = points[component]
+        return (points, indices) if with_indices else points
 
     def _reinforce_support(
         self,
