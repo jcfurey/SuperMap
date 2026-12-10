@@ -202,14 +202,19 @@ def visible_return_indices(scan, intrinsics, min_depth=0., max_depth=math.inf):
     return ids[valid],u[valid],v[valid]
 
 
-def mask_returns(scan, projected, detection):
-    """Interior direct instance pixels only: never filled or held masks."""
+def mask_return_indices(projected, detection):
+    """Source return IDs from direct mask interiors, shared across cameras."""
     if not detection.observed or detection.mask is None:
-        return np.empty((0,3),dtype=np.float64)
+        return np.empty(0,dtype=np.int64)
     ids,u,v=projected
     m=detection.mask
     keep=m[v,u]&m[v,u-1]&m[v,u+1]&m[v-1,u]&m[v+1,u]
-    return np.asarray(scan.points_cloud[ids[keep]],dtype=np.float64)
+    return ids[keep]
+
+
+def mask_returns(scan, projected, detection):
+    """Interior direct instance pixels only: never filled or held masks."""
+    return np.asarray(scan.points_cloud[mask_return_indices(projected,detection)],dtype=np.float64)
 
 
 def _dominant_band(coord, band):

@@ -166,6 +166,8 @@ def test_selects_original_visible_returns_not_lifted_depth_or_mask_edges():
     m=np.zeros_like(depth,dtype=bool);m[5:15,5:15]=True
     d=Detection2D(np.array([5.,5.,15.,15.]),"bench",.9,mask=m)
     projected=visible_return_indices(scan,intr)
+    from semantic_mapping.landmarks import mask_return_indices
+    np.testing.assert_array_equal(mask_return_indices(projected,d),[0,4])
     got=mask_returns(scan,projected,d)
     np.testing.assert_array_equal(got,raw[[0,4]])
     assert not len(mask_returns(scan,projected,replace(d,observed=False)))
