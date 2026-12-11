@@ -23,6 +23,13 @@ from supermap_kernels._native import (  # noqa: F401
     within,
 )
 
+try:
+    from supermap_kernels._native import (  # noqa: F401
+        decode_corrections, explicit_transform, is_rigid_transform,
+    )
+except ImportError:
+    pass
+
 # Additive API: bindings built before the mask decoder remain usable.
 try:
     from supermap_kernels._native import decode_mask_spans  # noqa: F401

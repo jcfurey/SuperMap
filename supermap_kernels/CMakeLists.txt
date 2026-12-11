@@ -17,14 +17,18 @@ find_package(OpenMP COMPONENTS CXX)
 
 # Reusable pure C++ kernel library. Python and future ROS/native users
 # share implementations instead of translating the same loops twice.
-add_library(supermap_kernel_core STATIC src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp src/object_geometry.cpp src/object_depth.cpp src/object_records.cpp src/object_obb.cpp)
+add_library(supermap_kernel_core STATIC
+  src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp
+  src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp
+  src/object_geometry.cpp src/object_depth.cpp src/object_records.cpp src/object_obb.cpp
+  src/pose_graph.cpp)
 set_target_properties(supermap_kernel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(supermap_kernel_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 
 # The Python package supermap_kernels re-exports this compiled module.
-pybind11_add_module(_native src/native.cpp)
+pybind11_add_module(_native src/native.cpp src/pose_graph_bindings.cpp)
 target_link_libraries(_native PRIVATE supermap_kernel_core)
 
 # CUDA is an optional, independently selectable numerical backend.
@@ -93,6 +97,9 @@ else()
   endif()
   if(BUILD_TESTING)
     enable_testing()
+    add_executable(test_pose_graph test/test_pose_graph.cpp)
+    target_link_libraries(test_pose_graph PRIVATE supermap_kernel_core)
+    add_test(NAME native_pose_graph COMMAND test_pose_graph)
     add_executable(test_mask_runs test/test_mask_runs.cpp)
     target_link_libraries(test_mask_runs PRIVATE supermap_kernel_core)
     add_test(NAME native_mask_runs COMMAND test_mask_runs)

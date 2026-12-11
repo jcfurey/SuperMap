@@ -8,11 +8,13 @@ global last-keyframe correction and never the same correction twice.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+from semantic_mapping import native
 from semantic_mapping.dense_cloud import rigid_transform
 from semantic_mapping.geometry_utils import invert_se3, transform_points
 from semantic_mapping.dense_cloud_io import _transform_msg_to_se3
@@ -23,6 +25,8 @@ def stamp_seconds(stamp):
 
 
 def explicit_transform(msg):
+    if native.pose_kernels is not None:
+        return native.pose_kernels.explicit_transform(msg)
     q = np.array([msg.rotation.x, msg.rotation.y, msg.rotation.z, msg.rotation.w])
     p = np.array([msg.translation.x, msg.translation.y, msg.translation.z])
     if not np.isfinite(q).all() or not np.isfinite(p).all() or abs(np.linalg.norm(q) - 1.) > 1e-3:
@@ -61,9 +65,6 @@ class CorrectionField:
                 raise ValueError("keyframe times must be strictly increasing per session")
             poses = np.array([p for _, p in entries])
             self.keyframes[session] = (times, poses)
-            if len(times) > 1:
-                # Subtract the epoch origin for numeric conditioning.
-                self._slerps[session] = Slerp(times - times[0], Rotation.from_matrix(poses[:, :3, :3]))
 
     @classmethod
     def from_msg(cls, msg):
@@ -71,13 +72,18 @@ class CorrectionField:
             raise ValueError("invalid session table")
         if len(msg.keyframes) > 100_000:
             raise ValueError("pose graph keyframe capacity exceeded")
-        return cls(msg.revision, msg.header.frame_id, msg.odometry_frame,
-                   {int(s): stamp_seconds(t) for s, t in zip(msg.sessions, msg.session_starts)},
+        sessions = {int(s): stamp_seconds(t) for s, t in zip(msg.sessions, msg.session_starts)}
+        if native.pose_kernels is not None:
+            field = cls(msg.revision, msg.header.frame_id, msg.odometry_frame, sessions, (),
+                        graph_id=msg.graph_id)
+            field.keyframes = native.pose_kernels.decode_corrections(field.starts, msg.keyframes)
+            return field
+        return cls(msg.revision, msg.header.frame_id, msg.odometry_frame, sessions,
                    [(int(k.session), stamp_seconds(k.stamp), explicit_transform(k.map_from_odometry))
                     for k in msg.keyframes], graph_id=msg.graph_id)
 
     def session_for(self, stamp):
-        i = int(np.searchsorted(self.start_times, float(stamp), side="right")) - 1
+        i = bisect_right(self.start_times, float(stamp)) - 1
         return self.session_ids[i] if i >= 0 else None
 
     def at_many(self, stamps, session):
@@ -88,6 +94,10 @@ class CorrectionField:
         clipped = np.clip(stamps, times[0], times[-1])
         if len(times) == 1:
             return np.repeat(poses[:1], len(stamps), axis=0)
+        if session not in self._slerps:
+            # Build SciPy's SO(3) interpolator only for queried epochs.
+            # Subtract the epoch origin for numeric conditioning.
+            self._slerps[session] = Slerp(times - times[0], Rotation.from_matrix(poses[:, :3, :3]))
         b = np.clip(np.searchsorted(times, clipped, side="right"), 1, len(times) - 1)
         a = b - 1
         u = (clipped - times[a]) / (times[b] - times[a])

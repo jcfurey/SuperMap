@@ -120,6 +120,10 @@ class DenseCloudConfig:
 
 def rigid_transform(value: np.ndarray) -> np.ndarray:
     transform = np.asarray(value, dtype=np.float64)
+    if native.pose_kernels is not None:
+        if not native.pose_kernels.is_rigid_transform(transform):
+            raise ValueError("pose must be a finite, rigid world-from-sensor 4x4 transform")
+        return transform
     if (transform.shape != (4, 4) or not np.isfinite(transform).all()
             or not np.allclose(transform[3], [0, 0, 0, 1])
             or not np.allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), atol=1e-5)
