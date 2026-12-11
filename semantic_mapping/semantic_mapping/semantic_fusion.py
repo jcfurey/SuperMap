@@ -9,7 +9,10 @@ letting the last detection silently overwrite the label.
 """
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
+
+from semantic_mapping import native
 
 if TYPE_CHECKING:
     import numpy as np
@@ -18,6 +21,7 @@ LabelBelief = dict[str, float]
 
 
 P_SELF = 0.85
+P_OTHER = 0.05
 P_SELF_CORROBORATED = 0.95
 NEW_LABEL_PRIOR = 1e-4
 """Mass a label enters an instance's belief with the first time it is observed
@@ -52,7 +56,7 @@ def bayesian_label_update(
     observed_label: str,
     observed_score: float,
     p_self: float = P_SELF,
-    p_other: float = 0.05,
+    p_other: float = P_OTHER,
     new_label_prior: float = NEW_LABEL_PRIOR,
 ) -> LabelBelief:
     """Fuse one detector observation z_t into the instance's label posterior.
@@ -69,22 +73,46 @@ def bayesian_label_update(
     if not belief:
         return new_belief(observed_label, observed_score)
 
+    if hasattr(native.object_record_kernels, "observe_label"):
+        return native.object_record_kernels.observe_label(
+            belief, observed_label, observed_score, p_self, p_other, new_label_prior, 0.)
     working = dict(belief)
     if observed_label not in working:
         working[observed_label] = new_label_prior
 
     effective_p_self = p_other + float(observed_score) * (p_self - p_other)
+    if not all(math.isfinite(x) and x >= 0 for x in (effective_p_self, p_other)):
+        raise ValueError("invalid label likelihood")
 
     unnormalized: LabelBelief = {}
     for label, prior_prob in working.items():
         likelihood = effective_p_self if label == observed_label else p_other
         unnormalized[label] = prior_prob * likelihood
 
-    total = sum(unnormalized.values())
-    if total <= 0.0:
-        return working
+    total = _total_mass(unnormalized)
+    if total == 0.0:
+        # An impossible observation cannot add probability mass. Preserve
+        # the pre-observation distribution without the proposed label.
+        unnormalized = belief
+        total = _total_mass(belief)
+        if total == 0.0:
+            raise ValueError("invalid total label mass")
 
     return {label: value / total for label, value in unnormalized.items()}
+
+
+def _total_mass(belief: LabelBelief) -> float:
+    if any(not math.isfinite(x) or x < 0 for x in belief.values()):
+        raise ValueError("invalid label mass")
+    return math.fsum(belief.values())
+
+
+def fuse_label(belief: LabelBelief, label: str, score: float, p_self: float) -> LabelBelief:
+    """Fuse and prune a matched object's label in one native call."""
+    if hasattr(native.object_record_kernels, "observe_label"):
+        return native.object_record_kernels.observe_label(
+            belief, label, score, p_self, P_OTHER, NEW_LABEL_PRIOR, NEW_LABEL_PRIOR)
+    return prune_low_confidence_labels(bayesian_label_update(belief, label, score, p_self))
 
 
 def prune_low_confidence_labels(belief: LabelBelief, min_prob: float = NEW_LABEL_PRIOR) -> LabelBelief:
@@ -92,7 +120,9 @@ def prune_low_confidence_labels(belief: LabelBelief, min_prob: float = NEW_LABEL
     kept = {label: prob for label, prob in belief.items() if prob >= min_prob}
     if not kept:
         return belief
-    total = sum(kept.values())
+    total = _total_mass(kept)
+    if total == 0.0:
+        raise ValueError("invalid total label mass")
     return {label: prob / total for label, prob in kept.items()}
 
 

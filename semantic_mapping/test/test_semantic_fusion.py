@@ -1,4 +1,37 @@
-from semantic_mapping import semantic_fusion as sf
+import numpy as np
+import pytest
+
+from semantic_mapping import native, semantic_fusion as sf
+
+
+def test_impossible_observation_does_not_inject_probability_mass(monkeypatch):
+    for backend in (native.object_record_kernels, None):
+        monkeypatch.setattr(native, "object_record_kernels", backend)
+        prior = {"chair": .6, "stool": .4}
+        assert sf.bayesian_label_update(prior, "lamp", 0., p_other=0.) == prior
+        with pytest.raises(ValueError):
+            sf.bayesian_label_update(prior, "chair", float("nan"))
+        with pytest.raises(ValueError):
+            sf.prune_low_confidence_labels({"chair": 0.}, min_prob=0.)
+
+
+def test_native_beliefs_preserve_label_order_and_probability(monkeypatch):
+    if not hasattr(native.object_record_kernels, "observe_label"):
+        pytest.skip("native label fusion unavailable")
+    rng = np.random.default_rng(329)
+    labels = ["pear", "tree", "bush", "árbol", "Oak", "pole"]
+    for _ in range(200):
+        rng.shuffle(labels)
+        n = int(rng.integers(1, len(labels)+1))
+        belief = dict(zip(labels[:n], rng.dirichlet(np.full(n, .2)).tolist()))
+        args = (belief, labels[-1], rng.random(), sf.P_SELF_CORROBORATED)
+        result = sf.fuse_label(*args)
+        with monkeypatch.context() as reference:
+            reference.setattr(native, "object_record_kernels", None)
+            expected = sf.fuse_label(*args)
+        assert list(result) == list(expected)
+        np.testing.assert_allclose(list(result.values()), list(expected.values()), rtol=5.e-16)
+        assert sum(result.values()) == pytest.approx(1.)
 
 
 def test_new_belief_is_single_label():

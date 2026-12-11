@@ -154,6 +154,11 @@ if CUDA_COMPILED:
         pass
 
 try:
+    from supermap_kernels._native import assess_body, observe_label, count_evidence  # noqa: F401
+except ImportError:
+    pass
+
+try:
     from supermap_kernels._native import scene_relations  # noqa: F401
 except ImportError:
     pass

@@ -752,25 +752,29 @@ class ObjectMap:
         results = gc.project_and_classify_many(
             K, T_world_from_cam, depth_image, [instance.points_world for instance in chosen], self.tau_eps,
             self.contradiction_window_px)
+        if hasattr(native.object_record_kernels, "count_evidence"):
+            counts = native.object_record_kernels.count_evidence([row[0] for row in results])
+        else:
+            counts = [(int(np.count_nonzero(states == gc.GeometricState.OBSERVABLE)),
+                       int(np.count_nonzero(states == gc.GeometricState.DISAPPEARED)))
+                      for states, _, _ in results]
+        by_id = {instance.instance_id: count for instance, count in zip(chosen, counts)}
+        totals = sum(c for c, _ in by_id.values()), sum(d for _, d in by_id.values())
         self._prepared_evidence = (K, T_world_from_cam, depth_image, {
             instance.instance_id: (instance.points_world, states, pixels)
             for instance, (states, _delta_d, pixels) in zip(chosen, results)
-        }, {
-            instance.instance_id: (int(np.count_nonzero(states == gc.GeometricState.OBSERVABLE)),
-                                   int(np.count_nonzero(states == gc.GeometricState.DISAPPEARED)))
-            for instance, (states, _delta_d, _pixels) in zip(chosen, results)
-        })
+        }, by_id, totals)
 
         if self.guard_scene_inconsistency:
             checked = []
             for obj in chosen:
                 if obj.status not in (ObjectStatus.ACTIVE, ObjectStatus.OCCLUDED) or self.is_dynamic(obj):
                     continue
-                c, d = self._prepared_evidence[4][obj.instance_id]
+                c, d = by_id[obj.instance_id]
                 if c + d >= _MIN_CHECKED_POINTS:
                     checked.append((c, d))
             if (len(checked) >= 2 and sum(c + d for c, d in checked) >= _MIN_VIEW_POINTS
-                    and all(c <= self.disappeared_occupied_fraction * (c + d) for c, d in checked)):
+                    and all(c / (c + d) <= self.disappeared_occupied_fraction for c, d in checked)):
                 self.frame_geometry_conflict = True
                 self.stats["scene_geometry_conflicts"] += 1
 
@@ -989,10 +993,9 @@ class ObjectMap:
                                else ObjectStatus.TENTATIVE)
 
         if self.semantic_fusion:
-            instance.label_belief = sf.bayesian_label_update(
+            instance.label_belief = sf.fuse_label(
                 instance.label_belief, detection.label, detection.score,
                 p_self=sf.P_SELF_CORROBORATED if corroborated else sf.P_SELF)
-            instance.label_belief = sf.prune_low_confidence_labels(instance.label_belief)
         else:
             instance.label_belief = sf.new_belief(detection.label, detection.score)  # the latest detection decides
         if detection.embedding is not None:
@@ -1121,20 +1124,36 @@ class ObjectMap:
         alive = instance.points_world.shape[0]
         if alive == 0 and instance.status == ObjectStatus.TENTATIVE and instance.geometry_stamp is None:
             return  # retain the 2D-only track until its detector-miss budget expires
-        occupied = gc.occupied_fraction(instance.point_log_odds) * alive
-        denominator = alive if self._preserve_compact_body(instance) else alive + instance.points_contradicted
-        fraction = occupied / denominator if denominator else 0.0
         seen_through_long_enough = (self.disappeared_seen_through_frames > 0
                                     and instance.seen_through_frames >= self.disappeared_seen_through_frames)
+        compact = self._preserve_compact_body(instance)
+        lost_geometry = not self.has_measured_geometry(instance) and instance.geometry_stamp is not None
+        can_occlude = instance.status not in (ObjectStatus.TENTATIVE, ObjectStatus.UNLOCALIZED)
+        stale = confirmed < _MIN_CHECKED_POINTS and instance.frames_since_seen > self.max_occlusion_frames
+        if hasattr(native.object_record_kernels, "assess_body"):
+            action = native.object_record_kernels.assess_body(
+                instance.points_world, instance.point_log_odds, instance.point_membership,
+                instance.points_contradicted, self.disappeared_occupied_fraction, self.active_occupied_fraction,
+                self.dynamic_geometry_min_extent_fraction if compact else 0., 4 * self.voxel_size,
+                self.effective_prune_log_odds, self.prune_membership, seen_through_long_enough,
+                lost_geometry, can_occlude, stale)
+            if action == ObjectStatus.UNLOCALIZED:
+                self._lose_geometry(instance)
+            elif action:
+                instance.status = ObjectStatus(action)
+            return
+
+        # Keep integer counts until the final division. Reconstructing a
+        # count from mean * alive can flip an inclusive threshold by one ulp.
+        occupied = int(np.count_nonzero(instance.point_log_odds >= 0.0))
+        denominator = alive if compact else alive + instance.points_contradicted
+        fraction = occupied / denominator if denominator else 0.0
         if alive == 0 or fraction <= self.disappeared_occupied_fraction or self._body_contradicted(instance) \
                 or seen_through_long_enough:
             instance.status = ObjectStatus.DISAPPEARED
-        elif not self.has_measured_geometry(instance) and instance.geometry_stamp is not None:
+        elif lost_geometry:
             self._lose_geometry(instance)
-        elif instance.status not in (ObjectStatus.TENTATIVE, ObjectStatus.UNLOCALIZED) and (
-            fraction < self.active_occupied_fraction
-            or (confirmed < _MIN_CHECKED_POINTS and instance.frames_since_seen > self.max_occlusion_frames)
-        ):
+        elif can_occlude and (fraction < self.active_occupied_fraction or stale):
             instance.status = ObjectStatus.OCCLUDED
 
     def _count_seen_through(self, instance: ObjectInstance, confirmed: int, seen_through: int, unread: int,
@@ -1171,17 +1190,18 @@ class ObjectMap:
         checked = confirmed + seen_through
         if checked < _MIN_CHECKED_POINTS:
             return
-        if confirmed <= self.disappeared_occupied_fraction * checked:
+        share = confirmed / checked
+        if share <= self.disappeared_occupied_fraction:
             agreement = self._view_agreement(instance, K, T_world_from_cam, depth_image)
             if agreement is not None and agreement <= self.disappeared_occupied_fraction:
                 return  # the whole view disagrees with the map: a bad frame, not a removal
             instance.seen_through_frames += 1
             conclusive = (agreement is not None and agreement >= self.active_occupied_fraction
-                          and checked >= self.active_occupied_fraction * (checked + unread)  # the depth read it
-                          and checked >= _MIN_CONCLUSIVE_SHARE * instance.points_world.shape[0])  # not a sliver
+                          and checked / (checked + unread) >= self.active_occupied_fraction
+                          and checked / max(1, len(instance.points_world)) >= _MIN_CONCLUSIVE_SHARE)
             if conclusive:
                 instance.seen_through_frames = max(instance.seen_through_frames, self.disappeared_seen_through_frames)
-        elif confirmed >= self.active_occupied_fraction * checked:
+        elif share >= self.active_occupied_fraction:
             instance.seen_through_frames = 0
 
     def _view_agreement(self, instance: ObjectInstance, K: np.ndarray, T_world_from_cam: np.ndarray,
@@ -1197,10 +1217,9 @@ class ObjectMap:
         if prepared is None or prepared[0] is not K or prepared[1] is not T_world_from_cam \
                 or prepared[2] is not depth_image:
             return None
-        confirmed = seen_through = 0
-        for instance_id, (c, d) in prepared[4].items():
-            if instance_id != instance.instance_id:
-                confirmed, seen_through = confirmed + c, seen_through + d
+        # Each verdict excludes its own instance from the same frame totals.
+        own_hit, own_miss = prepared[4].get(instance.instance_id, (0, 0))
+        confirmed, seen_through = prepared[5][0] - own_hit, prepared[5][1] - own_miss
         if confirmed + seen_through < _MIN_VIEW_POINTS:
             return None
         return confirmed / (confirmed + seen_through)

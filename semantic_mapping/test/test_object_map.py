@@ -1,5 +1,6 @@
 import numpy as np
 
+from semantic_mapping import native
 from semantic_mapping.object_map import ObjectMap, voxel_downsample
 from semantic_mapping.types import ObjectStatus
 
@@ -8,6 +9,33 @@ def test_voxel_downsample_deduplicates_nearby_points():
     points = np.array([[0.0, 0.0, 0.0], [0.001, 0.0, 0.0], [1.0, 1.0, 1.0]])
     downsampled = voxel_downsample(points, voxel_size=0.05)
     assert downsampled.shape[0] == 2
+
+
+def test_occupancy_thresholds_include_points_already_pruned(monkeypatch):
+    # Reconstructing the occupied count as (occupied/alive)*alive gives
+    # 7.000000000000001 and 50.99999999999999 in these two cases.
+    for backend in (native.object_record_kernels, None):
+        monkeypatch.setattr(native, "object_record_kernels", backend)
+        for occupied, alive, contradicted, expected in [(7, 25, 10, ObjectStatus.DISAPPEARED),
+                                                        (51, 84, 1, ObjectStatus.ACTIVE)]:
+            m = ObjectMap()
+            points = np.column_stack((np.arange(alive) * .25, np.zeros(alive), np.ones(alive)))
+            obj = m.spawn(np.array([0., 0., 1., 1.]), points, "chair", .9, 0.)
+            obj.status = ObjectStatus.ACTIVE
+            obj.points_contradicted = contradicted
+            obj.point_log_odds[:occupied] = 0.
+            obj.point_log_odds[occupied:] = -1.
+            monkeypatch.setattr(m, "_apply_evidence", lambda *a, **kw: (5, 0, 0))
+            m.update_unmatched(obj, np.eye(3), np.eye(4), np.ones((2, 2)), in_view=True)
+            assert obj.status == expected
+
+
+def test_evidence_share_at_a_decimal_threshold_counts_the_frame():
+    m = ObjectMap(disappeared_occupied_fraction=.58, active_occupied_fraction=.8)
+    obj = m.spawn(np.zeros(4), np.array([[0., 0., 1.]]), "chair", .9, 0.)
+    # .58 * 100 rounds down, but precisely 58% of the points were confirmed.
+    m._count_seen_through(obj, 58, 42, 0, np.eye(3), np.eye(4), None)
+    assert obj.seen_through_frames == 1
 
 
 def test_spawn_creates_tentative_instance():

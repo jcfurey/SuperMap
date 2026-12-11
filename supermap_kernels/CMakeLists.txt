@@ -22,14 +22,15 @@ add_library(supermap_kernel_core STATIC
   src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp
   src/object_geometry.cpp src/object_depth.cpp src/object_records.cpp src/object_obb.cpp
   src/pose_graph.cpp src/ground_plane.cpp src/point_transform.cpp src/tracking.cpp
-  src/scene_graph.cpp)
+  src/scene_graph.cpp src/object_lifecycle.cpp)
 set_target_properties(supermap_kernel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(supermap_kernel_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 
 # The Python package supermap_kernels re-exports this compiled module.
-pybind11_add_module(_native src/native.cpp src/pose_graph_bindings.cpp src/tracking_bindings.cpp)
+pybind11_add_module(_native src/native.cpp src/pose_graph_bindings.cpp src/tracking_bindings.cpp
+  src/object_lifecycle_bindings.cpp)
 target_link_libraries(_native PRIVATE supermap_kernel_core)
 
 # CUDA is an optional, independently selectable numerical backend.
@@ -98,6 +99,9 @@ else()
   endif()
   if(BUILD_TESTING)
     enable_testing()
+    add_executable(test_object_lifecycle test/test_object_lifecycle.cpp)
+    target_link_libraries(test_object_lifecycle PRIVATE supermap_kernel_core)
+    add_test(NAME native_object_lifecycle COMMAND test_object_lifecycle)
     add_executable(test_scene_graph test/test_scene_graph.cpp)
     target_link_libraries(test_scene_graph PRIVATE supermap_kernel_core)
     add_test(NAME native_scene_graph COMMAND test_scene_graph)
