@@ -208,5 +208,8 @@ def object_depth_workspace():
 # numerical kernels independently selectable from persistent record state.
 object_record_kernels = object_kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT_STATE", "1") != "0" else None
 
+tracking_kernels = (object_kernels if os.environ.get("SUPERMAP_NATIVE_TRACKING", "1") != "0"
+                    and hasattr(object_kernels, "update_track") else None)
+
 # O1/O2: optional, independent object normal/OBB numerical backend.
 object_obb_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT_OBB", "1") != "0" else None

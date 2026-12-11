@@ -1597,9 +1597,11 @@ py::tuple project_pinhole_batch(Points xyz, Points poses, Points intrinsics, con
 }  // namespace
 
 void bind_pose_graph(py::module_& m);
+void bind_tracking(py::module_& m);
 
 PYBIND11_MODULE(_native, m) {
   bind_pose_graph(m);
+  bind_tracking(m);
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
   m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
         "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");

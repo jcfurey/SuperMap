@@ -10,12 +10,18 @@ from __future__ import annotations
 
 import numpy as np
 
+from semantic_mapping import native
 from semantic_mapping.geometry_utils import centroid, clip_bbox_to_image, invert_se3, project_bbox3d, project_point
 from semantic_mapping.types import TrackKalmanState
 
 # State layout: [cx, cy, w, h, vx, vy]
 STATE_DIM = 6
 MEAS_DIM = 4
+_PROCESS_RATES = (640.0, 250.0, 200.0)
+_MEAS_VARIANCE = 25.0
+_SQRT_EPS = np.sqrt(np.finfo(np.float64).eps)
+_UPPER = np.triu_indices(STATE_DIM, 1)
+_LOWER = (_UPPER[1], _UPPER[0])
 
 H = np.zeros((MEAS_DIM, STATE_DIM), dtype=np.float64)
 H[0, 0] = H[1, 1] = H[2, 2] = H[3, 3] = 1.0
@@ -29,8 +35,8 @@ def transition_matrix(dt: float) -> np.ndarray:
     return F
 
 
-def process_noise(dt: float, position_noise: float = 640.0, size_noise: float = 250.0,
-                   velocity_noise: float = 200.0) -> np.ndarray:
+def process_noise(dt: float, position_noise: float = _PROCESS_RATES[0], size_noise: float = _PROCESS_RATES[1],
+                  velocity_noise: float = _PROCESS_RATES[2]) -> np.ndarray:
     """Diagonal process-noise covariance Q (px^2 per second); larger dt admits more drift.
 
     The projection-based prior in :func:`predict` replaces the centroid
@@ -53,7 +59,7 @@ def process_noise(dt: float, position_noise: float = 640.0, size_noise: float = 
     return np.diag(q)
 
 
-def measurement_noise(position_noise: float = 25.0, size_noise: float = 25.0) -> np.ndarray:
+def measurement_noise(position_noise: float = _MEAS_VARIANCE, size_noise: float = _MEAS_VARIANCE) -> np.ndarray:
     return np.diag([position_noise, position_noise, size_noise, size_noise]).astype(np.float64)
 
 
@@ -105,11 +111,19 @@ def predict(
     projected extent as well. Falls back to the centroid projection when the
     box has corners behind the camera or lies entirely outside the image.
     """
-    F = transition_matrix(dt)
-    Q = process_noise(max(dt, 1e-3))
-
-    predicted_state = F @ track.state
-    predicted_covariance = F @ track.covariance @ F.T + Q
+    if native.tracking_kernels is not None:
+        predicted_state, predicted_covariance = native.tracking_kernels.predict_track(
+            track.state, track.covariance, dt, *_PROCESS_RATES)
+    else:
+        # F x and F P F.T, with the same separate multiplies and adds
+        # across BLAS implementations and the C++ path.
+        predicted_state = np.array(track.state, dtype=np.float64, copy=True)
+        predicted_state[:2] += dt * predicted_state[4:]
+        predicted_covariance = np.array(track.covariance, dtype=np.float64, copy=True)
+        predicted_covariance[:2] += dt * predicted_covariance[4:]
+        predicted_covariance[:, :2] += dt * predicted_covariance[:, 4:]
+        predicted_covariance += process_noise(max(dt, 1e-3))
+        predicted_covariance[_LOWER] = predicted_covariance[_UPPER]
 
     if object_centroid_world is None and object_bbox3d_world is not None:
         object_centroid_world = centroid(object_bbox3d_world)
@@ -136,18 +150,49 @@ def predict(
     return TrackKalmanState(state=predicted_state, covariance=predicted_covariance)
 
 
+def _condition(p, k):
+    """One independent measurement, with Joseph's covariance update.
+
+    Conditioning sequentially avoids forming a joint innovation matrix in
+    which measurement noise can disappear at large prior variances.
+    """
+    s = p[k, k] + _MEAS_VARIANCE
+    if not np.isfinite(s) or s <= 0:
+        raise ValueError("invalid track innovation variance")
+    gain = p[:, k] / s
+    if p[k, k] * _SQRT_EPS > _MEAS_VARIANCE:
+        # A gain rounded to one can destroy the residual variance of
+        # correlated coordinates. Use exact arithmetic for this rare case.
+        from fractions import Fraction
+        col = [Fraction(float(value)) for value in p[:, k]]
+        scale = col[k] + Fraction(_MEAS_VARIANCE)
+        posterior = np.empty_like(p)
+        for i in range(len(col)):
+            for j in range(i, len(col)):
+                posterior[i, j] = float(Fraction(float(p[i, j])) - col[i] * col[j] / scale)
+    else:
+        left = p - np.outer(gain, p[k])
+        posterior = left - np.outer(left[:, k], gain) + np.outer(gain * _MEAS_VARIANCE, gain)
+    posterior[:, k] = posterior[k, :] = _MEAS_VARIANCE * gain
+    upper = _UPPER if len(p) == STATE_DIM else np.triu_indices(len(p), 1)
+    posterior[upper[1], upper[0]] = posterior[upper]
+    return posterior, gain, s
+
+
 def update(track: TrackKalmanState, measurement_bbox: np.ndarray) -> TrackKalmanState:
-    """Standard Kalman measurement update given an associated detection box."""
-    R = measurement_noise()
-    z = bbox_to_measurement(measurement_bbox)
-
-    innovation = z - H @ track.state
-    innovation_covariance = H @ track.covariance @ H.T + R
-    kalman_gain = track.covariance @ H.T @ np.linalg.inv(innovation_covariance)
-
-    new_state = track.state + kalman_gain @ innovation
-    identity = np.eye(STATE_DIM)
-    new_covariance = (identity - kalman_gain @ H) @ track.covariance
+    """Kalman measurement update given an associated detection box."""
+    if native.tracking_kernels is not None:
+        return TrackKalmanState(*native.tracking_kernels.update_track(
+            track.state, track.covariance, measurement_bbox, _MEAS_VARIANCE))
+    z = bbox_to_measurement(np.asarray(measurement_bbox, dtype=np.float64))
+    new_state = np.array(track.state, dtype=np.float64, copy=True)
+    new_covariance = np.asarray(track.covariance, dtype=np.float64)
+    for k in range(MEAS_DIM):
+        new_covariance, gain, s = _condition(new_covariance, k)
+        residual = z[k] - new_state[k]
+        new_state += gain * residual
+        if s * _SQRT_EPS > _MEAS_VARIANCE:
+            new_state[k] = z[k] - (_MEAS_VARIANCE / s) * residual
 
     return TrackKalmanState(state=new_state, covariance=new_covariance)
 
@@ -170,11 +215,24 @@ def mahalanobis_gates(track: TrackKalmanState, measurement_bboxes, gate_threshol
     boxes = np.asarray(measurement_bboxes, dtype=np.float64).reshape(-1, 4)
     if not len(boxes):
         return np.zeros(0, dtype=bool)
-    R = measurement_noise()
+    if native.tracking_kernels is not None:
+        return native.tracking_kernels.track_gates(
+            track.state, track.covariance, boxes, _MEAS_VARIANCE, gate_threshold)
     z = np.column_stack(((boxes[:, 0] + boxes[:, 2]) / 2.0, (boxes[:, 1] + boxes[:, 3]) / 2.0,
                          boxes[:, 2] - boxes[:, 0], boxes[:, 3] - boxes[:, 1]))
-    innovation = z - H @ track.state
-    innovation_covariance = H @ track.covariance @ H.T + R
-    solved = np.linalg.solve(innovation_covariance, innovation.T).T
-    distance = np.einsum("ij,ij->i", innovation, solved)
+    innovation = z - track.state[:MEAS_DIM]
+    covariance = np.asarray(track.covariance[:MEAS_DIM, :MEAS_DIM], dtype=np.float64)
+    diagonal = covariance.diagonal()
+    if np.count_nonzero(covariance) == np.count_nonzero(diagonal):
+        # Constant-velocity tracklets have independent measurement axes.
+        s = diagonal + _MEAS_VARIANCE
+        if not np.all(np.isfinite(s) & (s > 0)):
+            raise ValueError("invalid track innovation variance")
+        return np.sum(innovation * (innovation / s), axis=1) <= gate_threshold
+    distance = np.zeros(len(boxes))
+    for k in range(MEAS_DIM):
+        covariance, gain, s = _condition(covariance, k)
+        residual = innovation[:, k]
+        distance += residual * (residual / s)
+        innovation[:, k+1:] -= np.outer(residual, gain[k+1:])
     return distance <= gate_threshold
