@@ -257,8 +257,14 @@ def _prepare_voxel_scan_reference(points, old_cells, old_points, voxel_size, acc
     return all_cells,new_points,old,new,map_cell,input_map
 
 
-def transform_world_points(xyz, transform):
-    """Retain the exact NumPy world transform and original point order."""
+def transform_world_points(xyz, transform, *, use_native=True):
+    """Retain the FP64 world transform, invalid rows and original point order."""
+    if use_native and xyz.dtype == np.float64 and transform.dtype == np.float64:
+        mode = native.dot_mode()
+        if mode is not None:
+            result = native.kernels.transform_xyz(xyz, transform, mode, True, defer_single=True)
+            if result is not None:
+                return result
     points = xyz.copy()
     finite = np.isfinite(points).all(axis=1)
     points[finite] = points[finite] @ transform[:3, :3].T + transform[:3, 3]
@@ -732,7 +738,7 @@ class DenseCloudPipeline:
         if xyz.ndim != 2 or xyz.shape[1] != 3:
             raise ValueError("cloud must have shape (N, 3)")
         transform = rigid_transform(np.eye(4) if T_world_from_cloud is None else T_world_from_cloud)
-        points = transform_world_points(xyz,transform)
+        points = transform_world_points(xyz, transform, use_native=self.config.native_kernels)
         map_kernels = _map_kernels(self.config)
         if map_kernels is not None and self._advance_native_map(map_kernels, points, stamp, capture_id):
             return self.result() if return_result else None

@@ -71,6 +71,21 @@ void validate_object_depth(const double* hx,const double* hy,const double* z,std
      !std::isfinite(o.gap_m)||o.gap_m<0)
     throw std::invalid_argument("invalid object depth raster input/options");
 }
+void ObjectDepthRasterizer::rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
+                                       const ObjectDepthOptions& o,double* depth) {
+  validate_object_depth(hx,hy,z,n,o,depth);
+  rasterize_impl({hx,hy,z,nullptr,nullptr},n,o,depth);
+}
+
+void ObjectDepthRasterizer::rasterize_points(const double* xyz,std::size_t n,const DepthCalibration& k,
+                                              const ObjectDepthOptions& o,double* depth) {
+  validate_object_depth(xyz,xyz,xyz,n,o,depth);
+  if(n>std::numeric_limits<std::size_t>::max()/(3*sizeof(double)))
+    throw std::invalid_argument("object depth point count overflow");
+  for(double v:k.rows)if(!std::isfinite(v))throw std::invalid_argument("nonfinite depth calibration");
+  rasterize_impl({nullptr,nullptr,nullptr,xyz,&k},n,o,depth);
+}
+
 struct CpuObjectDepthWorkspace::Impl {
   std::vector<std::int32_t> pixels,touched;
   std::vector<double> nearest,footprint;
@@ -79,9 +94,9 @@ struct CpuObjectDepthWorkspace::Impl {
 };
 CpuObjectDepthWorkspace::CpuObjectDepthWorkspace():impl_(std::make_unique<Impl>()){}
 CpuObjectDepthWorkspace::~CpuObjectDepthWorkspace()=default;
-void CpuObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
-                                        const ObjectDepthOptions& o,double* depth) {
-  const auto start=Clock::now();validate_object_depth(hx,hy,z,n,o,depth);
+void CpuObjectDepthWorkspace::rasterize_impl(const Input& in,std::size_t n,
+                                             const ObjectDepthOptions& o,double* depth) {
+  const auto start=Clock::now();
   std::lock_guard<std::mutex> lock(impl_->mutex);auto& p=*impl_;p.timing={};
   const auto w=o.width,h=o.height,grid=detail::footprint_grid(o.grid_px,o.max_px);
   const auto pixel_count=static_cast<std::size_t>(w)*h;
@@ -95,7 +110,11 @@ void CpuObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const 
   p.pixels.resize(n);
   auto phase=Clock::now();
   for(std::size_t i=0;i<n;++i) {
-    p.pixels[i]=detail::object_depth_pixel(hx[i],hy[i],z[i],w,h);
+    if(in.calibration) {
+      p.pixels[i]=in.calibration->mode==DotMode::Fused
+          ? detail::calibrated_pixel<DotMode::Fused>(in.xyz+3*i,*in.calibration,w,h)
+          : detail::calibrated_pixel<DotMode::Separate>(in.xyz+3*i,*in.calibration,w,h);
+    } else p.pixels[i]=detail::object_depth_pixel(in.hx[i],in.hy[i],in.z[i],w,h);
     p.timing.projected+=p.pixels[i]>=0;
   }
   p.timing.project_ms=ms(Clock::now()-phase);
@@ -103,8 +122,8 @@ void CpuObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const 
   if(o.radius_m>0) {
     for(std::size_t i=0;i<n;++i)if(p.pixels[i]>=0) {
       auto index=p.pixels[i];auto& d=p.nearest[index];
-      if(d==0.){d=z[i];p.touched.push_back(index);}
-      else d=std::min(d,z[i]);
+      if(d==0.){d=in.depth(i);p.touched.push_back(index);}
+      else d=std::min(d,in.depth(i));
     }
   }
   p.timing.nearest_ms=ms(Clock::now()-phase);phase=Clock::now();
@@ -116,25 +135,27 @@ void CpuObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const 
     const double scale=(o.focal/grid)*o.radius_m;
     for(std::size_t i=0;i<n;++i)if(p.pixels[i]>=0) {
       const int x=(p.pixels[i]%w)/grid,y=(p.pixels[i]/w)/grid;
-      const auto r=detail::object_footprint_radius(scale,z[i],limit);
+      const double z=in.depth(i);
+      const auto r=detail::object_footprint_radius(scale,z,limit);
       const auto x0=std::max<std::int64_t>(static_cast<std::int64_t>(x)-r,0),x1=std::min<std::int64_t>(static_cast<std::int64_t>(x)+r,gw-1);
       const auto y0=std::max<std::int64_t>(static_cast<std::int64_t>(y)-r,0),y1=std::min<std::int64_t>(static_cast<std::int64_t>(y)+r,gh-1);
       for(auto yy=y0;yy<=y1;++yy)for(auto xx=x0;xx<=x1;++xx){
-        auto& d=p.footprint[yy*gw+xx];if(d==0.||z[i]<d)d=z[i];
+        auto& d=p.footprint[yy*gw+xx];if(d==0.||z<d)d=z;
       }
     }
   }
   p.timing.footprint_ms=ms(Clock::now()-phase);phase=Clock::now();
   for(std::size_t i=0;i<n;++i)if(p.pixels[i]>=0) {
     const int index=p.pixels[i],u=index%w,v=index/w;
+    const double z=in.depth(i);
     if(o.radius_m>0){
       const auto found=[&](int x,int y){if(x<0||x>=w||y<0||y>=h)return false;
-        const double d=p.nearest[static_cast<std::size_t>(y)*w+x];return d>0&&std::abs(d-z[i])<=o.gap_m;};
+        const double d=p.nearest[static_cast<std::size_t>(y)*w+x];return d>0&&std::abs(d-z)<=o.gap_m;};
       const bool dense=(found(u-1,v)||found(u+1,v))&&(found(u,v-1)||found(u,v+1));
       const double near=p.footprint[static_cast<std::size_t>(v/grid)*gw+u/grid];
-      if(!dense&&z[i]>near+o.gap_m)continue;
+      if(!dense&&z>near+o.gap_m)continue;
     }
-    auto& d=depth[index];if(d==0.||z[i]<d)d=z[i];
+    auto& d=depth[index];if(d==0.||z<d)d=z;
     ++p.timing.surviving;
   }
   p.timing.filter_ms=ms(Clock::now()-phase);

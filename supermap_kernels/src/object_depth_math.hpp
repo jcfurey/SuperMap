@@ -1,5 +1,7 @@
 #pragma once
 #include "pinhole_math.hpp"
+#include "point_math.hpp"
+#include "supermap_kernels/object_depth.hpp"
 #include <cmath>
 #include <cstdint>
 
@@ -33,6 +35,13 @@ SM_DEPTH_HD inline std::int32_t object_depth_pixel(double hx,double hy,double z,
   if(!(u>=0&&u<width&&v>=0&&v<height))return -1;
   return static_cast<std::int32_t>(v)*width+static_cast<std::int32_t>(u);
 }
+template<DotMode mode>
+SM_DEPTH_HD inline std::int32_t calibrated_pixel(const double* p,const DepthCalibration& k,
+                                                int width,int height) {
+  return object_depth_pixel(dot3<mode>(k.rows,p[0],p[1],p[2]),
+                            dot3<mode>(k.rows+3,p[0],p[1],p[2]),p[2],width,height);
+}
+
 SM_DEPTH_HD inline int object_footprint_radius(double scale,double z,int limit) {
   const double r=floor(scale/z+.5);
   return static_cast<int>(r<limit?r:static_cast<double>(limit));

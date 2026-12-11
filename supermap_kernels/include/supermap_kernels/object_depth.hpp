@@ -1,5 +1,7 @@
 #pragma once
 
+#include "supermap_kernels/point_transform.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -35,15 +37,32 @@ struct ObjectDepthTiming {
               scratch_bytes=0,device_capacity_bytes=0,pinned_capacity_bytes=0;
 };
 
-// The projection's homogeneous x/y and z come from the existing calibrated
-// matrix multiplication. The caller supplies a fresh zero-filled depth
-// image; output comprises only measured surviving returns, never splats.
+// The two image rows of the camera matrix, including any skew. The
+// denominator is measured optical-axis depth.
+struct DepthCalibration {
+  double rows[6];
+  DotMode mode;
+};
+
+// The caller supplies a fresh zero-filled image. Output comprises only
+// measured surviving returns. The original preprojected API remains
+// available alongside direct calibrated XYZ rasterization.
 class ObjectDepthRasterizer {
  public:
   virtual ~ObjectDepthRasterizer()=default;
-  virtual void rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
-                         const ObjectDepthOptions& options,double* depth)=0;
+  void rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
+                 const ObjectDepthOptions& options,double* depth);
+  void rasterize_points(const double* xyz,std::size_t n,const DepthCalibration& calibration,
+                        const ObjectDepthOptions& options,double* depth);
   virtual ObjectDepthTiming last_timing() const=0;
+ protected:
+  struct Input {
+    const double *hx,*hy,*z,*xyz;
+    const DepthCalibration* calibration;
+    double depth(std::size_t i) const {return xyz ? xyz[3*i+2] : z[i];}
+  };
+  virtual void rasterize_impl(const Input& in,std::size_t n,const ObjectDepthOptions& options,
+                              double* depth)=0;
 };
 void validate_object_depth(const double* hx,const double* hy,const double* z,std::size_t n,
                            const ObjectDepthOptions& options,const double* depth);
@@ -51,10 +70,10 @@ class CpuObjectDepthWorkspace final : public ObjectDepthRasterizer {
  public:
   CpuObjectDepthWorkspace();
   ~CpuObjectDepthWorkspace() override;
-  void rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
-                 const ObjectDepthOptions& options,double* depth) override;
   ObjectDepthTiming last_timing() const override;
  private:
+  void rasterize_impl(const Input& in,std::size_t n,const ObjectDepthOptions& options,
+                      double* depth) override;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
@@ -62,10 +81,10 @@ class CudaObjectDepthWorkspace final : public ObjectDepthRasterizer {
  public:
   explicit CudaObjectDepthWorkspace(int device=0);
   ~CudaObjectDepthWorkspace() override;
-  void rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
-                 const ObjectDepthOptions& options,double* depth) override;
   ObjectDepthTiming last_timing() const override;
  private:
+  void rasterize_impl(const Input& in,std::size_t n,const ObjectDepthOptions& options,
+                      double* depth) override;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

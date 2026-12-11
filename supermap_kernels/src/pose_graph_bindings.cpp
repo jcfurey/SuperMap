@@ -1,4 +1,5 @@
 #include "supermap_kernels/pose_graph.hpp"
+#include "supermap_kernels/point_transform.hpp"
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -11,6 +12,30 @@ namespace py = pybind11;
 namespace sk = supermap_kernels;
 
 namespace {
+
+using Doubles = py::array_t<double, py::array::c_style | py::array::forcecast>;
+
+py::object transform_xyz(Doubles points, Doubles transform, bool fused, bool preserve_invalid,
+                         bool defer_single) {
+  if (points.ndim() != 2 || points.shape(1) != 3 ||
+      transform.ndim() != 2 || transform.shape(0) != 4 || transform.shape(1) != 4) {
+    throw py::value_error("expected Nx3 points and a 4x4 transform");
+  }
+  sk::Transform4d t;
+  std::memcpy(t.data(), transform.data(), sizeof(t));
+  const auto n = points.shape(0);
+  py::array_t<double> result({n, py::ssize_t(3)});
+  std::size_t count;
+  {
+    py::gil_scoped_release release;
+    count = sk::transform_xyz(points.data(), n, t, fused ? sk::DotMode::Fused : sk::DotMode::Separate,
+                              preserve_invalid, result.mutable_data());
+  }
+  // A single row selects GEMV instead of GEMM in NumPy. Let the caller
+  // use the original one-row expression for that distinct reduction.
+  if (defer_single && count == 1) return py::none();
+  return result;
+}
 
 sk::PoseSample read_pose(py::handle transform) {
   const auto p = transform.attr("translation");
@@ -58,6 +83,8 @@ py::dict decode_corrections(const std::vector<std::pair<double, std::int64_t>>& 
 }  // namespace
 
 void bind_pose_graph(py::module_& m) {
+  m.def("transform_xyz", &transform_xyz, py::arg("points"), py::arg("transform"),
+        py::arg("fused"), py::arg("preserve_invalid"), py::arg("defer_single") = false);
   m.def("is_rigid_transform", [](py::array_t<double, py::array::c_style | py::array::forcecast> a) {
     if (a.ndim() != 2 || a.shape(0) != 4 || a.shape(1) != 4) return false;
     sk::Transform4d t;

@@ -878,6 +878,48 @@ py::array_t<double> raster_object_depth(supermap_kernels::ObjectDepthRasterizer&
   return out;
 }
 
+py::object raster_camera_points(supermap_kernels::ObjectDepthRasterizer& workspace,
+    Points points,Points intrinsics,int width,int height,double radius_m,
+    int max_px,double gap_m,int grid_px,bool fused,bool defer_single) {
+  const auto n=static_cast<std::size_t>(rows_of(points,"camera points"));
+  if(intrinsics.ndim()!=2||intrinsics.shape(0)!=3||intrinsics.shape(1)!=3)
+    throw std::invalid_argument("expected a 3x3 camera matrix");
+  const double* k=intrinsics.data();
+  supermap_kernels::DepthCalibration calibration{};
+  std::copy_n(k,6,calibration.rows);
+  calibration.mode=fused?supermap_kernels::DotMode::Fused:supermap_kernels::DotMode::Separate;
+  supermap_kernels::ObjectDepthOptions options{width,height,grid_px,max_px,
+      std::max(k[0],k[4]),radius_m,gap_m};
+  const double* xyz=points.data();
+  double placeholder=0.;
+  supermap_kernels::validate_object_depth(xyz,xyz,xyz,n,options,&placeholder);
+  // Compact just the front-facing returns, in scan order. Avoid allocating
+  // any scratch if the whole input is already in front of the camera.
+  std::vector<double> front;
+  std::size_t count=n;
+  {
+    py::gil_scoped_release release;
+    const auto valid=[](double z){return std::isfinite(z)&&z>1e-6;};
+    std::size_t i=0;
+    while(i<n&&valid(xyz[3*i+2]))++i;
+    if(i<n){
+      front.reserve(3*n);
+      front.insert(front.end(),xyz,xyz+3*i);
+      for(++i;i<n;++i)if(valid(xyz[3*i+2]))front.insert(front.end(),xyz+3*i,xyz+3*i+3);
+      count=front.size()/3;
+      xyz=front.data();
+    }
+  }
+  if(defer_single&&count==1)return py::none();  // preserve the reference GEMV reduction
+  auto out=py::array_t<double>(py::module_::import("numpy").attr("zeros")(py::make_tuple(height,width)));
+  auto* output=out.mutable_data();
+  {
+    py::gil_scoped_release release;
+    workspace.rasterize_points(xyz,count,calibration,options,output);
+  }
+  return out;
+}
+
 py::dict object_depth_timing(const supermap_kernels::ObjectDepthRasterizer& workspace){
   supermap_kernels::ObjectDepthTiming t;
   {py::gil_scoped_release release;t=workspace.last_timing();}
@@ -1525,6 +1567,9 @@ PYBIND11_MODULE(_native, m) {
   m.def("decode_object_cloud",&decode_object_cloud,py::arg("data"),py::arg("width"),py::arg("height"),
     py::arg("point_step"),py::arg("row_step"),py::arg("offsets"),py::arg("types"),py::arg("big_endian"),py::arg("homogeneous")=false);
   py::class_<supermap_kernels::ObjectDepthRasterizer>(m,"ObjectDepthRasterizer")
+    .def("rasterize_points",&raster_camera_points,py::arg("points"),py::arg("intrinsics"),
+      py::arg("width"),py::arg("height"),py::arg("radius_m"),py::arg("max_px"),
+      py::arg("gap_m"),py::arg("grid_px"),py::arg("fused"),py::arg("defer_single")=false)
     .def("rasterize",&raster_object_depth,py::arg("hx"),py::arg("hy"),py::arg("z"),py::arg("width"),
       py::arg("height"),py::arg("focal"),py::arg("radius_m"),py::arg("max_px"),py::arg("gap_m"),py::arg("grid_px"))
     .def_property_readonly("last_timing",&object_depth_timing);

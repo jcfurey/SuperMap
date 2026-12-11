@@ -30,6 +30,18 @@ __global__ void project_depth(const double* hx,const double* hy,const double* z,
     if(nearest&&p>=0)atomicMin(nearest+p,bits(z[i]));
   }
 }
+template<DotMode mode>
+__global__ void project_calibrated(const double* xyz,DepthCalibration k,double* z,std::size_t n,
+                                   int w,int h,std::int32_t* pixels,Bits* nearest) {
+  for(std::size_t i=blockIdx.x*static_cast<std::size_t>(blockDim.x)+threadIdx.x;i<n;
+      i+=static_cast<std::size_t>(blockDim.x)*gridDim.x){
+    const double* point=xyz+3*i;
+    const auto p=detail::calibrated_pixel<mode>(point,k,w,h);
+    pixels[i]=p;
+    z[i]=point[2];
+    if(nearest&&p>=0)atomicMin(nearest+p,bits(point[2]));
+  }
+}
 __global__ void splat_depth(const std::int32_t* pixels,const double* z,std::size_t n,int w,
                             int grid,int gw,int gh,double scale,int limit,Bits* footprint){
   for(std::size_t i=blockIdx.x*static_cast<std::size_t>(blockDim.x)+threadIdx.x;i<n;
@@ -88,9 +100,9 @@ CudaObjectDepthWorkspace::CudaObjectDepthWorkspace(int device){
   impl_=std::make_unique<Impl>(device);
 }
 CudaObjectDepthWorkspace::~CudaObjectDepthWorkspace()=default;
-void CudaObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const double* z,std::size_t n,
-                                         const ObjectDepthOptions& o,double* depth){
-  const auto start=Clock::now();validate_object_depth(hx,hy,z,n,o,depth);
+void CudaObjectDepthWorkspace::rasterize_impl(const Input& in,std::size_t n,
+                                              const ObjectDepthOptions& o,double* depth){
+  const auto start=Clock::now();
   std::lock_guard<std::mutex> guard(impl_->mutex);auto& p=*impl_;p.timing={};
   if(!n){p.capacity(p.timing);return;}
   DeviceGuard device(p.device);
@@ -98,18 +110,37 @@ void CudaObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const
   const auto gw=static_cast<int>((static_cast<std::int64_t>(w)+grid-1)/grid);
   const auto gh=static_cast<int>((static_cast<std::int64_t>(h)+grid-1)/grid);
   const auto image_size=static_cast<std::size_t>(w)*h,footprint_size=static_cast<std::size_t>(gw)*gh;
-  p.hx.ensure(n);p.hy.ensure(n);p.z.ensure(n);p.pixels.ensure(n);p.host_pixels.ensure(n);
+  // Reuse the hx allocation for interleaved XYZ. The calibrated kernel
+  // writes a compact Z buffer for the existing footprint and filter passes.
+  p.hx.ensure(in.calibration?3*n:n);
+  if(!in.calibration)p.hy.ensure(n);
+  p.z.ensure(n);p.pixels.ensure(n);p.host_pixels.ensure(n);
   if(o.radius_m>0){p.nearest.ensure(image_size);p.footprint.ensure(footprint_size);}
   try {
     const auto record=[&](int i){check(cudaEventRecord(p.events[i],p.stream),"record object depth phase");};
     const auto upload=[&](double* dst,const double* src){check(cudaMemcpyAsync(dst,src,n*sizeof(double),cudaMemcpyHostToDevice,p.stream),"upload object depth projection");};
-    record(0);upload(p.hx.data,hx);upload(p.hy.data,hy);upload(p.z.data,z);record(1);
+    record(0);
+    if(in.calibration){
+      check(cudaMemcpyAsync(p.hx.data,in.xyz,3*n*sizeof(double),cudaMemcpyHostToDevice,p.stream),
+            "upload camera points");
+    } else {
+      upload(p.hx.data,in.hx);upload(p.hy.data,in.hy);upload(p.z.data,in.z);
+    }
+    record(1);
     if(o.radius_m>0){
       clear_depth<<<blocks(image_size),256,0,p.stream>>>(p.nearest.data,image_size);
       clear_depth<<<blocks(footprint_size),256,0,p.stream>>>(p.footprint.data,footprint_size);
     }
-    project_depth<<<blocks(n),256,0,p.stream>>>(p.hx.data,p.hy.data,p.z.data,n,w,h,p.pixels.data,
-                                               o.radius_m>0?p.nearest.data:nullptr);
+    auto* nearest=o.radius_m>0?p.nearest.data:nullptr;
+    if(!in.calibration){
+      project_depth<<<blocks(n),256,0,p.stream>>>(p.hx.data,p.hy.data,p.z.data,n,w,h,p.pixels.data,nearest);
+    } else if(in.calibration->mode==DotMode::Fused){
+      project_calibrated<DotMode::Fused><<<blocks(n),256,0,p.stream>>>(
+          p.hx.data,*in.calibration,p.z.data,n,w,h,p.pixels.data,nearest);
+    } else {
+      project_calibrated<DotMode::Separate><<<blocks(n),256,0,p.stream>>>(
+          p.hx.data,*in.calibration,p.z.data,n,w,h,p.pixels.data,nearest);
+    }
     check(cudaGetLastError(),"launch object depth projection");record(2);
     if(o.radius_m>0){
       const int limit=detail::footprint_limit(grid,o.max_px,gw,gh);
@@ -126,7 +157,8 @@ void CudaObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const
     for(std::size_t i=0;i<n;++i){
       const auto index=p.host_pixels.data[i];p.timing.projected+=index!=-1;
       if(index<0)continue;
-      auto& d=depth[index];if(d==0.||z[i]<d)d=z[i];
+      const double z=in.depth(i);
+      auto& d=depth[index];if(d==0.||z<d)d=z;
       ++p.timing.surviving;
     }
     p.timing.scatter_ms=ms(Clock::now()-scatter);

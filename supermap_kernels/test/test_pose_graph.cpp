@@ -1,4 +1,5 @@
 #include "supermap_kernels/pose_graph.hpp"
+#include "supermap_kernels/point_transform.hpp"
 
 #include <cmath>
 #include <limits>
@@ -40,5 +41,12 @@ int main() {
   if (!rejects(frames[0]) || !rejects({42, 5., quarter_turn}) ||
       !rejects({3, 4., quarter_turn}) || !rejects({42, .9, quarter_turn}) ||
       !rejects({3, 8., {{}, {0., 0., 0., 0.}}})) return 6;
+  const double input[]{3., 2., 4., 8., std::numeric_limits<double>::quiet_NaN(), 5.};
+  for (auto mode : {DotMode::Fused, DotMode::Separate}) {
+    double output[6]{};
+    if (transform_xyz(input, 2, expected, mode, true, output) != 1 ||
+        output[0] != -1. || output[1] != 1. || output[2] != 7. ||
+        output[3] != 8. || !std::isnan(output[4]) || output[5] != 5.) return 7;
+  }
   return 0;
 }

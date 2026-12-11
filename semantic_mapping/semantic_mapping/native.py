@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import threading
+from functools import lru_cache
 
 API_VERSION = 1
 """Kernel API this code calls; a build reporting another version is ignored."""
@@ -28,6 +29,51 @@ if getattr(_module, "API_VERSION", None) == API_VERSION and os.environ.get("SUPE
 # can still provide the remaining kernels.
 pose_kernels = (kernels if os.environ.get("SUPERMAP_NATIVE_POSE", "1") != "0"
                 and hasattr(kernels, "decode_corrections") else None)
+
+native_transforms = os.environ.get("SUPERMAP_NATIVE_TRANSFORMS", "1") != "0"
+
+
+@lru_cache(maxsize=1)
+def _compatible_dot_mode(module):
+    """Select a matching BLAS reduction for the three FP64 batch products.
+
+    Rounding before flooring a voxel or rounding a pixel is observable.
+    BLAS implementations may fuse products or reorder their accumulation.
+    Check both kernel orders once and retain NumPy if neither matches.
+    """
+    from itertools import product
+
+    import numpy as np
+
+    rng = np.random.default_rng(7240)
+    modes = [True, False]
+    for n in (2, 3, 17, 64, 1025, 4096):
+        p = rng.standard_normal((n, 3))
+        t = rng.standard_normal((4, 4))
+        if n == 64:
+            p = np.array(list(product([0., -0., 1., -1.], repeat=3)))
+            t = np.diag([-1., -1., 1., 1.])
+            t[:3, 3] = -0.
+        h = np.column_stack((p, np.ones(n)))
+        world = p @ t[:3, :3].T + t[:3, 3]
+        homogeneous = (t @ h.T).T[:, :3]
+        k = t[:3, :3].copy()
+        pixels = (k @ p.T).T
+        projection = t.copy()
+        projection[:3, 3] = 0.
+        modes = [fused for fused in modes
+                 if module.transform_xyz(p, t, fused, True).tobytes() == world.tobytes()
+                 and module.transform_xyz(p, t, fused, False).tobytes() == homogeneous.tobytes()
+                 and np.array_equal(module.transform_xyz(p, projection, fused, False), pixels)]
+        if not modes:
+            return None
+    return modes[0]
+
+
+def dot_mode():
+    if native_transforms and hasattr(kernels, "transform_xyz"):
+        return _compatible_dot_mode(kernels)
+    return None
 
 # Independently ablate the annotation migration while retaining native geometry.
 annotation_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_ANNOTATION", "1") != "0" else None

@@ -83,6 +83,11 @@ def compose_se3(T_a: Array, T_b: Array) -> Array:
 def transform_points(T: Array, points: Array) -> Array:
     """Apply a 4x4 SE(3) transform to an (N, 3) array of points."""
     points = np.atleast_2d(points)
+    if (len(points) > 1 and points.dtype == np.float64 and isinstance(T, np.ndarray)
+            and T.dtype == np.float64 and T.shape == (4, 4) and T.flags.c_contiguous):
+        mode = native.dot_mode()
+        if mode is not None:
+            return native.kernels.transform_xyz(points, T, mode, False)
     homogeneous = np.concatenate([points, np.ones((points.shape[0], 1), dtype=points.dtype)], axis=1)
     out = (T @ homogeneous.T).T
     return out[:, :3]
@@ -340,6 +345,26 @@ def rasterize_depth(points_cam: Array, K: Array, width: int, height: int, *, spl
     if points_cam.shape[0] == 0:
         return np.zeros((height, width), dtype=np.float64)
 
+    if workspace is None:
+        workspace = native.object_depth_workspace()
+    focal = max(K[0, 0], K[1, 1])
+    direct = (workspace is not None and points_cam.dtype == np.float64
+              and 0 < width * height <= np.iinfo(np.int32).max and width > 0 and height > 0
+              and np.isfinite(focal) and focal > 0
+              and np.isfinite(splat_radius_m) and splat_radius_m >= 0
+              and np.isfinite(occlusion_gap_m) and occlusion_gap_m >= 0
+              and 0 <= splat_max_px <= np.iinfo(np.int32).max
+              and int(occlusion_grid_px) <= np.iinfo(np.int32).max)
+    if (direct and hasattr(workspace, "rasterize_points") and K.dtype == np.float64
+            and K.shape == (3, 3) and K.flags.c_contiguous and np.isfinite(K).all()):
+        mode = native.dot_mode()
+        if mode is not None:
+            result = workspace.rasterize_points(points_cam, K, width, height, splat_radius_m,
+                                                int(splat_max_px), occlusion_gap_m,
+                                                max(int(occlusion_grid_px), 1), mode, defer_single=True)
+            if result is not None:
+                return result
+
     z = points_cam[:, 2]
     in_front = (z > 1e-6) & np.isfinite(z)
     points_cam = points_cam[in_front]
@@ -348,19 +373,8 @@ def rasterize_depth(points_cam: Array, K: Array, width: int, height: int, *, spl
         return np.zeros((height, width), dtype=np.float64)
 
     homogeneous_pixels = (K @ points_cam.T).T
-    # Retain the reference calibrated matrix product and arithmetic; only
-    # projection rounding, measured-depth visibility and rasterization move
-    # into the owned CPU/CUDA workspace.
-    if workspace is None:
-        workspace = native.object_depth_workspace()
-    focal = max(K[0, 0], K[1, 1])
-    if (workspace is not None and homogeneous_pixels.dtype == np.float64 and z.dtype == np.float64
-            and 0 < width * height <= np.iinfo(np.int32).max and width > 0 and height > 0
-            and np.isfinite(focal) and focal > 0 and np.isfinite(z).all()
-            and np.isfinite(splat_radius_m) and splat_radius_m >= 0
-            and np.isfinite(occlusion_gap_m) and occlusion_gap_m >= 0
-            and 0 <= splat_max_px <= np.iinfo(np.int32).max
-            and int(occlusion_grid_px) <= np.iinfo(np.int32).max):
+    # The preprojected interface also serves older wheels and GEMV inputs.
+    if direct and homogeneous_pixels.dtype == np.float64:
         return workspace.rasterize(homogeneous_pixels[:, 0], homogeneous_pixels[:, 1], z,
                                    width, height, focal, splat_radius_m, int(splat_max_px),
                                    occlusion_gap_m, max(int(occlusion_grid_px), 1))

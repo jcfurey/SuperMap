@@ -9,6 +9,18 @@ using namespace supermap_kernels;
 int main(){
   if(!cuda_projection_available())return 77;
   CpuObjectDepthWorkspace cpu;CudaObjectDepthWorkspace gpu;
+  // Exercise both dot orders, the off-diagonal terms of K and repeated
+  // transitions between calibrated and preprojected input buffers.
+  const double xyz[]{1., 1., 2., -1., -1., 2., 0., 0., -1., 0., 0., 3.};
+  const ObjectDepthOptions optics{11,9,2,8,4.,0.,.1};
+  for(auto mode:{DotMode::Separate,DotMode::Fused}){
+    const DepthCalibration k{{4.,2.,5.,-2.,4.,4.},mode};
+    std::vector<double> a(99),b(99),expected(99);
+    expected[5*11+8]=2.;expected[3*11+2]=2.;expected[4*11+5]=3.;
+    cpu.rasterize_points(xyz,4,k,optics,a.data());
+    gpu.rasterize_points(xyz,4,k,optics,b.data());
+    if(a!=expected||b!=expected)return 3;
+  }
   std::mt19937 rng(71);std::uniform_real_distribution<double> pixel(-30.,160.),depth(.01,20.);
   for(int n:{5000,11,2500,7000,0}){
     std::vector<double> hx(n),hy(n),z(n);

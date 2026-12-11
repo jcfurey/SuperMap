@@ -1778,9 +1778,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
                                                 allow_yoloe=True, limits=limits)
                 intr = camera.intrinsics
                 depth_started = time.perf_counter()
-                homogeneous = pointcloud_to_xyz(msg.cloud, homogeneous=True)
+                cloud_xyz = pointcloud_to_xyz(msg.cloud)
                 depth_decoded = time.perf_counter()
-                points = ((invert_se3(world_from_camera) @ world_from_cloud) @ homogeneous.T).T[:, :3]
+                points = transform_points(invert_se3(world_from_camera) @ world_from_cloud, cloud_xyz)
                 depth_transformed = time.perf_counter()
                 depth = rasterize_depth(points, intr.K, intr.width, intr.height,
                                         splat_radius_m=self._splat_radius_m, splat_max_px=self._splat_max_px,
@@ -1820,7 +1820,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
                     observation.landmark_scan = landmarks.LandmarkScan(
                         int(msg.cloud.header.stamp.sec)*10**9+int(msg.cloud.header.stamp.nanosec),
                         msg.cloud.header.frame_id,int(capture[1]),world_from_cloud,
-                        homogeneous[:,:3],points,depth,float(msg.sensor_motion_bound))
+                        cloud_xyz,points,depth,float(msg.sensor_motion_bound))
             except CaptureNotPlaced as exc:
                 self._count("captures_waiting_for_registration")
                 self.get_logger().warning(str(exc), throttle_duration_sec=5.)
