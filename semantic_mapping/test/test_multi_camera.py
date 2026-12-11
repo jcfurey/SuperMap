@@ -1,5 +1,6 @@
 """Cross-view semantic voting and map-coordinate object tracking."""
 import numpy as np
+import pytest
 
 from semantic_mapping.geometry_utils import bbox3d_from_points
 from semantic_mapping.map_boxes import MapBox, MapBoxTracker, merge_camera_boxes
@@ -123,3 +124,72 @@ def test_compact_persistent_batch_preserves_full_vote_and_history(monkeypatch):
         np.testing.assert_array_equal(getattr(ref,name),getattr(actual,name))
     np.testing.assert_array_equal(r,s)
     assert ref.labels == actual.labels and ref._last_camera == actual._last_camera
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("preserve,return_evidence", [(True, False), (True, True), (False, True)])
+def test_only_positive_votes_refresh_timestamp(monkeypatch, compact, preserve, return_evidence):
+    from semantic_mapping import native
+    from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline, CameraLabels
+    from semantic_mapping.types import Detection2D, CameraIntrinsics
+    from semantic_mapping.multi_camera import annotate_cameras
+
+    monkeypatch.setattr(native, "sparse_dense_evidence", compact)
+    p = DenseCloudPipeline(DenseCloudConfig(voxel_size=.1, ground_exclusion=False, min_camera_score=0.,
+                                             mask_depth_gap=0., input_mode="scan"))
+    p.update(np.array([[0., 0., 2.]]), 1.)
+    intr = CameraIntrinsics(2., 2., 2., 2., 5, 5)
+
+    def camera(stamp, score):
+        detection = Detection2D(np.array([0, 0, 5, 5]), "crate", score, np.ones((5, 5), bool))
+        return CameraLabels(stamp, intr, np.eye(4), [detection])
+
+    original = p.semantic, p.confidence, p.label_stamp
+    evidence, bits = annotate_cameras(p, [(camera(1., .75), 1.), (camera(1.09, 0.), 1.)],
+                                      preserve_previous=preserve, return_evidence=return_evidence)
+    assert p.label_stamp[0] == 1. and p.confidence[0] == .75 and bits[0] == 1
+    assert all(a is b for a, b in zip(original, (p.semantic, p.confidence, p.label_stamp)))
+    if return_evidence:
+        assert [e.stamp for e in evidence] == [1., 1.09]
+        assert [e.confidence[0] for e in evidence] == [.75, 0.]
+        assert all(e.pixel_projection is not None and e.visible[0] for e in evidence)
+        assert all(not np.shares_memory(e.semantic, p.semantic) for e in evidence)
+
+
+def test_native_compact_vote_matches_independent_camera_order_oracle():
+    from semantic_mapping import native
+    k = native.annotation_kernels
+    if not hasattr(k, "fuse_camera_evidence"):
+        pytest.skip("native camera fusion unavailable")
+    rng = np.random.default_rng(105)
+    for views in (0, 1, 2, 3, 4, 32):
+        n = 111
+        prior = rng.integers(0, 5, size=n).astype(float)
+        rows = []
+        votes = [{} for _ in range(n)]
+        for i in range(views):
+            indices = np.flatnonzero(rng.random(n) < .65)
+            labels = rng.integers(1, 6, size=len(indices), dtype=np.int32)
+            scores = rng.integers(0, 5, size=len(indices)).astype(np.float32)/4
+            stamp = float(i % 4)
+            weight = .5 if i % 3 else 1.
+            rows.append((indices, labels, scores, stamp, weight))
+            for j, label, score in zip(indices, labels, scores):
+                if score > 0:
+                    group = votes[j].setdefault(label, [0., 0., -np.inf, 0])
+                    group[0] += float(score)*weight
+                    group[1] = max(group[1], score)
+                    group[2] = max(group[2], stamp)
+                    group[3] |= 1 << i
+        expected = []
+        for j, groups in enumerate(votes):
+            if groups:
+                label = max(groups, key=lambda key: groups[key][0])
+                _, score, stamp, sources = groups[label]
+                if stamp >= prior[j]:
+                    expected.append((j, label, score, stamp, sources))
+        result = k.fuse_camera_evidence(rows, n, prior)
+        assert list(zip(*result)) == expected
+    for indices in ([1, 1], [1, 0], [-1, 1], [0, n]):
+        with pytest.raises(ValueError):
+            k.fuse_camera_evidence([(indices, [1, 2], [.5, 1.], 1., 1.)], n)

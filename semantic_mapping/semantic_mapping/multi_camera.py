@@ -53,6 +53,40 @@ class CameraEvidence:
     pixel_projection: tuple
 
 
+def _fuse_compact(pipeline, cameras, projected, kernels, preserve_previous, return_evidence):
+    """Stage current observations and apply only the winning voxel rows."""
+    evidence, compact, visibility = [], [], []
+    n = len(pipeline.cells)
+    for i, (camera, reliability) in enumerate(cameras):
+        index, labels, scores, visible = pipeline.annotate(
+            camera, return_result=False, _compact_evidence=True,
+            record_projection=return_evidence or not preserve_previous,
+            _projection=projected[i] if projected is not None else None)
+        compact.append((index, labels, scores, camera.stamp, reliability))
+        visibility.append(visible)
+        if return_evidence:
+            ids = np.zeros(n, np.int32)
+            confidence = np.zeros(n, np.float32)
+            ids[index], confidence[index] = labels, scores
+            evidence.append(CameraEvidence(ids, confidence, visible, camera.stamp, pipeline.pixel_projection))
+    index, labels, scores, stamps, bits = kernels.fuse_camera_evidence(
+        compact, n, pipeline.label_stamp if preserve_previous else None)
+    sources = np.zeros(n, np.uint32)
+    sources[index] = bits
+    visible = np.logical_or.reduce(visibility)
+    # Preserve the fixed-size buffers owned by a persistent map generation.
+    if not preserve_previous:
+        pipeline.semantic.fill(0)
+        pipeline.confidence.fill(0)
+        pipeline.label_stamp.fill(-np.inf)
+    pipeline.semantic[index] = labels
+    pipeline.confidence[index] = scores
+    pipeline.label_stamp[index] = stamps
+    pipeline._visible = visible
+    pipeline._last_camera = max(camera.stamp for camera, _ in cameras)
+    return evidence, sources
+
+
 def _annotate_sparse_batch(pipeline, cameras, projected):
     """Vote only on observed voxel IDs; untouched historical evidence stays in place."""
     compact = []
@@ -69,8 +103,9 @@ def _annotate_sparse_batch(pipeline, cameras, projected):
             pos = np.searchsorted(union, index)
             ids[i, pos], confidence[i, pos], stamps[i, pos] = labels, scores, camera.stamp
         reliability = np.asarray([weight for _,weight in cameras],np.float32)[:,None]
-        chosen, _, bits = vote_labels(ids, confidence*reliability,use_native=pipeline.config.native_kernels)
-        agrees = (ids == chosen) & (ids > 0)
+        weights = confidence*reliability
+        chosen, _, bits = vote_labels(ids, weights, use_native=pipeline.config.native_kernels)
+        agrees = (ids == chosen) & (ids > 0) & (weights > 0)
         score = np.max(np.where(agrees,confidence,0.),axis=0)
         latest = np.max(np.where(agrees,stamps,-np.inf),axis=0)
         accepted = (chosen > 0) & (latest >= pipeline.label_stamp[union])
@@ -113,6 +148,11 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False, return_evide
     # scan uploads the world points/map-validity once; mask policy still runs
     # independently per camera with the same compact projection contract.
     projected = pipeline._cuda_projections([camera for camera,_ in cameras])
+    kernels = native.annotation_kernels if pipeline.config.native_kernels and native.kernels is not None else None
+    # The operational four-camera sum is sequential float32 in both paths.
+    # Larger NumPy reductions can use a different summation tree.
+    if (native.sparse_dense_evidence and len(cameras) <= 4 and hasattr(kernels, "fuse_camera_evidence")):
+        return _fuse_compact(pipeline, cameras, projected, kernels, preserve_previous, return_evidence)
     if (preserve_previous and not return_evidence and pipeline.config.native_kernels
             and native.kernels is not None and native.sparse_dense_evidence):
         return _annotate_sparse_batch(pipeline, cameras, projected)
@@ -134,8 +174,9 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False, return_evide
     ids = np.stack([e.semantic for e in evidence])
     confidence = np.stack([e.confidence for e in evidence])
     reliability = np.asarray([weight for _,weight in cameras],np.float32)[:,None]
-    chosen,_,sources = vote_labels(ids,confidence*reliability,use_native=pipeline.config.native_kernels)
-    agrees = (ids == chosen) & (ids > 0)
+    weights = confidence*reliability
+    chosen,_,sources = vote_labels(ids, weights, use_native=pipeline.config.native_kernels)
+    agrees = (ids == chosen) & (ids > 0) & (weights > 0)
     # Keep the commit's lifetime-pinned evidence buffers authoritative.
     # Rebinding one of these arrays would detach the Python adapter from
     # its native map owner and lose history on the next voxel transaction.

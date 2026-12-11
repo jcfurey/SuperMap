@@ -36,6 +36,26 @@ struct VoxelEvidence {
 VoxelEvidence reduce_voxel_evidence(const std::int64_t* map_index, const std::int32_t* labels,
                                     const float* scores, std::size_t points, std::size_t voxels);
 
+struct CameraObservation {
+  const std::int64_t* voxels;
+  const std::int32_t* labels;
+  const float* confidence;
+  std::size_t count;
+  double stamp;
+  float reliability;
+};
+
+struct CameraUpdates {
+  VoxelEvidence evidence;
+  std::vector<double> stamps;
+  std::vector<std::uint32_t> sources;
+};
+
+// Merge sorted one-vote-per-voxel camera streams. Each emitted row can
+// replace retained evidence. No caller storage is mutated during voting.
+CameraUpdates fuse_camera_evidence(const std::vector<CameraObservation>& cameras,
+                                   std::size_t voxels, const double* previous_stamps = nullptr);
+
 // Four-view weighted voting, matching the reference's float32 camera-order
 // summation and strict-greater tie rule. The caller owns output storage.
 void vote_camera_labels_cpu(const std::int32_t* labels, const float* weights,

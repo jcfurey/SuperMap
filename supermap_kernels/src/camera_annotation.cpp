@@ -2,6 +2,7 @@
 #include "pinhole_math.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -89,6 +90,76 @@ VoxelEvidence reduce_voxel_evidence(const std::int64_t* map_index,const std::int
     }
     if (!conflict) {result.voxel.push_back(first.voxel);result.label.push_back(first.label);result.confidence.push_back(best);}
     i=j;
+  }
+  return result;
+}
+
+CameraUpdates fuse_camera_evidence(const std::vector<CameraObservation>& cameras,
+                                   std::size_t voxels, const double* previous_stamps) {
+  constexpr std::size_t max_views = 32;
+  if (cameras.size() > max_views) throw std::invalid_argument("at most 32 cameras");
+  for (const auto& c : cameras) {
+    if ((c.count && (!c.voxels || !c.labels || !c.confidence)) ||
+        !std::isfinite(c.stamp) || !(c.reliability >= 0.f && c.reliability <= 1.f)) {
+      throw std::invalid_argument("invalid camera metadata");
+    }
+  }
+  struct Vote {
+    std::int32_t label;
+    float mass, confidence;
+    double stamp;
+    std::uint32_t sources;
+  };
+  std::array<std::size_t, max_views> cursor{};
+  std::array<Vote, max_views> votes;
+  CameraUpdates result;
+  for (;;) {
+    std::int64_t voxel = std::numeric_limits<std::int64_t>::max();
+    bool found = false;
+    for (std::size_t i = 0; i < cameras.size(); ++i) {
+      const auto& c = cameras[i];
+      if (cursor[i] < c.count) {
+        found = true;
+        voxel = std::min(voxel, c.voxels[cursor[i]]);
+      }
+    }
+    if (!found) break;
+    if (voxel < 0 || static_cast<std::uint64_t>(voxel) >= voxels) {
+      throw std::invalid_argument("camera voxel out of range");
+    }
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < cameras.size(); ++i) {
+      const auto& c = cameras[i];
+      const auto j = cursor[i];
+      if (j == c.count || c.voxels[j] != voxel) continue;
+      ++cursor[i];
+      const auto label = c.labels[j];
+      const float score = c.confidence[j];
+      if ((j && c.voxels[j-1] >= voxel) || label <= 0 || !(score >= 0.f && score <= 1.f)) {
+        throw std::invalid_argument("expected sorted unique valid voxel evidence");
+      }
+      const float weight = score*c.reliability;
+      if (!(weight > 0.f)) continue;
+      // Distinct labels retain the order of their first positive vote.
+      // Sum in camera order and take the first maximum on an exact tie.
+      std::size_t slot = 0;
+      while (slot < count && votes[slot].label != label) ++slot;
+      if (slot == count) votes[count++] = {label, 0.f, 0.f, c.stamp, 0};
+      auto& vote = votes[slot];
+      vote.mass += weight;
+      vote.confidence = std::max(vote.confidence, score);
+      vote.stamp = std::max(vote.stamp, c.stamp);
+      vote.sources |= std::uint32_t{1} << i;
+    }
+    if (!count) continue;
+    const auto& best = *std::max_element(votes.begin(), votes.begin()+count,
+        [](const Vote& a, const Vote& b) { return a.mass < b.mass; });
+    if (previous_stamps && !(best.stamp >= previous_stamps[voxel])) continue;
+    result.evidence.voxel.push_back(voxel);
+    result.evidence.label.push_back(best.label);
+    result.evidence.confidence.push_back(best.confidence);
+    result.stamps.push_back(best.stamp);
+    result.sources.push_back(best.sources);
   }
   return result;
 }

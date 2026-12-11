@@ -31,5 +31,16 @@ int main() {
   const auto evidence=reduce_voxel_evidence(voxels,classes,scores,5,4);
   if (evidence.voxel!=std::vector<std::int64_t>{1} || evidence.label!=std::vector<std::int32_t>{4} ||
       evidence.confidence!=std::vector<float>{.7f}) return 5;
+  const std::int64_t ids[]{0, 1, 3};
+  const std::int32_t left[]{5, 1, 8}, right[]{6, 1, 8};
+  const float a[]{.5f, .5f, .5f}, b[]{1.f, 0.f, .75f};
+  const double old[]{0., 1.5, 0., 0.};
+  const auto updates = fuse_camera_evidence({{ids, left, a, 3, 1., 1.f},
+                                              {ids, right, b, 3, 2., .5f}}, 4, old);
+  if (updates.evidence.voxel != std::vector<std::int64_t>{0, 3} ||
+      updates.evidence.label != std::vector<std::int32_t>{5, 8} ||
+      updates.evidence.confidence != std::vector<float>{.5f, .75f} ||
+      updates.stamps != std::vector<double>{1., 2.} ||
+      updates.sources != std::vector<std::uint32_t>{1, 3}) return 6;
   return 0;
 }

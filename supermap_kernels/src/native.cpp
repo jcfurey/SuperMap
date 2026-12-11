@@ -1500,6 +1500,42 @@ py::tuple reduce_voxel_evidence(Indices map, Labels labels,
                         vector_array(std::move(result.confidence)));
 }
 
+py::tuple fuse_camera_evidence(const py::sequence& rows, py::ssize_t voxels, py::object prior) {
+  using Scores = py::array_t<float, py::array::c_style | py::array::forcecast>;
+  if (voxels < 0 || py::len(rows) > 32) throw py::value_error("invalid camera fusion dimensions");
+  std::vector<Indices> indices;
+  std::vector<Labels> labels;
+  std::vector<Scores> confidence;
+  std::vector<supermap_kernels::CameraObservation> cameras;
+  for (auto row : rows) {
+    const auto input = py::cast<py::tuple>(row);
+    if (input.size() != 5) throw py::value_error("expected voxel indices, labels, scores, stamp and reliability");
+    const auto& v = indices.emplace_back(input[0].cast<Indices>());
+    const auto& l = labels.emplace_back(input[1].cast<Labels>());
+    const auto& s = confidence.emplace_back(input[2].cast<Scores>());
+    if (v.ndim()!=1 || l.ndim()!=1 || s.ndim()!=1 || v.size()!=l.size() || v.size()!=s.size()) {
+      throw py::value_error("unaligned camera observations");
+    }
+    cameras.push_back({v.data(), l.data(), s.data(), static_cast<std::size_t>(v.size()),
+                       input[3].cast<double>(), input[4].cast<float>()});
+  }
+  Points previous;
+  if (!prior.is_none()) {
+    previous = prior.cast<Points>();
+    if (previous.ndim()!=1 || previous.size()!=voxels) throw py::value_error("unaligned label timestamps");
+  }
+  const auto* stamps = prior.is_none() ? nullptr : previous.data();
+  supermap_kernels::CameraUpdates result;
+  {
+    py::gil_scoped_release release;
+    result = supermap_kernels::fuse_camera_evidence(cameras, voxels, stamps);
+  }
+  return py::make_tuple(vector_array(std::move(result.evidence.voxel)),
+                        vector_array(std::move(result.evidence.label)),
+                        vector_array(std::move(result.evidence.confidence)),
+                        vector_array(std::move(result.stamps)), vector_array(std::move(result.sources)));
+}
+
 py::tuple vote_camera_labels_cpu(Labels labels,
                                  py::array_t<float, py::array::c_style | py::array::forcecast> weights,
                                  std::int32_t unknown) {
@@ -1702,6 +1738,8 @@ PYBIND11_MODULE(_native, m) {
         "Compact indexed projection, nearest pixel depth and footprint visibility in original scan order.");
   m.def("reduce_voxel_evidence",&reduce_voxel_evidence,py::arg("map_index"),py::arg("labels"),
         py::arg("scores"),py::arg("voxel_count"),"Reject ambiguous voxels and reduce agreeing semantic scores.");
+  m.def("fuse_camera_evidence", &fuse_camera_evidence, py::arg("observations"), py::arg("voxels"),
+        py::arg("previous_stamps")=py::none());
   m.def("vote_camera_labels_cpu", &vote_camera_labels_cpu, py::arg("labels"), py::arg("weights"), py::arg("unknown") = 0,
         "Deterministic camera-order float32 voting for up to four cameras.");
   m.def("project_pinhole_cpu", [](Points xyz, Points poses, Points intrinsics, const py::array& image_sizes) {

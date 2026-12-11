@@ -653,7 +653,9 @@ class DenseCloudPipeline:
             raise
 
     def _stable_regions(self, components, old_region):
-        persistent = _persistent_kernels(self.config)
+        # Matching component overlaps is stateless and applies equally to
+        # a registered snapshot and an accumulated scan.
+        persistent = native.persistent_kernels if self.config.native_kernels else None
         if persistent is not None and hasattr(persistent,"assign_stable_regions"):
             return persistent.assign_stable_regions(components,old_region,self._next_region)
         result = np.full(len(components), -1, dtype=np.int32)
