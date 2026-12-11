@@ -62,6 +62,32 @@ std::vector<double> decode_object_cloud(const std::uint8_t* data,std::size_t byt
   }
   return out;
 }
+namespace {
+template<class T>
+void filter_range(const T* input, std::size_t n, double low, double high, T* output) {
+  if ((n && (!input || !output)) || !std::isfinite(low) || !std::isfinite(high) ||
+      low < 0. || high < 0. || (high > 0. && high < low)) {
+    throw std::invalid_argument("invalid depth range");
+  }
+  const T limit = std::numeric_limits<T>::max();
+  const T lower = low > limit ? std::numeric_limits<T>::infinity() : static_cast<T>(low);
+  const T upper = high == 0. || high > limit ? limit : static_cast<T>(high);
+  for (std::size_t i = 0; i < n; ++i) {
+    const T z = input[i];
+    // Ordered comparisons against finite bounds also exclude NaN and
+    // infinities. Evaluate all lanes so this loop can be vectorized.
+    output[i] = ((z > 0) & (z >= lower) & (z <= upper)) ? z : T{0};
+  }
+}
+}  // namespace
+
+void filter_depth(const double* input, std::size_t n, double low, double high, double* output) {
+  filter_range(input, n, low, high, output);
+}
+void filter_depth(const float* input, std::size_t n, double low, double high, float* output) {
+  filter_range(input, n, low, high, output);
+}
+
 void validate_object_depth(const double* hx,const double* hy,const double* z,std::size_t n,
                            const ObjectDepthOptions& o,const double* depth) {
   const auto pixels=static_cast<std::int64_t>(o.width)*o.height;

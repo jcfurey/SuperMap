@@ -862,6 +862,17 @@ py::array decode_object_cloud(py::buffer data,py::ssize_t width,py::ssize_t heig
   return vector_array(std::move(xyz)).reshape({n,stride});
 }
 
+template<class T>
+py::array filter_depth(py::array_t<T,py::array::c_style> input, double low, double high) {
+  if (input.ndim()!=2) throw std::invalid_argument("expected a 2D depth image");
+  py::array_t<T> output({input.shape(0), input.shape(1)});
+  {
+    py::gil_scoped_release release;
+    supermap_kernels::filter_depth(input.data(), input.size(), low, high, output.mutable_data());
+  }
+  return output;
+}
+
 py::array_t<double> raster_object_depth(supermap_kernels::ObjectDepthRasterizer& workspace,
     Points hx,Points hy,Points z,int width,int height,double focal,double radius_m,
     int max_px,double gap_m,int grid_px) {
@@ -1573,6 +1584,8 @@ PYBIND11_MODULE(_native, m) {
     .def("rasterize",&raster_object_depth,py::arg("hx"),py::arg("hy"),py::arg("z"),py::arg("width"),
       py::arg("height"),py::arg("focal"),py::arg("radius_m"),py::arg("max_px"),py::arg("gap_m"),py::arg("grid_px"))
     .def_property_readonly("last_timing",&object_depth_timing);
+  m.def("filter_depth",&filter_depth<double>,py::arg("depth").noconvert(),py::arg("low"),py::arg("high"));
+  m.def("filter_depth",&filter_depth<float>,py::arg("depth").noconvert(),py::arg("low"),py::arg("high"));
   py::class_<supermap_kernels::CpuObjectDepthWorkspace,supermap_kernels::ObjectDepthRasterizer>(m,"CpuObjectDepthWorkspace")
     .def(py::init<>());
 #ifdef SUPERMAP_HAS_CUDA

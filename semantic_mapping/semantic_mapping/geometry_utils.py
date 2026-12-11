@@ -399,6 +399,23 @@ def rasterize_depth(points_cam: Array, K: Array, width: int, height: int, *, spl
     return np.where(np.isfinite(flat), flat, 0.0).reshape(height, width)
 
 
+def filter_depth_range(depth: Array, minimum: float, maximum: float) -> Array:
+    """Copy finite positive readings in the inclusive range, zero elsewhere.
+
+    Filter *after* occlusion and nearest-depth selection. An out-of-range
+    foreground return still hides the background. Zero disables the upper limit.
+    """
+    k = native.object_depth_kernels
+    if (native.kernels is not None and native.object_depth_backend != "reference"
+            and hasattr(k, "filter_depth") and depth.ndim == 2
+            and depth.dtype in (np.float32, np.float64) and depth.flags.c_contiguous):
+        return k.filter_depth(depth, minimum, maximum)
+    valid = np.isfinite(depth) & (depth > 0) & (depth >= minimum)
+    if maximum > 0:
+        valid &= depth <= maximum
+    return np.where(valid, depth, 0.0)
+
+
 def fill_sparse_depth(depth: Array, radius_px: int) -> Array:
     """Fill pixels without a depth reading from the nearest valid neighbours.
 

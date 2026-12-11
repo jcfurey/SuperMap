@@ -9,6 +9,12 @@
 using namespace supermap_kernels;
 
 int main() {
+  const double readings[]{0., -1., .5, 1., 3., 9., std::numeric_limits<double>::infinity(),
+                     std::numeric_limits<double>::quiet_NaN()};
+  double filtered[8]{};
+  filter_depth(readings,8,1.,3.,filtered);
+  const double expected[]{0., 0., 0., 1., 3., 0., 0., 0.};
+  if(!std::equal(filtered,filtered+8,expected)||readings[2]!=.5)return 10;
   // Padded, unaligned organized cloud, including a nonfinite return and
   // signed zero. Byte order is explicit, independent of host endianness.
   std::vector<std::uint8_t> raw(56,0);

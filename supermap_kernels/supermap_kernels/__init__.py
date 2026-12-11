@@ -35,6 +35,11 @@ try:
 except ImportError:
     pass
 
+try:
+    from supermap_kernels._native import filter_depth  # noqa: F401
+except ImportError:
+    pass
+
 # Additive API: bindings built before the mask decoder remain usable.
 try:
     from supermap_kernels._native import decode_mask_spans  # noqa: F401

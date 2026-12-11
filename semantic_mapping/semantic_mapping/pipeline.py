@@ -28,6 +28,7 @@ from semantic_mapping.geometry_utils import (
     dominant_spatial_component,
     exceeds_size_limit,
     fill_sparse_depth,
+    filter_depth_range,
     fit_ground_plane,
     foreground_depth_mask,
     parse_size_limits,
@@ -1041,13 +1042,10 @@ class SemanticMappingPipeline:
         cfg = self.config
         depth = observation.depth
         if depth is not None and (cfg.min_depth_m > 0 or cfg.max_depth_m > 0):
-            valid = np.isfinite(depth) & (depth > 0) & (depth >= cfg.min_depth_m)
-            if cfg.max_depth_m > 0:
-                valid &= depth <= cfg.max_depth_m
             # Out-of-range readings mean unknown, not free space. The same
             # filtered depth must drive both back-projection and contradiction
             # evidence, and the caller's observation must remain unmodified.
-            depth = np.where(valid, depth, 0.0)
+            depth = filter_depth_range(depth, cfg.min_depth_m, cfg.max_depth_m)
         # Evidence (Eq. 7-9) runs on depth filled from every reading; detections
         # are back-projected through the raw depth, filled per detection from
         # readings inside their own mask (see _detection_points_world).

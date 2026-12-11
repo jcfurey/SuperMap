@@ -26,6 +26,11 @@ struct CloudLayout {
 std::vector<double> decode_object_cloud(const std::uint8_t* data,std::size_t bytes,
                                         const CloudLayout& layout,bool homogeneous=false);
 
+// Apply range limits to the measured depth image *after* visibility and
+// nearest-return selection. Zero means unknown. A zero maximum is unbounded.
+void filter_depth(const double* input, std::size_t n, double low, double high, double* output);
+void filter_depth(const float* input, std::size_t n, double low, double high, float* output);
+
 struct ObjectDepthOptions {
   std::int32_t width,height,grid_px,max_px;
   double focal,radius_m,gap_m;

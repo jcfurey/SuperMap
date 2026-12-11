@@ -99,6 +99,32 @@ def test_random_depth_and_reused_workspace(monkeypatch, workspace, grid, radius,
             assert timing["download_bytes"] == n_front * 4
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("low,high", [(0., 0.), (.1, 4.2), (1.0, 0.), (0., 50.)])
+def test_range_filter_keeps_thresholds_and_preserves_raw_image(monkeypatch, dtype, low, high):
+    if not hasattr(K, "filter_depth"):
+        pytest.skip("native depth filter unavailable")
+    rng = np.random.default_rng(817)
+    depth = rng.uniform(-1., 65., size=(97, 151)).astype(dtype)
+    for i, bound in enumerate([dtype(low), dtype(high)]):
+        depth[i, :3] = [np.nextafter(bound, dtype(-np.inf)), bound, np.nextafter(bound, dtype(np.inf))]
+    depth[2, :5] = [np.inf, -np.inf, np.nan, -0., np.finfo(dtype).max]
+    original = depth.copy()
+    actual = K.filter_depth(depth, low, high)
+    monkeypatch.setattr(native, "kernels", None)
+    expected = gu.filter_depth_range(depth, low, high)
+    assert actual.dtype == expected.dtype == depth.dtype
+    assert actual.tobytes() == expected.tobytes()
+    assert depth.tobytes() == original.tobytes() and not np.shares_memory(actual, depth)
+
+
+def test_range_filter_cannot_expose_background(workspace):
+    points = np.array([[0., 0., .5], [0., 0., 5.], [3., 0., 3.]])
+    image = gu.rasterize_depth(points, np.eye(3), 3, 1, workspace=workspace)
+    np.testing.assert_array_equal(gu.filter_depth_range(image, 1., 10.), [[0., 3., 0.]])
+    np.testing.assert_array_equal(image, [[.5, 3., 0.]])
+
+
 def test_zero_cap_keeps_adjacent_pixels_on_coarse_grid(workspace):
     z = np.array([1., 2., 3., 4.])
     image = workspace.rasterize(z*np.array([0., 0., 1., 2.]), np.zeros(4), z,
