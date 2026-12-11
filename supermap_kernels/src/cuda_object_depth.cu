@@ -94,7 +94,7 @@ void CudaObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const
   std::lock_guard<std::mutex> guard(impl_->mutex);auto& p=*impl_;p.timing={};
   if(!n){p.capacity(p.timing);return;}
   DeviceGuard device(p.device);
-  const auto w=o.width,h=o.height,grid=o.grid_px;
+  const auto w=o.width,h=o.height,grid=detail::footprint_grid(o.grid_px,o.max_px);
   const auto gw=static_cast<int>((static_cast<std::int64_t>(w)+grid-1)/grid);
   const auto gh=static_cast<int>((static_cast<std::int64_t>(h)+grid-1)/grid);
   const auto image_size=static_cast<std::size_t>(w)*h,footprint_size=static_cast<std::size_t>(gw)*gh;
@@ -112,8 +112,7 @@ void CudaObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const
                                                o.radius_m>0?p.nearest.data:nullptr);
     check(cudaGetLastError(),"launch object depth projection");record(2);
     if(o.radius_m>0){
-      const auto cap=grid>1?std::max<std::int64_t>((static_cast<std::int64_t>(o.max_px)+grid-1)/grid,1):o.max_px;
-      const int limit=static_cast<int>(std::min<std::int64_t>(cap,std::max(gw,gh)));
+      const int limit=detail::footprint_limit(grid,o.max_px,gw,gh);
       splat_depth<<<blocks(n),256,0,p.stream>>>(p.pixels.data,p.z.data,n,w,grid,gw,gh,(o.focal/grid)*o.radius_m,limit,p.footprint.data);
       check(cudaGetLastError(),"launch object depth footprint");
       record(3);

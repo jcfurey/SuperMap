@@ -48,7 +48,8 @@ double iou(const double* a,const double* b,int d) {
     inter*=std::max(0.,std::min(a[i+d],b[i+d])-std::max(a[i],b[i]));
     va*=std::max(0.,a[i+d]-a[i]);vb*=std::max(0.,b[i+d]-b[i]);
   }
-  const double u=va+vb-inter;return u>1e-12?inter/u:0.;
+  // A fixed epsilon has units of area or volume and breaks scale invariance.
+  const double u=va+vb-inter;return u>0.?inter/u:0.;
 }
 bool contains_center(const double* outer,const double* inner,double margin) {
   for(int i=0;i<3;++i){const double c=(inner[i]+inner[i+3])/2.;
@@ -262,7 +263,7 @@ ObjectClassification classify_object_projection(const double* pixels,const doubl
   out.delta.assign(n,std::numeric_limits<double>::quiet_NaN());
   for(std::size_t i=0;i<n;++i) {
     const double x=pixels[2*i],y=pixels[2*i+1],z=projected_depth[i];
-    if(!(z>1e-6&&x>=-.5&&x<=static_cast<double>(w)-.5&&y>=-.5&&y<=static_cast<double>(h)-.5))continue;
+    if(!(std::isfinite(z)&&z>1e-6&&x>=-.5&&x<=static_cast<double>(w)-.5&&y>=-.5&&y<=static_cast<double>(h)-.5))continue;
     const double u0=detail::even_round(x),v0=detail::even_round(y);
     if(!(u0>=0&&u0<w&&v0>=0&&v0<h))continue;
     const auto u=static_cast<std::int64_t>(u0),v=static_cast<std::int64_t>(v0);

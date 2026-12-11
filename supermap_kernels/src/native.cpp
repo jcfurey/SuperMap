@@ -790,7 +790,7 @@ py::array_t<bool> occlusion_visible(Indices us, Indices vs, Points z_in, double 
         dense[i] = (found(i, -1, 0) || found(i, 1, 0)) && (found(i, 0, -1) || found(i, 0, 1));
       }
     }
-    const Index grid = std::max<Index>(grid_px, 1);
+    const Index grid = max_px > 0 ? std::max<Index>(grid_px, 1) : 1;
     Index w = width, h = height, cap = max_px;
     double f = focal;
     std::vector<Index> gu, gv;
@@ -804,10 +804,10 @@ py::array_t<bool> occlusion_visible(Indices us, Indices vs, Points z_in, double 
       }
       su = gu.data();
       sv = gv.data();
-      w = (width + grid - 1) / grid;
-      h = (height + grid - 1) / grid;
+      w = width / grid + (width % grid != 0);
+      h = height / grid + (height % grid != 0);
       f = focal / static_cast<double>(grid);
-      cap = std::max<Index>((max_px + grid - 1) / grid, 1);
+      cap = max_px / grid + (max_px % grid != 0);
     }
     std::vector<double> buffer(static_cast<std::size_t>(w * h));
     splat_into(buffer.data(), su, sv, z, n, f, w, h, radius_m, cap);

@@ -87,7 +87,7 @@ def _footprint_iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     area_a = np.maximum(0.0, a[:, 3] - a[:, 0]) * np.maximum(0.0, a[:, 4] - a[:, 1])
     area_b = np.maximum(0.0, b[:, 3] - b[:, 0]) * np.maximum(0.0, b[:, 4] - b[:, 1])
     union = area_a + area_b - inter
-    return np.divide(inter, union, out=np.zeros_like(union), where=union > 1e-12)
+    return np.divide(inter, union, out=np.zeros_like(union), where=union > 0.0)
 
 
 def _footprint_fractions(a: np.ndarray, b: np.ndarray) -> np.ndarray:

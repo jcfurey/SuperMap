@@ -83,7 +83,7 @@ void CpuObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const 
                                         const ObjectDepthOptions& o,double* depth) {
   const auto start=Clock::now();validate_object_depth(hx,hy,z,n,o,depth);
   std::lock_guard<std::mutex> lock(impl_->mutex);auto& p=*impl_;p.timing={};
-  const auto w=o.width,h=o.height,grid=o.grid_px;
+  const auto w=o.width,h=o.height,grid=detail::footprint_grid(o.grid_px,o.max_px);
   const auto pixel_count=static_cast<std::size_t>(w)*h;
   if(o.radius_m>0){
     // Reserve before touching nearest so allocation failure cannot leave
@@ -112,8 +112,7 @@ void CpuObjectDepthWorkspace::rasterize(const double* hx,const double* hy,const 
   const auto gh=static_cast<int>((static_cast<std::int64_t>(h)+grid-1)/grid);
   if(o.radius_m>0){
     p.footprint.assign(static_cast<std::size_t>(gw)*gh,0.);
-    const auto cap=grid>1?std::max<std::int64_t>((static_cast<std::int64_t>(o.max_px)+grid-1)/grid,1):o.max_px;
-    const int limit=static_cast<int>(std::min<std::int64_t>(cap,std::max(gw,gh)));
+    const int limit=detail::footprint_limit(grid,o.max_px,gw,gh);
     const double scale=(o.focal/grid)*o.radius_m;
     for(std::size_t i=0;i<n;++i)if(p.pixels[i]>=0) {
       const int x=(p.pixels[i]%w)/grid,y=(p.pixels[i]/w)/grid;

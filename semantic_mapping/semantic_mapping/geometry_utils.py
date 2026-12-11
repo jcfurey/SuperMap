@@ -303,11 +303,13 @@ def occlusion_visible(us: Array, vs: Array, z: Array, focal: float, width: int, 
             return found
 
         dense = (neighbour(-1, 0) | neighbour(1, 0)) & (neighbour(0, -1) | neighbour(0, 1))
-    grid = max(int(grid_px), 1)
+    # A zero cap means exact per-pixel visibility. Even the centre of a
+    # coarse cell would cover more than one pixel.
+    grid = max(int(grid_px), 1) if max_px > 0 else 1
     if grid > 1:
         us, vs = us // grid, vs // grid
         width, height = -(-width // grid), -(-height // grid)
-        focal, max_px = focal / grid, max(-(-int(max_px) // grid), 1)
+        focal, max_px = focal / grid, -(-int(max_px) // grid)
     buffer = splat_depth_buffer(us, vs, z, focal, width, height, radius_m, max_px)
     return dense | (z <= buffer[vs * width + us] + gap_m)
 
@@ -583,7 +585,7 @@ def iou_xyxy(box_a: Array, box_b: Array) -> float:
     area_a = max(0.0, xa2 - xa1) * max(0.0, ya2 - ya1)
     area_b = max(0.0, xb2 - xb1) * max(0.0, yb2 - yb1)
     union = area_a + area_b - inter_area
-    if union <= 1e-12:
+    if union <= 0.0:
         return 0.0
     return float(inter_area / union)
 
@@ -620,7 +622,7 @@ def iou_xyxy_matrix(boxes_a, boxes_b) -> Array:
     area_a = np.maximum(0.0, a[:, 2] - a[:, 0]) * np.maximum(0.0, a[:, 3] - a[:, 1])
     area_b = np.maximum(0.0, b[:, 2] - b[:, 0]) * np.maximum(0.0, b[:, 3] - b[:, 1])
     union = area_a[:, None] + area_b[None, :] - inter
-    iou = np.divide(inter, union, out=np.zeros_like(union), where=union > 1e-12)
+    iou = np.divide(inter, union, out=np.zeros_like(union), where=union > 0.0)
     for i in np.flatnonzero(own_a):
         iou[i] = [iou_xyxy(originals_a[i], box) for box in originals_b]
     for j in np.flatnonzero(own_b):
@@ -708,7 +710,7 @@ def iou_3d(bbox3d_a: Array, bbox3d_b: Array) -> float:
     vol_a = float(np.prod(np.clip(bbox3d_a[3:] - bbox3d_a[:3], 0.0, None)))
     vol_b = float(np.prod(np.clip(bbox3d_b[3:] - bbox3d_b[:3], 0.0, None)))
     union = vol_a + vol_b - inter_vol
-    if union <= 1e-12:
+    if union <= 0.0:
         return 0.0
     return inter_vol / union
 
@@ -726,7 +728,7 @@ def iou_3d_matrix(boxes_a: Array, boxes_b: Array) -> Array:
     vol_a = np.prod(np.clip(a[..., 3:] - a[..., :3], 0.0, None), axis=-1)
     vol_b = np.prod(np.clip(b[..., 3:] - b[..., :3], 0.0, None), axis=-1)
     union = vol_a + vol_b - inter
-    return np.where(union > 1e-12, inter / np.where(union > 1e-12, union, 1.0), 0.0)
+    return np.divide(inter, union, out=np.zeros_like(union), where=union > 0.0)
 
 
 def bbox3d_gap(bbox3d_a: Array, bbox3d_b: Array) -> float:
@@ -746,7 +748,7 @@ def overlap_3d(bbox3d_a: Array, bbox3d_b: Array, pad: float = 0.0) -> float:
     b = np.asarray(bbox3d_b, dtype=np.float64) + np.array([-pad] * 3 + [pad] * 3)
     inter = float(np.prod(np.clip(np.minimum(a[3:], b[3:]) - np.maximum(a[:3], b[:3]), 0.0, None)))
     smaller = min(float(np.prod(np.clip(a[3:] - a[:3], 0.0, None))), float(np.prod(np.clip(b[3:] - b[:3], 0.0, None))))
-    return inter / smaller if smaller > 1e-12 else 0.0
+    return inter / smaller if smaller > 0.0 else 0.0
 
 
 def centroid(bbox3d: Array) -> Array:

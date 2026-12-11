@@ -136,6 +136,31 @@ def _wrap(angle, period):
     return (angle+period/2.) % period - period/2.
 
 
+def _modal_direction(x, y, w, gx, gy, limit):
+    """Heaviest circular interval of width 2*limit in fourth-angle space."""
+    angles = np.arctan2(y, x)
+    order = np.argsort(angles, kind="stable")
+    theta = np.concatenate((angles[order], angles[order]+2.*math.pi))
+    weights = np.tile(w[order], 2)
+    best = (-1., -math.inf)
+    bx, by = 1., 0.
+    end, score = 0, 0.
+    for start in range(len(order)):
+        while end < start+len(order) and theta[end]-theta[start] <= 2.*limit:
+            score += weights[end]
+            end += 1
+        if score >= best[0]:
+            mid = .5*(theta[start]+theta[end-1])
+            cx, cy = math.cos(mid), math.sin(mid)
+            rank = (score, cx*gx+cy*gy)
+            if rank > best:
+                best, bx, by = rank, cx, cy
+        if end == start+len(order):
+            break
+        score -= weights[start]
+    return bx, by
+
+
 def fit_gravity_box(points, normals, reliable, planarity, weight, voxel_size, trim_percentile,
                     policy=ObbPolicy(), previous_yaw=math.nan):
     """Robust, map-aligned yaw fit over aligned supported object records."""
@@ -182,26 +207,22 @@ def fit_gravity_box(points, normals, reliable, planarity, weight, voxel_size, tr
     total = float(w.sum())
     gx,gy = float(w@x),float(w@y)
     stats["consensus"] = min(1., math.hypot(gx,gy)/total)
-    cutoff = math.cos(4.*angle_limit)
-    best = (-1., -math.inf)
-    bx,by = 1.,0.
-    for b in range(36):
-        phi = 2.*math.pi*b/36
-        cx,cy = math.cos(phi),math.sin(phi)
-        score = float(w[x*cx+y*cy >= cutoff].sum())
-        rank = (score, cx*gx+cy*gy)
-        if rank > best:
-            best, bx, by = rank, cx, cy
-    inside = x*bx+y*by >= cutoff
-    sx,sy = float(w[inside]@x[inside]),float(w[inside]@y[inside])
+    def distance(dx, dy):
+        return np.arctan2(np.abs(x*dy-y*dx), x*dx+y*dy)
+
+    sx, sy = gx, gy
+    if (gx == 0. and gy == 0.) or np.any(distance(gx, gy) > 4.*angle_limit):
+        bx, by = _modal_direction(x, y, w, gx, gy, 4.*angle_limit)
+        inside = distance(bx, by) <= 4.*angle_limit
+        sx,sy = float(w[inside]@x[inside]),float(w[inside]@y[inside])
     norm = math.hypot(sx,sy)
     if not norm:
         return _invalid(BoxStatus.AMBIGUOUS_DIRECTIONS, n, **stats)
-    dot = np.clip(x*sx/norm+y*sy/norm,-1.,1.)
-    inside = dot >= cutoff
+    residual = distance(sx/norm, sy/norm)/4.
+    inside = residual <= angle_limit
     mass = float(w[inside].sum())
     stats["inlier_fraction"] = min(1., mass/total)
-    stats["angular_rms"] = float(np.sqrt(np.sum(w[inside]*(np.arccos(dot[inside])/4.)**2)/mass)) if mass else 0.
+    stats["angular_rms"] = float(np.sqrt(np.sum(w[inside]*residual[inside]**2)/mass)) if mass else 0.
     if stats["consensus"] < policy.min_consensus or stats["inlier_fraction"] < policy.min_inlier_fraction:
         return _invalid(BoxStatus.AMBIGUOUS_DIRECTIONS,n,**stats)
     period = math.pi/2.

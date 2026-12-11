@@ -99,6 +99,13 @@ def test_random_depth_and_reused_workspace(monkeypatch, workspace, grid, radius,
             assert timing["download_bytes"] == n_front * 4
 
 
+def test_zero_cap_keeps_adjacent_pixels_on_coarse_grid(workspace):
+    z = np.array([1., 2., 3., 4.])
+    image = workspace.rasterize(z*np.array([0., 0., 1., 2.]), np.zeros(4), z,
+                                6, 2, 100., .1, 0, .2, 2)
+    np.testing.assert_array_equal(image, [[1., 3., 4., 0., 0., 0.], [0.]*6])
+
+
 def test_round_ties_dense_neighbor_bypass_and_measured_only(workspace):
     # Fine 2x2 far surface beside one close point: retain the dense far
     # surface but suppress the isolated far return. Nearby holes stay zero.

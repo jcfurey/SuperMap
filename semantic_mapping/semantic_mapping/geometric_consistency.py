@@ -106,7 +106,7 @@ def project_and_classify(
     h, w = depth_image.shape
     us = np.round(pixels[:, 0]).astype(np.int64)
     vs = np.round(pixels[:, 1]).astype(np.int64)
-    in_front = d_proj > 1e-6
+    in_front = np.isfinite(d_proj) & (d_proj > 1e-6)
     in_frame = (us >= 0) & (us < w) & (vs >= 0) & (vs < h)
     valid = in_front & in_frame
     pixels_int[valid, 0] = us[valid]

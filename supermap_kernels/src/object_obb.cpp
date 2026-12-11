@@ -28,6 +28,44 @@ double wrap(double angle,double period){
   return out-period/2.;
 }
 struct Direction {double x,y,w;std::size_t patch;};
+
+// In fourth-angle space the four equivalent box directions coincide.
+// Every maximal set of inliers fits in a circular arc of length 2*limit
+// starting at an observed angle. Sweep these arcs once after sorting.
+std::pair<double,double> modal_direction(const std::vector<Direction>& samples,
+                                         double gx,double gy,double limit) {
+  struct Vote {double theta,w;};
+  std::vector<Vote> votes;
+  votes.reserve(samples.size());
+  for(const auto& s:samples)votes.push_back({std::atan2(s.y,s.x),s.w});
+  std::stable_sort(votes.begin(),votes.end(),[](Vote a,Vote b){return a.theta<b.theta;});
+  const auto n=votes.size();
+  const auto angle=[&](std::size_t i){return i<n?votes[i].theta:votes[i-n].theta+2.*pi;};
+  std::size_t end=0;
+  double score=0.,best=-1.,best_align=-std::numeric_limits<double>::infinity();
+  std::pair<double,double> winner{1.,0.};
+  for(std::size_t start=0;start<n;++start){
+    while(end<start+n&&angle(end)-angle(start)<=2.*limit){
+      score+=votes[end<n?end:end-n].w;
+      ++end;
+    }
+    if(score>=best){
+      const double mid=(angle(start)+angle(end-1))*.5;
+      const double x=std::cos(mid),y=std::sin(mid),align=x*gx+y*gy;
+      if(score>best||align>best_align){
+        best=score;best_align=align;winner={x,y};
+      }
+    }
+    if(end==start+n)break;
+    score-=votes[start].w;
+  }
+  return winner;
+}
+
+double angular_distance(const Direction& s,double x,double y) {
+  // acos(dot) loses the angle when the dot rounds to one.
+  return std::atan2(std::abs(s.x*y-s.y*x),s.x*x+s.y*y);
+}
 }
 ObjectNormalCloud object_surface_normals(const double* points,std::size_t n,
     double radius,int max_neighbors,int min_neighbors,double min_planarity){
@@ -121,27 +159,25 @@ ObjectObb fit_gravity_object_box(const double* points,const double* normals,
   }
   if(!(total>0.&&std::isfinite(total)))return out;
   out.consensus=std::min(1.,std::hypot(gx,gy)/total);
-  const double limit=std::cos(4.*o.angular_tolerance);
-  // Sample a bounded quarter-turn modal grid, then refine using only inliers.
-  // Dot products in fourth-angle space avoid sign/90-degree ambiguity.
-  double best=-1.,best_align=-std::numeric_limits<double>::infinity(),bx=1.,by=0.;
-  constexpr int bins=36;
-  for(int b=0;b<bins;++b){
-    const double phi=2.*pi*b/bins,x=std::cos(phi),y=std::sin(phi);
-    double score=0.;for(const auto& s:samples)if(s.x*x+s.y*y>=limit)score+=s.w;
-    const double align=x*gx+y*gy;
-    if(score>best||(score==best&&align>best_align)){best=score;best_align=align;bx=x;by=y;}
+  const double limit=4.*o.angular_tolerance;
+  // A coherent face needs no sort. Otherwise refine the densest arc
+  // using just its weighted inliers, preserving input reduction order.
+  double sx=gx,sy=gy;
+  if((gx==0.&&gy==0.)||std::any_of(samples.begin(),samples.end(),[&](const Direction& s){
+       return angular_distance(s,gx,gy)>limit;
+     })){
+    const auto [bx,by]=modal_direction(samples,gx,gy,limit);
+    sx=sy=0.;
+    for(const auto& s:samples)if(angular_distance(s,bx,by)<=limit){sx+=s.w*s.x;sy+=s.w*s.y;}
   }
-  double sx=0.,sy=0.;
-  for(const auto& s:samples)if(s.x*bx+s.y*by>=limit){sx+=s.w*s.x;sy+=s.w*s.y;}
   const double norm=std::hypot(sx,sy);
   if(!(norm>0.&&std::isfinite(norm))){out.status=ObjectObbStatus::AmbiguousDirections;return out;}
   const double x=sx/norm,y=sy/norm;
   double inliers=0.,error=0.;
   for(const auto& s:samples){
-    const double dot=std::clamp(s.x*x+s.y*y,-1.,1.);
-    if(dot<limit)continue;
-    const double d=std::acos(dot)/4.;
+    const double distance=angular_distance(s,x,y);
+    if(distance>limit)continue;
+    const double d=distance/4.;
     inliers+=s.w;error+=s.w*d*d;
   }
   out.inlier_fraction=std::min(1.,inliers/total);

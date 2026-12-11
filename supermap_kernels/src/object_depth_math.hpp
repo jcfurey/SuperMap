@@ -11,6 +11,18 @@
 
 namespace supermap_kernels::detail {
 
+// A coarse cell covers multiple pixels even with zero cell radius. Keep
+// the full-resolution z buffer when the requested pixel radius is zero.
+inline int footprint_grid(int grid, int max_px) {
+  return max_px == 0 ? 1 : grid;
+}
+
+inline int footprint_limit(int grid, int max_px, int width, int height) {
+  const int cap = max_px / grid + (max_px % grid != 0);
+  const int extent = width > height ? width : height;
+  return cap < extent ? cap : extent;
+}
+
 // Same divide then round-to-even as NumPy, with integer range checks
 // before conversion. All input z values used by the caller are measured.
 SM_DEPTH_HD inline std::int32_t object_depth_pixel(double hx,double hy,double z,int width,int height) {
