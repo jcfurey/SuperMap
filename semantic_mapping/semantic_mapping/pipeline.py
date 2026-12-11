@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from semantic_mapping import association, persistence, scene_graph as sg, tracking
+from semantic_mapping import association, object_registry, persistence, scene_graph as sg, tracking
 from semantic_mapping.appearance import build_embedder
 from semantic_mapping.geometry_utils import (
     GROUND_SURFACE_LABELS,
@@ -1055,10 +1055,9 @@ class SemanticMappingPipeline:
             evidence_depth = fill_sparse_depth(depth, cfg.depth_fill_radius_px)
         t_depth = time.perf_counter()
 
-        live_objects = [
-            obj for obj in self.object_map.objects.values() if obj.status != ObjectStatus.DISAPPEARED
-        ]
-        retired_before = {o.instance_id for o in self.object_map.objects.values() if o.status == ObjectStatus.DISAPPEARED}
+        stream = observation.camera_id
+        live_objects, retired_before, local, foreign, has_points, boxes = object_registry.camera_view(
+            self.object_map.objects, self._camera_tracks, stream, observation.stamp, cfg.cull_out_of_view)
 
         if self.embedder is not None and observation.rgb is not None:
             missing = [d for d in detections if d.observed and d.embedding is None]
@@ -1074,23 +1073,12 @@ class SemanticMappingPipeline:
         in_view = np.ones(len(live_objects), dtype=bool)
         projections = None
         if cfg.cull_out_of_view and live_objects:
-            has_points = np.array([o.points_world.shape[0] > 0 for o in live_objects])
-            boxes = np.array([o.bbox3d for o in live_objects], dtype=np.float64).reshape(-1, 6)
             in_view, projections = self.object_map.box_views(
                 boxes, K, T_world_from_cam, (image_size[1], image_size[0]))
             in_view |= ~has_points
-        stream = observation.camera_id
-        # Image coordinates are local to one calibrated camera. Only the
-        # world geometry is shared across cameras; never compare foreign
-        # pixel tracks, even when their bounding rectangles happen to agree.
-        local = [(self._camera_tracks.get((obj.instance_id, stream)) if stream
-                  else (obj.track, obj.latest_stamp)) for obj in live_objects]
-        if stream:
-            local = [entry if entry is not None and observation.stamp - entry[1] <= 3.0
-                     else None for entry in local]
-            for i, obj in enumerate(live_objects):
-                if (obj.instance_id, stream) not in self._camera_tracks and not len(obj.points_world):
-                    in_view[i] = False
+        # Only world geometry is shared. Image-only tracks from another
+        # calibrated camera cannot be observed by this stream.
+        in_view[foreign] = False
         visible_indices = [i for i, flag in enumerate(in_view) if flag]
         local_indices = [i for i in visible_indices if local[i] is not None]
 
@@ -1163,7 +1151,7 @@ class SemanticMappingPipeline:
                 if not d.observed:
                     continue  # only the low-confidence 2D association stage may use a held mask
                 entry = self._source_tracks.get((stream, d.track_id))
-                if entry is None or observation.stamp - entry[1] > 3.0:
+                if entry is None or observation.stamp - entry[1] > object_registry.TRACK_MAX_AGE:
                     continue
                 i = by_id.get(entry[0])
                 if i is None or i not in local_indices or i in used:
@@ -1306,12 +1294,7 @@ class SemanticMappingPipeline:
             self.object_map.update_unmatched(
                 live_objects[track_idx], K, T_world_from_cam, evidence_depth, in_view=bool(in_view[track_idx]),
                 detections_evaluated=observation.detections_evaluated)
-        for track_idx in np.nonzero(~in_view)[0]:
-            obj = live_objects[track_idx]
-            if stream and not len(obj.points_world) and (obj.instance_id, stream) not in self._camera_tracks:
-                # Another optical stream cannot observe (or retire) an
-                # unlocalized image-only track.
-                continue
+        for track_idx in np.nonzero(~in_view & ~foreign)[0]:
             self.object_map.update_unmatched(
                 live_objects[track_idx], K, T_world_from_cam, evidence_depth, in_view=False,
                 detections_evaluated=observation.detections_evaluated)
@@ -1364,12 +1347,7 @@ class SemanticMappingPipeline:
                 alternating_min_frames=cfg.merge_alternating_min_frames)
         )
 
-        def surviving_id(i, remaps):
-            while i in remaps and remaps[i] != i:
-                i = remaps[i]
-            return i
-
-        detection_instance_ids = [surviving_id(i, merged) for i in detection_instance_ids]
+        detection_instance_ids = object_registry.surviving_ids(detection_instance_ids, merged)
         for kept in set(merged.values()):
             if kept in self.object_map.objects:
                 self.object_map.confirm_tentative(self.object_map.objects[kept], cfg.min_hits_to_confirm)
@@ -1390,7 +1368,7 @@ class SemanticMappingPipeline:
                     (dropped, kept)
                     for kept, dropped in self.object_map.reconcile_retired(newly_retired, cfg.reid_min_similarity)
                 )
-                detection_instance_ids = [surviving_id(i, reconciled) for i in detection_instance_ids]
+                detection_instance_ids = object_registry.surviving_ids(detection_instance_ids, reconciled)
                 for kept in set(reconciled.values()):
                     obj = self.object_map.objects[kept]
                     self.object_map.confirm_tentative(obj, cfg.min_hits_to_confirm)
@@ -1398,33 +1376,9 @@ class SemanticMappingPipeline:
 
         self.object_map.compact_disappeared(cfg.disappeared_prune_grace_frames, cfg.max_retired_instances)
         if stream:
-            # Native merges/re-identification can change the surviving ID.
-            # Move transient tracklets to that ID and keep their newest state.
-            remaps = {**merged, **reconciled}
-            tracks = {}
-            for (instance_id, camera), entry in self._camera_tracks.items():
-                instance_id = surviving_id(instance_id, remaps)
-                obj = self.object_map.objects.get(instance_id)
-                key = (instance_id, camera)
-                if obj is not None and obj.status != ObjectStatus.DISAPPEARED:
-                    if key not in tracks or tracks[key][1] < entry[1]:
-                        tracks[key] = entry
-            for instance_id in detection_instance_ids:
-                obj = self.object_map.objects.get(instance_id)
-                if obj is not None and obj.status != ObjectStatus.DISAPPEARED:
-                    tracks[(instance_id, stream)] = (obj.track, observation.stamp)
-            self._camera_tracks = tracks
-            sources = {}
-            for key, (instance_id, seen) in self._source_tracks.items():
-                if observation.stamp - seen > 3.0:
-                    continue
-                instance_id = surviving_id(instance_id, remaps)
-                if (instance_id, key[0]) in tracks:
-                    sources[key] = (instance_id, seen)
-            for detection, instance_id in zip(detections, detection_instance_ids):
-                if detection.track_id is not None and (instance_id, stream) in tracks:
-                    sources[(stream, detection.track_id)] = (instance_id, observation.stamp)
-            self._source_tracks = sources
+            self._camera_tracks, self._source_tracks = object_registry.reconcile_tracks(
+                self.object_map.objects, self._camera_tracks, self._source_tracks, merged, reconciled,
+                detection_instance_ids, detections, stream, observation.stamp)
         t_update = time.perf_counter()
 
         graph = self.build_graph()

@@ -211,5 +211,8 @@ object_record_kernels = object_kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT
 tracking_kernels = (object_kernels if os.environ.get("SUPERMAP_NATIVE_TRACKING", "1") != "0"
                     and hasattr(object_kernels, "update_track") else None)
 
+registry_kernels = (object_record_kernels if os.environ.get("SUPERMAP_NATIVE_REGISTRY", "1") != "0"
+                    and hasattr(object_record_kernels, "camera_view") else None)
+
 # O1/O2: optional, independent object normal/OBB numerical backend.
 object_obb_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_OBJECT_OBB", "1") != "0" else None
