@@ -88,14 +88,17 @@ template <class Neighbour>
 SM_SURFACE_HD inline void normal_from(const double* p, std::size_t count, Neighbour neighbour, double* normal, bool* reliable,
                                         double* eigenvalues=nullptr) {
   const double denominator = static_cast<double>((count>1?count:1));
+  // Form the covariance in local coordinates. Summing world coordinates
+  // rounds away the sub-voxel mean when the map origin is far away.
+  const double* origin = count ? p + 3 * neighbour(0) : nullptr;
   double mean[3] = {0.0, 0.0, 0.0};
   for (std::size_t j = 0; j < count; ++j)
-    for (int d = 0; d < 3; ++d) mean[d] += p[3 * neighbour(j) + d];
+    for (int d = 0; d < 3; ++d) mean[d] += p[3 * neighbour(j) + d] - origin[d];
   for (int d = 0; d < 3; ++d) mean[d] /= denominator;
   double cov[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
   for (std::size_t j = 0; j < count; ++j) {
     double c[3];
-    for (int d = 0; d < 3; ++d) c[d] = p[3 * neighbour(j) + d] - mean[d];
+    for (int d = 0; d < 3; ++d) c[d] = (p[3 * neighbour(j) + d] - origin[d]) - mean[d];
     for (int a = 0; a < 3; ++a)
       for (int b = 0; b < 3; ++b) cov[a][b] += c[a] * c[b];
   }

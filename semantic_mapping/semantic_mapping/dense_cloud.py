@@ -295,6 +295,7 @@ def _surface_normals(points, tree, index, config):
         good = np.isfinite(distances)
         count = good.sum(axis=1)
         neighbors = points[np.minimum(indices, n-1)]
+        neighbors -= neighbors[:, :1].copy()
         mean = (neighbors*good[..., None]).sum(axis=1)/np.maximum(count, 1)[:, None]
         centered = (neighbors-mean[:, None])*good[..., None]
         covariance = np.einsum("nki,nkj->nij", centered, centered)/np.maximum(count, 1)[:, None, None]

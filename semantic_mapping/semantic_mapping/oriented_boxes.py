@@ -121,7 +121,7 @@ def object_normals(points, policy=ObbPolicy()):
         if not len(indices):
             normals[i, 0] = 1.
             continue
-        neighborhood = points[indices]
+        neighborhood = points[indices] - points[indices[0]]
         centered = neighborhood - neighborhood.mean(axis=0)
         eigen, basis = np.linalg.eigh(centered.T @ centered / len(indices))
         normals[i] = basis[:, 0]
@@ -210,16 +210,18 @@ def fit_gravity_box(points, normals, reliable, planarity, weight, voxel_size, tr
     def distance(dx, dy):
         return np.arctan2(np.abs(x*dy-y*dx), x*dx+y*dy)
 
+    # Keep exact boundary samples through the fourth-angle round trip.
+    limit = 4.*angle_limit + 64.*np.finfo(float).eps
     sx, sy = gx, gy
-    if (gx == 0. and gy == 0.) or np.any(distance(gx, gy) > 4.*angle_limit):
-        bx, by = _modal_direction(x, y, w, gx, gy, 4.*angle_limit)
-        inside = distance(bx, by) <= 4.*angle_limit
+    if (gx == 0. and gy == 0.) or np.any(distance(gx, gy) > limit):
+        bx, by = _modal_direction(x, y, w, gx, gy, limit)
+        inside = distance(bx, by) <= limit
         sx,sy = float(w[inside]@x[inside]),float(w[inside]@y[inside])
     norm = math.hypot(sx,sy)
     if not norm:
         return _invalid(BoxStatus.AMBIGUOUS_DIRECTIONS, n, **stats)
     residual = distance(sx/norm, sy/norm)/4.
-    inside = residual <= angle_limit
+    inside = residual <= limit/4.
     mass = float(w[inside].sum())
     stats["inlier_fraction"] = min(1., mass/total)
     stats["angular_rms"] = float(np.sqrt(np.sum(w[inside]*residual[inside]**2)/mass)) if mass else 0.

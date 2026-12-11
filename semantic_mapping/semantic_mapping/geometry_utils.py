@@ -506,6 +506,9 @@ def fit_ground_plane(
     ``return_fitted``, ``(plane, fitted)`` where ``fitted`` is False for the
     level fallback (and None plane).
     """
+    if (not np.isfinite([tolerance_m, max_slope, cell_m]).all() or tolerance_m < 0.
+            or max_slope < 0. or cell_m <= 0. or iterations < 0):
+        raise ValueError("invalid ground plane inputs")
     points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     if native.kernels is not None:
         # Same steps in one call (it runs once per detection); the plane agrees to rounding.
@@ -515,29 +518,36 @@ def fit_ground_plane(
     points = points[np.all(np.isfinite(points), axis=1)]
     if points.shape[0] == 0:
         return (None, False) if return_fitted else None
-    # One int64 key per XY cell, ordered like the (x, y) cells themselves: a
-    # row-wise np.unique here cost more than the rest of a detection's lifting.
-    cells = np.floor(points[:, :2] / cell_m).astype(np.int64)
-    cells -= cells.min(axis=0)
-    cell = cells[:, 0] * (int(cells[:, 1].max()) + 1) + cells[:, 1]
-    order = np.lexsort((points[:, 2], cell))
+    # Distinct XY cells must remain distinct even on a very sparse grid.
+    cells = np.floor(points[:, :2] / cell_m)
+    order = np.lexsort((points[:, 2], cells[:, 1], cells[:, 0]))
     first = np.ones(order.size, dtype=bool)
-    first[1:] = cell[order][1:] != cell[order][:-1]
+    first[1:] = np.any(cells[order[1:]] != cells[order[:-1]], axis=1)
     seeds = points[order[first]]
     anchor = seeds[np.argsort(seeds[:, 2], kind="stable")[int(0.1 * (len(seeds) - 1))]]
     level = np.array([0.0, 0.0, anchor[2]])
-    reach = tolerance_m + max_slope * np.linalg.norm(seeds[:, :2] - anchor[:2], axis=1)
-    inliers = np.abs(seeds[:, 2] - anchor[2]) <= reach
+    if not iterations:
+        return (level, False) if return_fitted else level
+    local = seeds - anchor
+    reach = tolerance_m + max_slope * np.hypot(local[:, 0], local[:, 1])
+    inliers = np.abs(local[:, 2]) <= reach
     plane = level
     for _ in range(iterations):
-        xy = seeds[inliers, :2]
-        if xy.shape[0] < 3 or np.linalg.eigvalsh(np.cov(xy.T)).min() < (cell_m / 2) ** 2:
+        chosen = local[inliers]
+        if len(chosen) < 3:
             return (level, False) if return_fitted else level
-        A = np.column_stack((xy, np.ones(xy.shape[0])))
-        plane = np.linalg.lstsq(A, seeds[inliers, 2], rcond=None)[0]
-        if np.hypot(plane[0], plane[1]) > max_slope:
+        mean = chosen.mean(axis=0)
+        centered = chosen - mean
+        slope, _, rank, singular = np.linalg.lstsq(centered[:, :2], centered[:, 2], rcond=None)
+        # The smaller singular value divided by sqrt(n-1) is the sample
+        # standard deviation along the narrow axis, without cancellation.
+        if (rank < 2 or singular[-1] < cell_m/2 * np.sqrt(len(chosen)-1)
+                or not np.hypot(*slope) <= max_slope):
             return (level, False) if return_fitted else level
-        inliers = np.abs(seeds[:, 2] - seeds[:, :2] @ plane[:2] - plane[2]) <= tolerance_m
+        center = anchor + mean
+        plane = np.array([*slope, center[2] - slope @ center[:2]])
+        residual = local - mean
+        inliers = np.abs(residual[:, 2] - residual[:, :2] @ slope) <= tolerance_m
     return (plane, True) if return_fitted else plane
 
 

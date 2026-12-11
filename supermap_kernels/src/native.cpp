@@ -15,6 +15,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include "supermap_kernels/mask_runs.hpp"
+#include "supermap_kernels/ground_plane.hpp"
 #include "supermap_kernels/camera_annotation.hpp"
 #include "supermap_kernels/voxel_index.hpp"
 #include "supermap_kernels/persistent_graph.hpp"
@@ -563,135 +564,19 @@ py::array_t<bool> within(Points points, Points seeds, double radius, int workers
   return result;
 }
 
-// semantic_mapping.geometry_utils.fit_ground_plane: every step but the least
-// squares is reproduced operation for operation; the least-squares plane (NumPy:
-// LAPACK lstsq) and the collinearity test (NumPy: eigvalsh of np.cov) agree to
-// rounding. Returns (plane or None, fitted), or None for coordinates too large
-// for integer cells (the caller then uses NumPy).
-py::object fit_ground_plane(Points points_in, double tolerance_m, double max_slope, double cell_m, int iterations) {
-  const Index n_in = rows_of(points_in, "points");
-  const double* raw = points_in.data();
-  // Ground fitting runs for each object in each camera. Keep the math
-  // outside the interpreter lock just like the other native kernels.
-  struct Fit { int state; std::array<double, 3> plane; };
-  const auto fit = [&]() -> Fit {
+py::object fit_ground_plane(Points points, double tolerance, double max_slope, double cell, int iterations) {
+  const auto n = rows_of(points, "points");
+  supermap_kernels::GroundFit fit;
+  {
     py::gil_scoped_release release;
-    std::vector<std::array<double, 3>> points;
-    points.reserve(static_cast<std::size_t>(n_in));
-    for (Index i = 0; i < n_in; ++i) {
-      const double* p = raw + 3 * i;
-      if (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2])) points.push_back({p[0], p[1], p[2]});
-    }
-    const std::size_t n = points.size();
-    if (n == 0) return {1, {}};
-    std::vector<std::int64_t> cx(n), cy(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      const double fx = std::floor(points[i][0] / cell_m), fy = std::floor(points[i][1] / cell_m);
-      if (!(std::fabs(fx) < 1e18) || !(std::fabs(fy) < 1e18)) return {0, {}};
-      cx[i] = static_cast<std::int64_t>(fx);
-      cy[i] = static_cast<std::int64_t>(fy);
-    }
-    const std::int64_t min_x = *std::min_element(cx.begin(), cx.end()), min_y = *std::min_element(cy.begin(), cy.end());
-    std::int64_t max_y = 0;
-    for (std::size_t i = 0; i < n; ++i) max_y = std::max(max_y, cy[i] - min_y);
-    // The same integer cell key NumPy computes (wrapping like int64 arrays do).
-    std::vector<std::int64_t> cell(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      cell[i] = static_cast<std::int64_t>(static_cast<std::uint64_t>(cx[i] - min_x) * static_cast<std::uint64_t>(max_y + 1) +
-                                          static_cast<std::uint64_t>(cy[i] - min_y));
-    }
-    // The first row of np.lexsort((z, cell)) per cell: its lowest return, the
-    // earliest point on ties. Seeds are in ascending cell order, as NumPy's are.
-    const auto lower = [&](std::size_t a, std::size_t b) {
-      return points[a][2] < points[b][2] || (points[a][2] == points[b][2] && a < b);
-    };
-    std::vector<std::pair<std::int64_t, std::size_t>> lowest;
-    std::int64_t max_x = 0;
-    for (std::size_t i = 0; i < n; ++i) max_x = std::max(max_x, cx[i] - min_x);
-    const double cells_spanned = (static_cast<double>(max_x) + 1) * (static_cast<double>(max_y) + 1);
-    if (cells_spanned <= std::max<double>(4.0 * static_cast<double>(n), 4096.0)) {
-      // Compact footprint (the usual case): one slot per cell, no sort of all points.
-      std::vector<std::int64_t> best(static_cast<std::size_t>(cells_spanned), -1);
-      for (std::size_t i = 0; i < n; ++i) {
-        std::int64_t& slot = best[static_cast<std::size_t>(cell[i])];
-        if (slot < 0 || lower(i, static_cast<std::size_t>(slot))) slot = static_cast<std::int64_t>(i);
-      }
-      for (std::size_t c = 0; c < best.size(); ++c) {
-        if (best[c] >= 0) lowest.emplace_back(static_cast<std::int64_t>(c), static_cast<std::size_t>(best[c]));
-      }
-    } else {
-      std::unordered_map<std::int64_t, std::size_t> best;
-      for (std::size_t i = 0; i < n; ++i) {
-        auto it = best.emplace(cell[i], i).first;
-        if (lower(i, it->second)) it->second = i;
-      }
-      lowest.assign(best.begin(), best.end());
-      std::sort(lowest.begin(), lowest.end());
-    }
-    std::vector<std::array<double, 3>> seeds;
-    seeds.reserve(lowest.size());
-    for (const auto& entry : lowest) seeds.push_back(points[entry.second]);
-    const std::size_t s = seeds.size();
-    std::vector<std::size_t> by_height(s);
-    for (std::size_t i = 0; i < s; ++i) by_height[i] = i;
-    std::stable_sort(by_height.begin(), by_height.end(), [&](std::size_t a, std::size_t b) { return seeds[a][2] < seeds[b][2]; });
-    const std::array<double, 3> anchor = seeds[by_height[static_cast<std::size_t>(0.1 * static_cast<double>(s - 1))]];
-    const std::array<double, 3> level{0.0, 0.0, anchor[2]};
-    std::vector<char> inliers(s);
-    for (std::size_t i = 0; i < s; ++i) {
-      const double dx = seeds[i][0] - anchor[0], dy = seeds[i][1] - anchor[1];
-      const double reach = tolerance_m + max_slope * std::sqrt(dx * dx + dy * dy);
-      inliers[i] = std::fabs(seeds[i][2] - anchor[2]) <= reach;
-    }
-    const double min_spread = (cell_m / 2) * (cell_m / 2);
-    double plane[3] = {0.0, 0.0, anchor[2]};
-    for (int iteration = 0; iteration < iterations; ++iteration) {
-      std::size_t m = 0;
-      double mx = 0, my = 0, mz = 0;
-      for (std::size_t i = 0; i < s; ++i) {
-        if (!inliers[i]) continue;
-        ++m;
-        mx += seeds[i][0];
-        my += seeds[i][1];
-        mz += seeds[i][2];
-      }
-      if (m < 3) return {2, level};
-      mx /= static_cast<double>(m);
-      my /= static_cast<double>(m);
-      mz /= static_cast<double>(m);
-      double sxx = 0, sxy = 0, syy = 0, sxz = 0, syz = 0;
-      for (std::size_t i = 0; i < s; ++i) {
-        if (!inliers[i]) continue;
-        const double dx = seeds[i][0] - mx, dy = seeds[i][1] - my, dz = seeds[i][2] - mz;
-        sxx += dx * dx;
-        sxy += dx * dy;
-        syy += dy * dy;
-        sxz += dx * dz;
-        syz += dy * dz;
-      }
-      // Smaller eigenvalue of the sample covariance (np.cov, N - 1): too thin a spread is no plane.
-      const double scale = 1.0 / static_cast<double>(m - 1);
-      const double cxx = sxx * scale, cyy = syy * scale, cxy = sxy * scale;
-      const double half_gap = (cxx - cyy) / 2;
-      const double smallest = (cxx + cyy) / 2 - std::sqrt(half_gap * half_gap + cxy * cxy);
-      if (smallest < min_spread) return {2, level};
-      const double det = sxx * syy - sxy * sxy;
-      plane[0] = (syy * sxz - sxy * syz) / det;
-      plane[1] = (sxx * syz - sxy * sxz) / det;
-      plane[2] = mz - plane[0] * mx - plane[1] * my;
-      if (std::hypot(plane[0], plane[1]) > max_slope) return {2, level};
-      for (std::size_t i = 0; i < s; ++i) {
-        const double fitted = seeds[i][0] * plane[0] + seeds[i][1] * plane[1];
-        inliers[i] = std::fabs(seeds[i][2] - fitted - plane[2]) <= tolerance_m;
-      }
-    }
-    return {3, {plane[0], plane[1], plane[2]}};
-  }();
-  if (fit.state == 0) return py::none();
-  if (fit.state == 1) return py::make_tuple(py::none(), false);
+    fit = supermap_kernels::fit_ground_plane(points.data(), n, tolerance, max_slope, cell, iterations);
+  }
+  using supermap_kernels::GroundStatus;
+  if (fit.status == GroundStatus::OutOfRange) return py::none();
+  if (fit.status == GroundStatus::Empty) return py::make_tuple(py::none(), false);
   py::array_t<double> result(3);
   std::copy(fit.plane.begin(), fit.plane.end(), result.mutable_data());
-  return py::make_tuple(result, fit.state == 3);
+  return py::make_tuple(result, fit.status == GroundStatus::Fitted);
 }
 
 // np.minimum semantics: NaN in either operand gives NaN.

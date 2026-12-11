@@ -159,7 +159,9 @@ ObjectObb fit_gravity_object_box(const double* points,const double* normals,
   }
   if(!(total>0.&&std::isfinite(total)))return out;
   out.consensus=std::min(1.,std::hypot(gx,gy)/total);
-  const double limit=4.*o.angular_tolerance;
+  // atan2, angle folding and refinement can each round an observation
+  // on the inclusive boundary. Allow roundoff in fourth-angle radians.
+  const double limit=4.*o.angular_tolerance + 64.*std::numeric_limits<double>::epsilon();
   // A coherent face needs no sort. Otherwise refine the densest arc
   // using just its weighted inliers, preserving input reduction order.
   double sx=gx,sy=gy;

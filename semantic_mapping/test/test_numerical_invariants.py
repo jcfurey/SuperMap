@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from semantic_mapping import geometry_utils as gu, native
-from semantic_mapping.oriented_boxes import ObbPolicy, fit_gravity_box
+from semantic_mapping.oriented_boxes import ObbPolicy, fit_gravity_box, object_normals
 from semantic_mapping.scene_graph import _footprint_iou
 
 
@@ -60,6 +60,20 @@ def test_zero_footprint_only_occludes_at_the_same_pixel(backend):
     np.testing.assert_array_equal(visible, [True, False, True, True])
 
 
+@pytest.mark.parametrize("tolerance", [18., .2, 1.e-6])
+def test_inclusive_angular_gate_is_rotation_invariant(backend, tolerance):
+    # Normals on both boundaries. The resultant magnitude is cos(4*tol).
+    policy = ObbPolicy(angular_tolerance_deg=tolerance, min_consensus=.05)
+    p = np.column_stack((np.arange(10), np.zeros((10, 2))))
+    for yaw in np.arange(-180., 180., 7.):
+        angles = np.deg2rad(yaw) + np.deg2rad([-tolerance, tolerance]*5)
+        normals = np.column_stack((np.cos(angles), np.sin(angles), np.zeros(10)))
+        fit = fit_gravity_box(p, normals, np.ones(10, bool), np.ones(10), np.ones(10),
+                              .1, 0., policy)
+        assert fit.valid and fit.inlier_fraction == 1.
+        assert fit.angular_rms == pytest.approx(math.radians(tolerance), abs=1.e-14)
+
+
 def test_nonfinite_projection_carries_no_evidence():
     if not hasattr(native.kernels, "classify_object_projection"):
         pytest.skip("native object classification unavailable")
@@ -68,3 +82,50 @@ def test_nonfinite_projection_carries_no_evidence():
     np.testing.assert_array_equal(states, [3, 3, 3])
     assert np.isnan(residual).all()
     assert np.all(pixels == -1)
+
+
+@pytest.mark.parametrize("span, width, cell", [
+    (3.e6, .006, .001),           # aspect ratio 500,000,000 to one
+    (2.**32, 2.**32 - 1., 1.),  # a linear XY cell index would wrap at 2**64
+    (8., 4., .5),
+])
+def test_two_dimensional_support_survives_extreme_aspect_or_span(backend, span, width, cell):
+    points = np.array([[x, y, .0625*x + .125*y + 1.] for x in (0., span) for y in (0., width)])
+    plane, fitted = gu.fit_ground_plane(points, cell_m=cell, return_fitted=True)
+    assert fitted
+    np.testing.assert_allclose(plane, [.0625, .125, 1.], rtol=0., atol=1e-6)
+    _, fitted = gu.fit_ground_plane(points[:2], cell_m=cell, return_fitted=True)
+    assert not fitted
+
+
+def test_ground_fit_does_not_claim_a_fit_without_iterations(backend):
+    p = np.eye(3)
+    _, fitted = gu.fit_ground_plane(p, iterations=0, return_fitted=True)
+    assert not fitted
+    with pytest.raises(ValueError):
+        gu.fit_ground_plane(p, cell_m=0.)
+
+
+def _distant_plane():
+    # All input coordinates are exactly representable even after translation.
+    return np.array([(x, y, x/4-y/2) for x in range(-2, 4) for y in range(-1, 4)])/1024. + 2.**40
+
+
+def _assert_tilt(normals, reliable):
+    assert reliable.all()
+    np.testing.assert_allclose(np.cross(normals, [-.25, .5, 1.]), 0., rtol=0., atol=1e-13)
+
+
+def test_normals_are_invariant_to_world_translation(backend):
+    p = _distant_plane()
+    _assert_tilt(*object_normals(p, ObbPolicy(normal_radius=.02))[:2])
+    if backend is not None:
+        _assert_tilt(*backend.surface_normals(p, np.arange(len(p)), .02, 32, 1))
+
+
+def test_cuda_normals_on_distant_plane():
+    k = native.kernels
+    if not hasattr(k, "CudaSurfaceWorkspace") or not k.cuda_projection_available():
+        pytest.skip("CUDA surface unavailable")
+    result = k.CudaSurfaceWorkspace().graph(_distant_plane(), .02, .02, 32, .95, .001)
+    _assert_tilt(*result[:2])
