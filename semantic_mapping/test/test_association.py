@@ -1,6 +1,7 @@
 import numpy as np
+import pytest
 
-from semantic_mapping import association
+from semantic_mapping import association, native
 from semantic_mapping.tracking import init_track
 
 
@@ -113,3 +114,47 @@ def test_associate_cost_matrix_matches_the_pairwise_loop(monkeypatch):
                                   list(range(m)) if cols is None else cols, threshold,
                                   beliefs if label_aware else None, labels if label_aware else None, 0.2, 0.1)
             assert np.array_equal(captured[0], expected)
+
+
+def test_native_cost_includes_motion_before_assignment_and_preserves_ties(monkeypatch):
+    kernels = native.tracking_kernels
+    if not hasattr(kernels, "image_association_cost"):
+        pytest.skip("native image association unavailable")
+    rng = np.random.default_rng(415)
+    solve = association._solve
+    costs = []
+
+    def capture(matrix, *rest):
+        costs.append(matrix)
+        return solve(matrix, *rest)
+
+    monkeypatch.setattr(association, "_solve", capture)
+    for trial in range(80):
+        boxes = list(rng.normal(size=(14, 4)) * 7. + [0., 0., 40., 60.])
+        boxes[0] = boxes[1].copy()
+        tracks = [init_track(b) for b in boxes[:6]]
+        for track in tracks[2:]:
+            factor = rng.normal(size=(6, 6)) * 4
+            track.covariance = factor @ factor.T
+        kwargs = dict(candidate_tracks=[4, 1, 2, 0], candidate_detections=[1, 0, 11, 8, 12, 9, 3],
+                      track_label_beliefs=[{"a": .2, "b": .8}] * 6,
+                      detection_labels=["a", "a", "c", "b", "b", "a", "b"] * 2,
+                      label_min_mass=[0., .2][trial % 2], iou_threshold=.1)
+        expected_args = (tracks, boxes[:6], boxes)
+        actual = association.associate(*expected_args, **kwargs)
+        with monkeypatch.context() as reference:
+            reference.setattr(native, "tracking_kernels", None)
+            expected = association.associate(*expected_args, **kwargs)
+        np.testing.assert_array_equal(costs[-2], costs[-1])
+        assert actual == expected
+
+
+def test_native_cost_defers_float32_and_rejects_misaligned_tracks():
+    kernels = native.tracking_kernels
+    if not hasattr(kernels, "image_association_cost"):
+        pytest.skip("native image association unavailable")
+    box = np.array([0., 0., 8., 8.])
+    options = (.3, .1, .1, 25., 9.4877, 1.e6)
+    assert kernels.image_association_cost([box], [box.astype(np.float32)], None, None, None, *options) is None
+    with pytest.raises(ValueError):
+        kernels.image_association_cost([box], [box], [], None, None, *options)

@@ -164,6 +164,11 @@ except ImportError:
     pass
 
 try:
+    from supermap_kernels._native import image_association_cost  # noqa: F401
+except ImportError:
+    pass
+
+try:
     from supermap_kernels._native import scene_relations  # noqa: F401
 except ImportError:
     pass

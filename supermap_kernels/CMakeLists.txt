@@ -22,7 +22,7 @@ add_library(supermap_kernel_core STATIC
   src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp
   src/object_geometry.cpp src/object_depth.cpp src/object_records.cpp src/object_obb.cpp
   src/pose_graph.cpp src/ground_plane.cpp src/point_transform.cpp src/tracking.cpp
-  src/scene_graph.cpp src/object_lifecycle.cpp)
+  src/scene_graph.cpp src/object_lifecycle.cpp src/image_association.cpp)
 set_target_properties(supermap_kernel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(supermap_kernel_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

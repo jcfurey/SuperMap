@@ -1,4 +1,5 @@
 #include "supermap_kernels/tracking.hpp"
+#include "supermap_kernels/image_association.hpp"
 
 #include <cmath>
 
@@ -16,6 +17,11 @@ int main() {
   if (!accepted[0] || !accepted[1]) return 2;
   track_gates(prior, boxes, 2, 25, std::nextafter(5.,0.), accepted);
   if (!accepted[0] || accepted[1]) return 3;
+  const LabelBelief belief{{"chair",0.25},{"stool",0.75}};
+  const std::string labels[] = {"chair","stool"};
+  const auto cost = image_association_cost(boxes,1,boxes,2,&prior,&belief,labels,
+                                           {0.,.25,.5,25.,4.,1.e6});
+  if (cost!=std::vector<double>{.375,1.e6}) return 6;
   // One shared unknown measured four times. The joint innovation matrix
   // would be singular in double precision if we added 25 to 1e18 first.
   prior.covariance.fill(1.e18);

@@ -42,7 +42,9 @@ from semantic_mapping.appearance import cosine_similarity
 from semantic_mapping.geometry_utils import (
     bbox3d_gap, centroid, iou_3d, iou_3d_matrix, iou_xyxy, iou_xyxy_matrix, overlap_3d,
 )
-from semantic_mapping.tracking import TrackKalmanState, mahalanobis_gate, mahalanobis_gates
+from semantic_mapping.tracking import (
+    GATE_THRESHOLD, MEASUREMENT_VARIANCE, TrackKalmanState, mahalanobis_gate, mahalanobis_gates,
+)
 from semantic_mapping.types import ObjectInstance
 
 INVALID_COST = 1e6
@@ -115,6 +117,16 @@ def associate(
     rows = list(range(len(tracks))) if candidate_tracks is None else list(candidate_tracks)
     cols = list(range(len(detection_bboxes))) if candidate_detections is None else list(candidate_detections)
     label_aware = track_label_beliefs is not None and detection_labels is not None
+
+    if rows and cols and hasattr(native.tracking_kernels, "image_association_cost"):
+        cost = native.tracking_kernels.image_association_cost(
+            [predicted_bboxes[i] for i in rows], [detection_bboxes[j] for j in cols],
+            [tracks[i] for i in rows] if use_mahalanobis_gate else None,
+            [track_label_beliefs[i] for i in rows] if label_aware else None,
+            [detection_labels[j] for j in cols] if label_aware else None,
+            iou_threshold, label_min_mass, label_cost_weight, MEASUREMENT_VARIANCE, GATE_THRESHOLD, INVALID_COST)
+        if cost is not None:  # Unusual box types use their original scalar arithmetic.
+            return _solve(cost, rows, cols, lambda i, j: True)
 
     cost = np.full((len(rows), len(cols)), INVALID_COST, dtype=np.float64)
     if rows and cols:

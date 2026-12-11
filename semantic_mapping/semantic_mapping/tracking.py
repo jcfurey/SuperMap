@@ -18,7 +18,8 @@ from semantic_mapping.types import TrackKalmanState
 STATE_DIM = 6
 MEAS_DIM = 4
 _PROCESS_RATES = (640.0, 250.0, 200.0)
-_MEAS_VARIANCE = 25.0
+MEASUREMENT_VARIANCE = 25.0
+GATE_THRESHOLD = 9.4877
 _SQRT_EPS = np.sqrt(np.finfo(np.float64).eps)
 _UPPER = np.triu_indices(STATE_DIM, 1)
 _LOWER = (_UPPER[1], _UPPER[0])
@@ -59,7 +60,7 @@ def process_noise(dt: float, position_noise: float = _PROCESS_RATES[0], size_noi
     return np.diag(q)
 
 
-def measurement_noise(position_noise: float = _MEAS_VARIANCE, size_noise: float = _MEAS_VARIANCE) -> np.ndarray:
+def measurement_noise(position_noise: float = MEASUREMENT_VARIANCE, size_noise: float = MEASUREMENT_VARIANCE) -> np.ndarray:
     return np.diag([position_noise, position_noise, size_noise, size_noise]).astype(np.float64)
 
 
@@ -156,24 +157,24 @@ def _condition(p, k):
     Conditioning sequentially avoids forming a joint innovation matrix in
     which measurement noise can disappear at large prior variances.
     """
-    s = p[k, k] + _MEAS_VARIANCE
+    s = p[k, k] + MEASUREMENT_VARIANCE
     if not np.isfinite(s) or s <= 0:
         raise ValueError("invalid track innovation variance")
     gain = p[:, k] / s
-    if p[k, k] * _SQRT_EPS > _MEAS_VARIANCE:
+    if p[k, k] * _SQRT_EPS > MEASUREMENT_VARIANCE:
         # A gain rounded to one can destroy the residual variance of
         # correlated coordinates. Use exact arithmetic for this rare case.
         from fractions import Fraction
         col = [Fraction(float(value)) for value in p[:, k]]
-        scale = col[k] + Fraction(_MEAS_VARIANCE)
+        scale = col[k] + Fraction(MEASUREMENT_VARIANCE)
         posterior = np.empty_like(p)
         for i in range(len(col)):
             for j in range(i, len(col)):
                 posterior[i, j] = float(Fraction(float(p[i, j])) - col[i] * col[j] / scale)
     else:
         left = p - np.outer(gain, p[k])
-        posterior = left - np.outer(left[:, k], gain) + np.outer(gain * _MEAS_VARIANCE, gain)
-    posterior[:, k] = posterior[k, :] = _MEAS_VARIANCE * gain
+        posterior = left - np.outer(left[:, k], gain) + np.outer(gain * MEASUREMENT_VARIANCE, gain)
+    posterior[:, k] = posterior[k, :] = MEASUREMENT_VARIANCE * gain
     upper = _UPPER if len(p) == STATE_DIM else np.triu_indices(len(p), 1)
     posterior[upper[1], upper[0]] = posterior[upper]
     return posterior, gain, s
@@ -183,7 +184,7 @@ def update(track: TrackKalmanState, measurement_bbox: np.ndarray) -> TrackKalman
     """Kalman measurement update given an associated detection box."""
     if native.tracking_kernels is not None:
         return TrackKalmanState(*native.tracking_kernels.update_track(
-            track.state, track.covariance, measurement_bbox, _MEAS_VARIANCE))
+            track.state, track.covariance, measurement_bbox, MEASUREMENT_VARIANCE))
     z = bbox_to_measurement(np.asarray(measurement_bbox, dtype=np.float64))
     new_state = np.array(track.state, dtype=np.float64, copy=True)
     new_covariance = np.asarray(track.covariance, dtype=np.float64)
@@ -191,8 +192,8 @@ def update(track: TrackKalmanState, measurement_bbox: np.ndarray) -> TrackKalman
         new_covariance, gain, s = _condition(new_covariance, k)
         residual = z[k] - new_state[k]
         new_state += gain * residual
-        if s * _SQRT_EPS > _MEAS_VARIANCE:
-            new_state[k] = z[k] - (_MEAS_VARIANCE / s) * residual
+        if s * _SQRT_EPS > MEASUREMENT_VARIANCE:
+            new_state[k] = z[k] - (MEASUREMENT_VARIANCE / s) * residual
 
     return TrackKalmanState(state=new_state, covariance=new_covariance)
 
@@ -205,19 +206,19 @@ def current_velocity(track: TrackKalmanState) -> np.ndarray:
     return track.state[4:6]
 
 
-def mahalanobis_gate(track: TrackKalmanState, measurement_bbox: np.ndarray, gate_threshold: float = 9.4877) -> bool:
+def mahalanobis_gate(track: TrackKalmanState, measurement_bbox: np.ndarray, gate_threshold: float = GATE_THRESHOLD) -> bool:
     """Chi-square gate (4 DoF, ~95%) on the innovation to reject implausible matches."""
     return bool(mahalanobis_gates(track, [measurement_bbox], gate_threshold)[0])
 
 
-def mahalanobis_gates(track: TrackKalmanState, measurement_bboxes, gate_threshold: float = 9.4877) -> np.ndarray:
+def mahalanobis_gates(track: TrackKalmanState, measurement_bboxes, gate_threshold: float = GATE_THRESHOLD) -> np.ndarray:
     """Gate many detections against one track, solving its covariance only once."""
     boxes = np.asarray(measurement_bboxes, dtype=np.float64).reshape(-1, 4)
     if not len(boxes):
         return np.zeros(0, dtype=bool)
     if native.tracking_kernels is not None:
         return native.tracking_kernels.track_gates(
-            track.state, track.covariance, boxes, _MEAS_VARIANCE, gate_threshold)
+            track.state, track.covariance, boxes, MEASUREMENT_VARIANCE, gate_threshold)
     z = np.column_stack(((boxes[:, 0] + boxes[:, 2]) / 2.0, (boxes[:, 1] + boxes[:, 3]) / 2.0,
                          boxes[:, 2] - boxes[:, 0], boxes[:, 3] - boxes[:, 1]))
     innovation = z - track.state[:MEAS_DIM]
@@ -225,7 +226,7 @@ def mahalanobis_gates(track: TrackKalmanState, measurement_bboxes, gate_threshol
     diagonal = covariance.diagonal()
     if np.count_nonzero(covariance) == np.count_nonzero(diagonal):
         # Constant-velocity tracklets have independent measurement axes.
-        s = diagonal + _MEAS_VARIANCE
+        s = diagonal + MEASUREMENT_VARIANCE
         if not np.all(np.isfinite(s) & (s > 0)):
             raise ValueError("invalid track innovation variance")
         return np.sum(innovation * (innovation / s), axis=1) <= gate_threshold
