@@ -1605,12 +1605,14 @@ void bind_pose_graph(py::module_& m);
 void bind_tracking(py::module_& m);
 void bind_object_lifecycle(py::module_& m);
 void bind_object_registry(py::module_& m);
+void bind_dense_output(py::module_& m);
 
 PYBIND11_MODULE(_native, m) {
   bind_pose_graph(m);
   bind_tracking(m);
   bind_object_lifecycle(m);
   bind_object_registry(m);
+  bind_dense_output(m);
   m.doc() = "Compiled kernels for semantic_mapping; the NumPy/SciPy implementations are the reference.";
   m.def("decode_mask_spans", &decode_mask_spans, py::arg("runs"), py::arg("size"), py::arg("width") = 0,
         "Decode int64 mask spans to (flat bool mask, half-open xyxy bounds).");

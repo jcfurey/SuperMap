@@ -1003,7 +1003,15 @@ class DenseCloudPipeline:
             return map_index, labels, scores, visible_points
         return self.result() if return_result else None
 
-    def result(self) -> CloudResult:
+    def _output_arrays(self):
+        kernels = _kernels(self.config)
+        if (native.native_output and hasattr(kernels, "dense_output") and self.points.dtype == np.float64
+                and self.semantic.dtype == self.regions.dtype == np.int32 and self.confidence.dtype == np.float32):
+            return kernels.dense_output(
+                self.points, self.regions, self.semantic, self.confidence, self.label_stamp,
+                self._input_map, self._visible, self._last_camera, self.config.label_propagation_radius,
+                self.config.workers)
+
         semantic, confidence = self.semantic.copy(), self.confidence.copy()
         source = np.where(semantic > 0, DIRECT, UNKNOWN).astype(np.uint8)
         radius = self.config.label_propagation_radius
@@ -1018,10 +1026,23 @@ class DenseCloudPipeline:
                 def regional_points(indices):
                     return np.column_stack((self.points[indices], self.regions[indices].astype(float) * (2 * radius)))
 
-                distance, nearest = cKDTree(regional_points(seeds)).query(
-                    regional_points(target), workers=self.config.workers)
-                seed = seeds[nearest]
-                keep = (distance <= radius) & (self.regions[seed] == self.regions[target])
+                tree = cKDTree(regional_points(seeds))
+                queries = regional_points(target)
+                distances, indices = tree.query(queries, k=2, workers=self.config.workers)
+                distance, nearest = distances[:, 0], indices[:, 0]
+                # cKDTree does not guarantee which equidistant row wins.
+                # Resolve only exact in-range ties, including >2-way ties,
+                # by first map index as in the native per-region trees.
+                for i in np.flatnonzero((distance <= radius) & (distance == distances[:, 1])):
+                    candidates = np.asarray(tree.query_ball_point(
+                        queries[i], np.nextafter(distance[i], np.inf)), dtype=np.int64)
+                    if not len(candidates):
+                        continue
+                    d = np.linalg.norm(tree.data[candidates] - queries[i], axis=1)
+                    nearest[i] = candidates[d == d.min()].min()
+                in_range = (distance <= radius) & (nearest < len(seeds))
+                target, seed, distance = target[in_range], seeds[nearest[in_range]], distance[in_range]
+                keep = self.regions[seed] == self.regions[target]
                 target, seed, distance = target[keep], seed[keep], distance[keep]
                 semantic[target] = semantic[seed]
                 confidence[target] = confidence[seed]*(1-distance/radius)
@@ -1035,19 +1056,27 @@ class DenseCloudPipeline:
         index = self._input_map[valid]
         regions_out[valid], semantics_out[valid] = self.regions[index], semantic[index]
         confidence_out[valid], source_out[valid] = confidence[index], source[index]
-        stats = {"input_mode": self.config.input_mode, "input_points": n,
-                 "valid_input_points": int(valid.sum()), "map_voxels": len(self.points),
-                 "regions": len(np.unique(self.regions[self.regions >= 0])),
-                 "camera_visible_points": int(self._visible.sum()),
+        direct = self.semantic > 0
+        retained = int((direct & (self.label_stamp < self._last_camera-1e-6)).sum()) if self._last_camera is not None else 0
+        return (valid, regions_out, semantics_out, confidence_out, source_out, semantic, confidence, source,
+                int(valid.sum()), len(np.unique(self.regions[self.regions >= 0])), int(self._visible.sum()),
+                int(direct.sum()), retained, int((source == PROPAGATED).sum()))
+
+    def result(self) -> CloudResult:
+        (valid, regions_out, semantics_out, confidence_out, source_out, semantic, confidence, source,
+         valid_count, region_count, visible_count, direct, retained, propagated) = self._output_arrays()
+        stats = {"input_mode": self.config.input_mode, "input_points": len(self._input),
+                 "valid_input_points": valid_count, "map_voxels": len(self.points),
+                 "regions": region_count,
+                 "camera_visible_points": visible_count,
                  "camera_stamp": self._last_camera,
-                 "direct_labeled_voxels": int((self.semantic > 0).sum()),
-                 "retained_camera_voxels": int(((self.semantic > 0) &
-                     (self.label_stamp < self._last_camera-1e-6)).sum()) if self._last_camera is not None else 0,
-                 "propagated_voxels": int((source == PROPAGATED).sum()),
+                 "direct_labeled_voxels": direct,
+                 "retained_camera_voxels": retained,
+                 "propagated_voxels": propagated,
                  "pretrained_models": [], "annotation_sources": sorted(self._annotation_sources),
                  "segmentation_backend": "python" if _kernels(self.config) is None else "native",
                  "geometry_is_semantic_instances": False}
-        return CloudResult(self.stamp, self._input.copy(), valid.copy(), regions_out,
+        return CloudResult(self.stamp, self._input.copy(), valid.view(np.bool_), regions_out,
                            semantics_out, confidence_out, source_out, self._visible.copy(),
                            dict(self.labels), self.points.copy(), self.regions.copy(), semantic,
                            confidence, source, stats)

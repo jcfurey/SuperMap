@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from semantic_mapping import native
 from semantic_mapping.dense_cloud import CameraLabels, DenseCloudConfig, DenseCloudPipeline, DIRECT, PROPAGATED
 from semantic_mapping.types import CameraIntrinsics, Detection2D
 
@@ -196,6 +197,60 @@ def test_propagation_uses_nearest_direct_seed_within_target_region():
     assert result.semantic_ids.tolist() == [1, 1, 1, 2]
     assert result.confidence[0] == pytest.approx(.2)
     assert result.label_source.tolist() == [PROPAGATED, PROPAGATED, DIRECT, DIRECT]
+
+
+def test_propagation_ties_use_first_map_voxel_and_never_reseed(monkeypatch):
+    for enabled in (True, False):
+        monkeypatch.setattr(native, "native_output", enabled)
+        for n in (0, 16, 80):
+            p = make_pipeline(voxel_size=.05, label_propagation_radius=1.1, workers=1)
+            xyz = [[1., 0., 0.], [-1., 0., 0.], [0., 0., 0.], [0., 1., 0.], [0., 0., 0.]]
+            far = np.random.default_rng(25).uniform(3., 100., (n, 3))
+            p.update(np.vstack([xyz, far]), 1.)
+            p.regions.fill(2**31-1)
+            p.semantic[p.points[:, 0] > 0] = 1
+            p.semantic[p.points[:, 0] < 0] = 2
+            p.confidence[p.semantic > 0] = 1.
+            result = p.result()
+            assert result.semantic_ids[:5].tolist() == [1, 2, 2, 0, 2]
+            assert result.label_source[:5].tolist() == [DIRECT, DIRECT, PROPAGATED, 0, PROPAGATED]
+            assert result.stats["regions"] == 1 and result.stats["propagated_voxels"] == 1
+            assert np.count_nonzero(p.semantic == 0) == 2
+
+
+@pytest.mark.parametrize("radius", [0., .7])
+def test_native_publication_matches_reference_and_owns_arrays(monkeypatch, radius):
+    if not hasattr(native.kernels, "dense_output"):
+        pytest.skip("native dense output unavailable")
+    rng = np.random.default_rng(51)
+    n = 18000
+    p = make_pipeline(label_propagation_radius=radius, workers=4)
+    p.points = rng.uniform(-5., 5., (n, 3))
+    p.regions = rng.integers(-1, 8, n, dtype=np.int32)
+    p.semantic = rng.integers(-5, 4, n, dtype=np.int32).clip(min=0)
+    p.confidence = rng.random(n).astype(np.float32)
+    p.label_stamp = rng.choice([.5, 1., -np.inf], n)
+    p._last_camera = 1.
+    p._input_map = rng.integers(-1000, n, n*2, dtype=np.int64).clip(min=-1)
+    p._input = p.points[p._input_map]
+    p._visible = rng.random(n*2) > .4
+    monkeypatch.setattr(native, "native_output", True)
+    actual = p.result()
+    monkeypatch.setattr(native, "native_output", False)
+    expected = p.result()
+    for name, reference in vars(expected).items():
+        value = getattr(actual, name)
+        if isinstance(reference, np.ndarray):
+            assert value.dtype == reference.dtype
+            np.testing.assert_array_equal(value, reference)
+        else:
+            assert value == reference
+    assert not np.shares_memory(actual.map_confidence, p.confidence)
+    assert not np.shares_memory(actual.map_semantic_ids, p.semantic)
+    monkeypatch.setattr(native, "native_output", True)
+    p._input_map[5] = n
+    with pytest.raises(IndexError):
+        p.result()
 
 
 def test_empty_cloud_modes_and_clock_rewind():

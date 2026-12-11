@@ -164,6 +164,11 @@ except ImportError:
     pass
 
 try:
+    from supermap_kernels._native import dense_output  # noqa: F401
+except ImportError:
+    pass
+
+try:
     from supermap_kernels._native import camera_view, reconcile_tracks, surviving_ids  # noqa: F401
 except ImportError:
     pass

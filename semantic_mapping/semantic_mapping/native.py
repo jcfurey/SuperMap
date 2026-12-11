@@ -31,6 +31,7 @@ pose_kernels = (kernels if os.environ.get("SUPERMAP_NATIVE_POSE", "1") != "0"
                 and hasattr(kernels, "decode_corrections") else None)
 
 native_transforms = os.environ.get("SUPERMAP_NATIVE_TRANSFORMS", "1") != "0"
+native_output = os.environ.get("SUPERMAP_NATIVE_OUTPUT", "1") != "0"
 
 
 @lru_cache(maxsize=1)
