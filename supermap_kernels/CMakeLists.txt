@@ -21,7 +21,8 @@ add_library(supermap_kernel_core STATIC
   src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp
   src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp
   src/object_geometry.cpp src/object_depth.cpp src/object_records.cpp src/object_obb.cpp
-  src/pose_graph.cpp src/ground_plane.cpp src/point_transform.cpp src/tracking.cpp)
+  src/pose_graph.cpp src/ground_plane.cpp src/point_transform.cpp src/tracking.cpp
+  src/scene_graph.cpp)
 set_target_properties(supermap_kernel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(supermap_kernel_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -97,6 +98,9 @@ else()
   endif()
   if(BUILD_TESTING)
     enable_testing()
+    add_executable(test_scene_graph test/test_scene_graph.cpp)
+    target_link_libraries(test_scene_graph PRIVATE supermap_kernel_core)
+    add_test(NAME native_scene_graph COMMAND test_scene_graph)
     add_executable(test_tracking test/test_tracking.cpp)
     target_link_libraries(test_tracking PRIVATE supermap_kernel_core)
     add_test(NAME native_tracking COMMAND test_tracking)

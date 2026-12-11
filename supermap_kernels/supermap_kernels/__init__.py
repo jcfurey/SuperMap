@@ -154,6 +154,11 @@ if CUDA_COMPILED:
         pass
 
 try:
+    from supermap_kernels._native import scene_relations  # noqa: F401
+except ImportError:
+    pass
+
+try:
     from supermap_kernels._native import predict_track, update_track, track_gates  # noqa: F401
 except ImportError:
     pass

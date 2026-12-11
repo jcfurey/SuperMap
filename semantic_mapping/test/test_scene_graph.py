@@ -1,7 +1,9 @@
 from itertools import permutations
 
 import numpy as np
+import pytest
 
+from semantic_mapping import native
 from semantic_mapping import scene_graph as sg
 from semantic_mapping.types import ObjectStatus
 from test.helpers import make_object
@@ -28,6 +30,44 @@ def test_beside_predicate_symmetric_for_similar_height_nearby_objects():
     predicates = {(e.subject_id, e.predicate, e.object_id) for e in edges}
     assert (1, "beside", 2) in predicates
     assert (2, "beside", 1) in predicates
+
+
+def test_touching_boxes_do_not_require_an_exact_centroid_sum(monkeypatch):
+    objects = [make_object(1, "chair", [0., 0., 0., .1, 0., 0.]),
+               make_object(2, "chair", [.1, 0., 0., .2, 0., 0.])]
+    expected = [sg.SpatialEdge(1, "beside", 2), sg.SpatialEdge(2, "beside", 1)]
+    assert sg._neighbor_pairs(objects, 0.) == [(0, 1)]
+    assert sg.build_spatial_edges(objects[::-1], cluster_radius=0.) == expected
+    monkeypatch.setattr(native, "object_kernels", None)
+    assert sg.build_spatial_edges(objects, cluster_radius=0.) == expected
+
+
+def test_scene_sweep_matches_exhaustive_pairs_at_large_offsets(monkeypatch):
+    rng = np.random.default_rng(831)
+    for offset in [0., 1.e10]:
+        lo = rng.integers(-25, 25, (100, 3)) * .125 + offset
+        bounds = np.column_stack((lo, lo + rng.integers(0, 8, lo.shape) * .125))
+        objects = [make_object(i, "box", b) for i, b in enumerate(bounds)]
+        i, j = np.triu_indices(len(objects), k=1)
+        gap = np.maximum(0., np.maximum(bounds[i, :3] - bounds[j, 3:], bounds[j, :3] - bounds[i, 3:]))
+        distances = np.linalg.norm(gap, axis=1)
+        for radius in [0., .125, .625, float(distances[5])]:
+            close = distances <= radius
+            expected = list(zip(i[close].tolist(), j[close].tolist()))
+            assert sg._neighbor_pairs(objects, radius) == expected
+            edges = sg.build_spatial_edges(objects, cluster_radius=radius, z_tolerance=1.)
+            with monkeypatch.context() as reference:
+                reference.setattr(native, "object_kernels", None)
+                assert edges == sg.build_spatial_edges(objects, cluster_radius=radius, z_tolerance=1.)
+
+
+def test_scene_relations_validate_native_arrays():
+    if not hasattr(native.object_kernels, "scene_relations"):
+        pytest.skip("native scene graph unavailable")
+    for boxes, flags in [(np.empty((2, 5)), [True, True]), (np.zeros((2, 6)), [True]),
+                         (np.full((2, 6), np.nan), [True, True])]:
+        with pytest.raises(ValueError):
+            native.object_kernels.scene_relations(boxes, flags, 1., .1, .05, 1., .5)
 
 
 def test_neighbor_search_skips_far_apart_pairs():

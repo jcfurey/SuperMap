@@ -9,11 +9,12 @@ predicates are evaluated without losing neighbors across cluster boundaries.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.spatial import cKDTree
 
+from semantic_mapping import native
 from semantic_mapping.types import ObjectInstance, ObjectStatus
 
 DEFAULT_MAX_TRAJECTORY_LENGTH = 200
@@ -37,27 +38,31 @@ def _neighbor_pairs(objects: list[ObjectInstance], radius: float) -> list[tuple[
 
     The distance is the gap between the axis-aligned boxes, not between
     their centroids: a mug at the end of a 4 m table has its centroid more
-    than 2 m from the table's, yet sits on it. The gap never exceeds the
-    centroid distance, so every pair the centroid test found is still
-    found. Candidates come from a KD-tree on centroids with a per-object
-    radius widened by both half-diagonals (a lower bound on the gap), and
-    the exact box gap decides.
+    than 2 m from the table's, yet sits on it. Sweep the box endpoints so
+    rounding of centres cannot exclude a touching pair.
     """
     if len(objects) < 2:
         return []
     boxes = np.array([obj.bbox3d for obj in objects], dtype=np.float64).reshape(-1, 6)
-    centers = (boxes[:, :3] + boxes[:, 3:]) / 2.0
-    half_diagonals = np.linalg.norm(np.clip(boxes[:, 3:] - boxes[:, :3], 0.0, None), axis=1) / 2.0
-    tree = cKDTree(centers)
-    max_half = float(half_diagonals.max())
+    return _box_pairs(boxes, radius)
+
+
+def _box_pairs(boxes: np.ndarray, radius: float) -> list[tuple[int, int]]:
+    if not np.isfinite(boxes).all():
+        raise ValueError("scene boxes must be finite")
+    axis = int(np.argmax(np.ptp(boxes[:, :3], axis=0)))
+    order = np.argsort(boxes[:, axis])
+    starts = boxes[order, axis]
     pairs: list[tuple[int, int]] = []
-    for i, candidates in enumerate(tree.query_ball_point(centers, r=radius + half_diagonals + max_half)):
-        others = np.array([j for j in candidates if j > i], dtype=np.int64)
+    for k, i in enumerate(order.tolist()):
+        end = boxes[i, axis + 3]
+        stop = bisect_right(starts, radius, lo=k+1, key=lambda start: start - end)
+        others = order[k+1:stop]
         if others.size == 0:
             continue
         gaps = np.clip(np.maximum(boxes[others, :3] - boxes[i, 3:], boxes[i, :3] - boxes[others, 3:]), 0.0, None)
         close = np.linalg.norm(gaps, axis=1) <= radius
-        pairs.extend((i, int(j)) for j in others[close])
+        pairs.extend((min(i, j), max(i, j)) for j in others[close].tolist())
     return sorted(pairs)
 
 
@@ -136,7 +141,7 @@ def _pair_relations(boxes: np.ndarray, can_support: np.ndarray, first: np.ndarra
     overlapping = iou > xy_iou_threshold
 
     def on(subject, support, support_ok):
-        stacked = support_ok & ~(np.abs(subject[:, 2] - support[:, 5]) > z_tolerance)
+        stacked = support_ok & (np.abs(subject[:, 2] - support[:, 5]) <= z_tolerance)
         if on_min_footprint_fraction > 0:
             over = _footprint_fractions(subject, support) >= on_min_footprint_fraction
             return stacked & (overlapping | over)
@@ -163,31 +168,39 @@ def build_spatial_edges(
 
     Emits ``on`` (A on B, with B's class in ``support_classes``; pass an empty
     collection to make it purely geometric), its inverse ``under`` (B under
-    A), and symmetric ``beside`` edges. All pairs are evaluated together in
-    array operations (:func:`_pair_relations`), so the cost per pair is a
-    few arithmetic operations rather than a Python call per predicate.
+    A), and symmetric ``beside`` edges. The native sweep and its vectorized
+    reference use the same endpoints and stable order.
     """
-    objects = sorted(objects, key=lambda obj: obj.instance_id)
-    pairs = _neighbor_pairs(objects, cluster_radius)
-    if not pairs:
+    if len(objects) < 2:
         return []
+    objects = sorted(objects, key=lambda obj: obj.instance_id)
     supports = set(support_classes) if support_classes else None
     boxes = np.array([obj.bbox3d for obj in objects], dtype=np.float64).reshape(-1, 6)
     can_support = np.array([supports is None or obj.label in supports for obj in objects], dtype=bool)
-    first, second = np.array(pairs, dtype=np.int64).T
-    on_first, on_second, beside = _pair_relations(
-        boxes, can_support, first, second, z_tolerance, xy_iou_threshold, beside_max_distance,
-        on_min_footprint_fraction)
+    limits = (z_tolerance, xy_iou_threshold, beside_max_distance, on_min_footprint_fraction)
+    if hasattr(native.object_kernels, "scene_relations"):
+        rows = native.object_kernels.scene_relations(boxes, can_support, cluster_radius, *limits)
+    else:
+        pairs = _box_pairs(boxes, cluster_radius)
+        if not pairs:
+            return []
+        first, second = np.array(pairs, dtype=np.int64).T
+        on_first, on_second, beside = _pair_relations(boxes, can_support, first, second, *limits)
+        rows = ((first[k], second[k], on_first[k], on_second[k], beside[k], False)
+                for k in np.flatnonzero(on_first | on_second | beside).tolist())
 
     ids = [obj.instance_id for obj in objects]
     edges: list[SpatialEdge] = []
-    for k in np.flatnonzero(on_first | on_second | beside).tolist():
-        a, b = ids[first[k]], ids[second[k]]
-        if on_first[k]:
+    for i, j, on_a, on_b, is_beside, boundary in rows:
+        a, b = ids[i], ids[j]
+        if boundary:  # Reproduce the local BLAS norm at the exact decision boundary.
+            delta = (boxes[i, :2] + boxes[i, 3:5]) / 2 - (boxes[j, :2] + boxes[j, 3:5]) / 2
+            is_beside = float(np.linalg.norm(delta)) <= beside_max_distance
+        if on_a:
             edges += [SpatialEdge(a, "on", b), SpatialEdge(b, "under", a)]
-        if on_second[k]:
+        if on_b:
             edges += [SpatialEdge(b, "on", a), SpatialEdge(a, "under", b)]
-        if beside[k]:
+        if is_beside:
             edges += [SpatialEdge(a, "beside", b), SpatialEdge(b, "beside", a)]
     return edges
 

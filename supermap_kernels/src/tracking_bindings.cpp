@@ -1,4 +1,5 @@
 #include "supermap_kernels/tracking.hpp"
+#include "supermap_kernels/scene_graph.hpp"
 #include "binding_arrays.hpp"
 
 #include <pybind11/pybind11.h>
@@ -25,6 +26,24 @@ py::tuple write_track(const sk::Track& track) {
 }  // namespace
 
 void bind_tracking(py::module_& m) {
+  m.def("scene_relations", [](const Doubles& boxes, const sk::bindings::Array<bool>& supports,
+                             double radius, double z, double iou, double distance, double fraction) {
+    if (boxes.ndim()!=2 || boxes.shape(1)!=6 || supports.ndim()!=1 || supports.size()!=boxes.shape(0)) {
+      throw py::value_error("expected boxes (n,6) and support flags (n,)");
+    }
+    std::vector<sk::ScenePair> results;
+    {
+      py::gil_scoped_release unlock;
+      results = sk::scene_relations(boxes.data(), supports.data(), supports.size(),
+                                    {radius, z, iou, distance, fraction});
+    }
+    py::list rows;
+    for (const auto& pair : results) {
+      rows.append(py::make_tuple(pair.first, pair.second, pair.on_first, pair.on_second,
+                                 pair.beside, pair.distance_boundary));
+    }
+    return rows;
+  });
   m.def("predict_track", [](const Doubles& state, const Doubles& p, double dt, double position,
                              double size, double velocity) {
     return write_track(sk::predict_track(read_track(state,p), dt, position, size, velocity));
