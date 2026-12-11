@@ -91,6 +91,7 @@ def predict(
     T_world_from_cam: np.ndarray | None = None,
     object_centroid_world: np.ndarray | None = None,
     object_bbox3d_world: np.ndarray | None = None,
+    projected_envelope: np.ndarray | None = None,
     image_size: tuple[int, int] | None = None,
     projection_prior_weight: float = 1.0,
     size_prior_weight: float = 0.0,
@@ -130,15 +131,21 @@ def predict(
         object_centroid_world = centroid(object_bbox3d_world)
 
     if K is not None and T_world_from_cam is not None and object_centroid_world is not None:
-        T_cam_from_world = invert_se3(T_world_from_cam)
+        T_cam_from_world = None
         prior: np.ndarray | None = None  # [cx, cy, w, h] of the (visible) projected object
         if object_bbox3d_world is not None:
-            box2d, min_depth = project_bbox3d(K, T_cam_from_world, object_bbox3d_world)
+            if projected_envelope is None:
+                T_cam_from_world = invert_se3(T_world_from_cam)
+                box2d, min_depth = project_bbox3d(K, T_cam_from_world, object_bbox3d_world)
+            else:
+                box2d, min_depth = projected_envelope[:4], projected_envelope[4]
             if min_depth > 0:
                 visible = clip_bbox_to_image(box2d, *image_size) if image_size is not None else box2d
                 if visible is not None:
                     prior = bbox_to_measurement(visible)
         if prior is None:
+            if T_cam_from_world is None:
+                T_cam_from_world = invert_se3(T_world_from_cam)
             pixel, depth = project_point(K, T_cam_from_world, object_centroid_world)
             if depth > 0:
                 prior = np.array([pixel[0], pixel[1], predicted_state[2], predicted_state[3]])

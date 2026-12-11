@@ -5,6 +5,13 @@
 
 int main() {
   using namespace supermap_kernels;
+  const Transform4d identity{1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.};
+  const double intrinsics[]{10.,2.,0., 0.,10.,0., 0.,0.,1.};
+  const double world[]{1.,1.,2.,1.,1.,2., 7.,5.,-1.,10.,6.,2., 0.,0.,-2.,1.,1.,-1.};
+  double views[18];
+  bool visible[3];
+  project_box_views(world,3,identity,intrinsics,8,7,DotMode::Separate,views,visible);
+  if (!visible[0] || !visible[1] || visible[2] || views[0]!=6. || views[1]!=5.) return 7;
   Track prior{};
   prior.state = {1, 1, 2, 2, 6, 4};
   for (int i=0; i<6; ++i) prior.covariance[7*i] = 100;

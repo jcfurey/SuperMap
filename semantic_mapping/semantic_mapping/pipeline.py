@@ -1072,11 +1072,13 @@ class SemanticMappingPipeline:
         # the rest skip prediction, association, and per-point evidence this
         # frame, so the update cost follows the view, not the map size.
         in_view = np.ones(len(live_objects), dtype=bool)
+        projections = None
         if cfg.cull_out_of_view and live_objects:
             has_points = np.array([o.points_world.shape[0] > 0 for o in live_objects])
             boxes = np.array([o.bbox3d for o in live_objects], dtype=np.float64).reshape(-1, 6)
-            in_view = ~has_points | self.object_map.boxes_in_view(
+            in_view, projections = self.object_map.box_views(
                 boxes, K, T_world_from_cam, (image_size[1], image_size[0]))
+            in_view |= ~has_points
         stream = observation.camera_id
         # Image coordinates are local to one calibrated camera. Only the
         # world geometry is shared across cameras; never compare foreign
@@ -1094,7 +1096,7 @@ class SemanticMappingPipeline:
 
         predicted_tracks: list[tracking.TrackKalmanState] = []
         predicted_bboxes: list[np.ndarray] = []
-        for obj, flag, entry in zip(live_objects, in_view, local):
+        for i, (obj, flag, entry) in enumerate(zip(live_objects, in_view, local)):
             if entry is None:
                 predicted_tracks.append(obj.track)  # placeholder, never a 2D association candidate
                 predicted_bboxes.append(np.zeros(4))
@@ -1109,6 +1111,7 @@ class SemanticMappingPipeline:
                 track, dt, K=K, T_world_from_cam=T_world_from_cam,
                 object_centroid_world=obj.center if len(obj.points_world) else None,
                 object_bbox3d_world=obj.bbox3d if obj.points_world.shape[0] > 0 else None,
+                projected_envelope=projections[i] if projections is not None else None,
                 image_size=image_size, size_prior_weight=cfg.size_prior_weight,
             )
             predicted_tracks.append(predicted)

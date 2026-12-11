@@ -88,6 +88,21 @@ py::object image_cost(const py::list& predicted, const py::list& detections,
 }  // namespace
 
 void bind_tracking(py::module_& m) {
+  m.def("project_box_views", [](const Doubles& boxes, const Doubles& k, const Doubles& transform,
+                                int width, int height, bool fused) {
+    if (boxes.ndim()!=2 || boxes.shape(1)!=6 || k.ndim()!=2 || k.shape(0)!=3 || k.shape(1)!=3 ||
+        transform.ndim()!=2 || transform.shape(0)!=4 || transform.shape(1)!=4) {
+      throw py::value_error("expected boxes (n,6), intrinsics (3,3) and camera transform (4,4)");
+    }
+    sk::Transform4d t;
+    std::memcpy(t.data(),transform.data(),16*sizeof(double));
+    Doubles envelopes({boxes.shape(0),boxes.shape(1)});
+    py::array_t<bool> visible(boxes.shape(0));
+    sk::project_box_views(boxes.data(),boxes.shape(0),t,k.data(),width,height,
+                          fused ? sk::DotMode::Fused : sk::DotMode::Separate,
+                          envelopes.mutable_data(),visible.mutable_data());
+    return py::make_tuple(visible,envelopes);
+  });
   m.def("image_association_cost", &image_cost);
   m.def("scene_relations", [](const Doubles& boxes, const sk::bindings::Array<bool>& supports,
                              double radius, double z, double iou, double distance, double fraction) {

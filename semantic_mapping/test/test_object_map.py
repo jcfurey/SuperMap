@@ -353,6 +353,29 @@ def test_may_be_in_view_keeps_boxes_straddling_the_camera_plane():
     assert ObjectMap.may_be_in_view(np.array([-0.5, -0.5, -1.0, 0.5, 0.5, 1.0]), K, np.eye(4), (120, 160))
 
 
+def test_box_views_preserve_corners_and_match_individual_projections(monkeypatch):
+    from semantic_mapping.geometry_utils import invert_se3, project_bbox3d, se3_from_translation_quaternion
+
+    rng = np.random.default_rng(94)
+    K = np.array([[300., 1.75, 100.], [0., 290., 120.], [0., 0., 1.]])
+    pose = se3_from_translation_quaternion(np.array([3., 4., 2.]), np.array([1., -2., 1., 3.]))
+    lo = rng.uniform(-4., 10., size=(500, 3))
+    boxes = np.column_stack((lo, lo + rng.random(lo.shape)))
+    flags, views = ObjectMap.box_views(boxes, K, pose, (240, 200))
+    for row, box in zip(views, boxes):
+        extent, near = project_bbox3d(K, invert_se3(pose), box)
+        np.testing.assert_array_equal(row[:4], extent)
+        assert row[4] == near
+    for backend in (native.object_kernels, None):
+        monkeypatch.setattr(native, "object_kernels", backend)
+        ref_flags, ref_views = ObjectMap.box_views(boxes, K, pose, (240, 200))
+        np.testing.assert_array_equal(flags, ref_flags)
+        np.testing.assert_array_equal(views, ref_views)
+        outside = np.array([[-1.e20, 0., 1., -1.25, 1., 1.]])
+        visible, envelope = ObjectMap.box_views(outside, np.eye(3), np.eye(4), (10, 10))
+        assert not visible[0] and envelope[0, 2] == -1.25
+
+
 def test_merge_duplicates_kdtree_candidates_match_exhaustive_pairs():
     object_map = ObjectMap()
     rng = np.random.default_rng(1)

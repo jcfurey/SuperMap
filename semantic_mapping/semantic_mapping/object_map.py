@@ -622,6 +622,10 @@ class ObjectMap:
 
     @staticmethod
     def boxes_in_view(bboxes: np.ndarray, K: np.ndarray, T_world_from_cam: np.ndarray, image_shape) -> np.ndarray:
+        return ObjectMap.box_views(bboxes, K, T_world_from_cam, image_shape)[0]
+
+    @staticmethod
+    def box_views(bboxes: np.ndarray, K: np.ndarray, T_world_from_cam: np.ndarray, image_shape):
         """Batched frustum test: False only for boxes provably outside the image.
 
         Every point of a box lies inside the convex hull of its corners, so
@@ -630,24 +634,29 @@ class ObjectMap:
         camera plane is kept (its projection is not meaningful; the per-point
         test decides). One vectorized projection covers the whole map, which
         is what keeps the per-frame cost flat when most instances are behind
-        the robot.
+        the robot. Return the visibility flags and projected envelopes with
+        minimum and maximum depth so a track can reuse the same projection.
         """
         boxes = np.asarray(bboxes, dtype=np.float64).reshape(-1, 6)
         n = boxes.shape[0]
         if n == 0:
-            return np.zeros(0, dtype=bool)
-        lo, hi = boxes[:, :3], boxes[:, 3:]
-        corner_mask = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], dtype=np.float64)
-        corners = lo[:, None, :] + (hi - lo)[:, None, :] * corner_mask[None, :, :]  # (n, 8, 3)
-        pixels, depths = project_points(K, invert_se3(T_world_from_cam), corners.reshape(-1, 3))
-        pixels, depths = pixels.reshape(n, 8, 2), depths.reshape(n, 8)
-        all_behind = depths.max(axis=1) <= 0
-        straddling = (depths.min(axis=1) <= 0) & ~all_behind
+            return np.zeros(0, dtype=bool), np.empty((0, 6))
         height, width = image_shape[0], image_shape[1]
-        x1, y1 = pixels[:, :, 0].min(axis=1) - 1, pixels[:, :, 1].min(axis=1) - 1
-        x2, y2 = pixels[:, :, 0].max(axis=1) + 1, pixels[:, :, 1].max(axis=1) + 1
-        overlaps = (x2 > 0) & (y2 > 0) & (x1 < width) & (y1 < height)
-        return straddling | (~all_behind & overlaps)
+        camera_from_world = invert_se3(T_world_from_cam)
+        mode = native.dot_mode()
+        if (mode is not None and hasattr(native.object_kernels, "project_box_views")
+                and np.isfinite(boxes).all()):
+            return native.object_kernels.project_box_views(boxes, K, camera_from_world, width, height, mode)
+        lo, hi = boxes[:, :3], boxes[:, 3:]
+        corner_mask = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], dtype=bool)
+        corners = np.where(corner_mask, hi[:, None, :], lo[:, None, :])
+        pixels, depths = project_points(K, camera_from_world, corners.reshape(-1, 3))
+        pixels, depths = pixels.reshape(n, 8, 2), depths.reshape(n, 8)
+        envelopes = np.column_stack((pixels.min(axis=1), pixels.max(axis=1),
+                                     depths.min(axis=1), depths.max(axis=1)))
+        x1, y1, x2, y2, near, far = envelopes.T
+        overlaps = (x2 + 1 > 0) & (y2 + 1 > 0) & (x1 - 1 < width) & (y1 - 1 < height)
+        return (far > 0) & ((near <= 0) | overlaps), envelopes
 
     @classmethod
     def may_be_in_view(cls, bbox3d: np.ndarray, K: np.ndarray, T_world_from_cam: np.ndarray, image_shape) -> bool:
