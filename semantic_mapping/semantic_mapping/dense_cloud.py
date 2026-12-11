@@ -49,7 +49,7 @@ class DenseCloudConfig:
     label_ttl_sec: float = 0.0
     allow_yoloe_labels: bool = False
     # Occlusion through sparse LiDAR (review C5). Each projected point covers a
-    # disc of this physical radius (so f*r/z pixels, capped) in the z-buffer;
+    # square of this half-width (f*r/z pixels, capped) in the z-buffer,
     # a point is hidden when another point's footprint is more than
     # camera_splat_occlusion_gap metres in front of it. 0 radius disables it.
     camera_splat_radius: float = 0.05
@@ -608,10 +608,17 @@ def ground_points(world: np.ndarray, u: np.ndarray, v: np.ndarray, mask: np.ndar
     context = (u >= x0-m) & (u < x1+m) & (v >= y0-m) & (v < y1+m)
     plane, fitted = fit_ground_plane(world[context], config.ground_clearance, config.ground_max_slope,
                                      return_fitted=True)
-    if not fitted or camera_center[2] <= camera_center[:2] @ plane[:2] + plane[2] + config.ground_clearance:
+    if not fitted:
+        return None
+
+    # Use the same FP64 operation order at clearance boundaries on all BLAS builds.
+    def slope(p):
+        return p[..., 0]*plane[0] + p[..., 1]*plane[1]
+
+    if camera_center[2] <= slope(camera_center) + plane[2] + config.ground_clearance:
         return None
     inside = mask[v, u] if membership is None else membership
-    height = world[inside, 2]-world[inside, :2] @ plane[:2]-plane[2]
+    height = world[inside, 2]-slope(world[inside])-plane[2]
     return height < config.ground_clearance
 
 
@@ -949,17 +956,9 @@ class DenseCloudPipeline:
             measured = np.asarray(camera.depth)[v, u]
             visible &= (np.isfinite(measured) & (measured > 0)
                         & (np.abs(depth-measured) <= self.config.camera_depth_tolerance))
-        if membership is not None:
-            membership = membership[visible]
-        valid, u, v, depth = valid[visible], u[visible], v[visible], depth[visible]
-        visible_points = np.zeros(len(self._input), dtype=bool)
-        visible_points[valid] = True
-        point_label = np.zeros(len(valid), np.int32)
-        point_score = np.zeros(len(valid), np.float32)
-        conflicted = np.zeros(len(valid), bool)
         label_lookup = {label: ident for ident, label in self.labels.items()}
         new_labels = dict(self.labels)
-        visible_world = None
+        assigned = []
         for detection_index, detection in enumerate(camera.detections):
             if detection.score < self.config.min_camera_score:
                 continue
@@ -970,6 +969,53 @@ class DenseCloudPipeline:
                 label = len(new_labels)
                 new_labels[label] = detection.label
                 label_lookup[detection.label] = label
+            assigned.append((detection_index, detection, label))
+
+        cfg = self.config
+        center = transform[:3, 3]
+        evidence = None
+        if native.native_mask_evidence and hasattr(kernels, "camera_mask_evidence"):
+            # Keep the original detection indices. Low-score detections still
+            # occupy their slots in the packed per-pixel CUDA membership.
+            records = [(i, label, det.score, det.mask,
+                        det.mask_bounds() if cfg.ground_exclusion and det.label not in cfg.ground_surface_labels
+                        else None) for i, det, label in assigned] if len(valid) else []
+            evidence = kernels.camera_mask_evidence(
+                self._input, self._input_map, len(self.cells), valid, v, u, depth, visible, membership,
+                records, center, intr.width, intr.height, cfg.ground_context_px, cfg.ground_clearance,
+                cfg.ground_max_slope, cfg.mask_depth_gap, cfg.mask_depth_gap_ratio, cfg.mask_min_layer_points)
+        if evidence is None:
+            evidence = self._mask_evidence_reference(
+                valid, v, u, depth, visible, membership, assigned, center, kernels)
+        map_index, labels, scores, visible_points = evidence
+        visible_points = visible_points.view(np.bool_)
+        # Compact batch evidence is staged without clearing/writing the map.
+        # Its timestamp is reconciled after all camera votes, just like the
+        # old scratch-array batch path initialized with -inf stamps.
+        if not _compact_evidence:
+            current = camera.stamp >= self.label_stamp[map_index]
+            map_index, labels, scores = map_index[current], labels[current], scores[current]
+            self.semantic[map_index] = labels
+            self.confidence[map_index] = scores
+            self.label_stamp[map_index] = camera.stamp
+        self.labels, self._visible, self._last_camera = new_labels, visible_points, float(camera.stamp)
+        self._annotation_sources.add(camera.source)
+        if _compact_evidence:
+            return map_index, labels, scores, visible_points
+        return self.result() if return_result else None
+
+    def _mask_evidence_reference(self, valid, v, u, depth, visible, membership, assigned, center, kernels):
+        """Apply the same ground, depth and conflict policy to visible projected points."""
+        if membership is not None:
+            membership = membership[visible]
+        valid, u, v, depth = valid[visible], u[visible], v[visible], depth[visible]
+        visible_points = np.zeros(len(self._input), dtype=bool)
+        visible_points[valid] = True
+        point_label = np.zeros(len(valid), np.int32)
+        point_score = np.zeros(len(valid), np.float32)
+        conflicted = np.zeros(len(valid), bool)
+        visible_world = None
+        for detection_index, detection, label in assigned:
             selected = (detection.mask[v, u] if membership is None else
                         (membership & (np.uint64(1) << np.uint64(detection_index))) != 0)
             inside = np.flatnonzero(selected)
@@ -977,7 +1023,7 @@ class DenseCloudPipeline:
                     and detection.label not in self.config.ground_surface_labels:
                 if visible_world is None:
                     visible_world = self._input[valid]
-                ground = ground_points(visible_world, u, v, detection.mask, transform[:3, 3], self.config,
+                ground = ground_points(visible_world, u, v, detection.mask, center, self.config,
                                        bounds=detection.mask_bounds(), membership=selected)
                 if ground is not None and np.count_nonzero(~ground) >= self.config.mask_min_layer_points:
                     selected[inside[ground]] = False
@@ -993,20 +1039,7 @@ class DenseCloudPipeline:
         point_label[conflicted], point_score[conflicted] = 0, 0
         map_index, labels, scores = reduce_camera_voxel_evidence(
             self._input_map[valid],point_label,point_score,len(self.cells),kernels)
-        # Compact batch evidence is staged without clearing/writing the map.
-        # Its timestamp is reconciled after all camera votes, just like the
-        # old scratch-array batch path initialized with -inf stamps.
-        if not _compact_evidence:
-            current = camera.stamp >= self.label_stamp[map_index]
-            map_index, labels, scores = map_index[current], labels[current], scores[current]
-            self.semantic[map_index] = labels
-            self.confidence[map_index] = scores
-            self.label_stamp[map_index] = camera.stamp
-        self.labels, self._visible, self._last_camera = new_labels, visible_points, float(camera.stamp)
-        self._annotation_sources.add(camera.source)
-        if _compact_evidence:
-            return map_index, labels, scores, visible_points
-        return self.result() if return_result else None
+        return map_index, labels, scores, visible_points
 
     def _output_arrays(self):
         kernels = _kernels(self.config)

@@ -164,6 +164,11 @@ except ImportError:
     pass
 
 try:
+    from supermap_kernels._native import camera_mask_evidence  # noqa: F401
+except ImportError:
+    pass
+
+try:
     from supermap_kernels._native import reconcile_registered  # noqa: F401
 except ImportError:
     pass

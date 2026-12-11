@@ -2,8 +2,9 @@
 
 The NumPy/SciPy implementations in this package are the reference and the
 fallback. When ``supermap_kernels`` is installed (colcon builds it with the
-workspace; offline, ``pip install ./supermap_kernels``), the dense-cloud surface
-graph and depth splatting run through it instead. ``kernels`` is None when the
+workspace or offline with ``pip install ./supermap_kernels``), geometry,
+projection, pose corrections, tracking and evidence reduction use its available
+entry points. ``kernels`` is None when the
 package is missing, was built for another kernel API, or the environment sets
 ``SUPERMAP_NATIVE_KERNELS=0`` (to compare against, or fall back to, the reference).
 """
@@ -78,6 +79,7 @@ def dot_mode():
 
 # Independently ablate the annotation migration while retaining native geometry.
 annotation_kernels = kernels if os.environ.get("SUPERMAP_NATIVE_ANNOTATION", "1") != "0" else None
+native_mask_evidence = os.environ.get("SUPERMAP_NATIVE_MASK_EVIDENCE", "1") != "0"
 
 # CUDA is explicit. Workspaces are per calling thread, not per scan or a
 # globally shared CUDA stream. CPU remains the operational default.

@@ -50,7 +50,7 @@ This fork ([jcfurey/SuperMap](https://github.com/jcfurey/SuperMap), upstream
 |---|---|---|
 | `semantic_mapping/` | `semantic_mapping` (ament_python) | the library (`semantic_mapping/semantic_mapping/`), ROS 2 nodes, `launch/`, `config/`, `examples/`, `test/` |
 | `supermap_msgs/` | `supermap_msgs` (ament_cmake) | `MaskDetection`, `CameraAnnotations`, `Region`, `RegionArray`; `SaveMap`, `LoadMap` services; `GroundInstruction` action |
-| `supermap_kernels/` | `supermap_kernels` (ament_cmake, C++/pybind11) | optional compiled kernels: dense-cloud surface graph and depth splatting (see [Compiled kernels](#compiled-kernels)) |
+| `supermap_kernels/` | `supermap_kernels` (ament_cmake, C++/pybind11) | optional C++ and CUDA kernels for geometry, tracking, correction and camera evidence (see [Compiled kernels](#compiled-kernels)) |
 
 Offline commands below run from `semantic_mapping/`. Licensed MIT (see `LICENSE`).
 
@@ -423,8 +423,8 @@ mounted apart from the camera ([analysis](doc/lidar-camera-range-2026-09-25.md))
 - **Occlusion-aware rasterization** (`pointcloud_splat_radius_m: 0.05`). A
   one-pixel z-buffer let the background show between sparse foreground returns,
   and let the camera "see" surfaces only the offset LiDAR reaches. Each point now
-  hides the points more than `pointcloud_occlusion_gap_m` behind it within a disc
-  of that radius, as the dense labeller already did. Hidden points carry no reading,
+  hides the points more than `pointcloud_occlusion_gap_m` behind it within a
+  square footprint whose half-width comes from the projected radius. Hidden points carry no reading,
   so they are neither lifted into a mask nor taken as free space in front of a
   mapped object. Densely sampled surfaces (a depth camera's cloud) are exempt,
   since the one-pixel z-buffer is already exact there. `pointcloud_occlusion_grid_px` (0 = auto) bounds the cost at high
@@ -493,6 +493,30 @@ python examples/benchmark.py --data_dir <sequence> --detector yoloe --json runti
 ```
 
 ### Compiled kernels
+
+**Numerical behavior.** The C++ and CUDA paths center local geometry before
+estimating surface normals. The ground fit uses centered coordinates and a
+second orthogonalization step. Depth lifting solves the full calibrated
+system, including skew. Invalid returns cannot win a depth comparison.
+Box overlap is scale independent, and the yaw estimator uses a weighted
+arc on the circle of quadrupled angles to handle right-angle symmetry.
+Tracking uses a Joseph covariance update to retain measurement uncertainty
+even when the prior is much larger. This can change serialized floating-point
+values in saved tracks. Compare IDs, decisions, states and covariances when
+checking old replays.
+
+**Selecting individual paths.** Each of the following switches accepts
+`0` to use the corresponding reference operations while testing the other
+compiled kernels. Set them before importing `semantic_mapping`.
+
+| Variable | Compiled operations |
+| --- | --- |
+| `SUPERMAP_NATIVE_POSE` | Graph decoding and rigid pose validation |
+| `SUPERMAP_NATIVE_TRANSFORMS` | FP64 world and camera transforms with a runtime check against local BLAS rounding |
+| `SUPERMAP_NATIVE_TRACKING` | Motion prediction, measurement update and association gates |
+| `SUPERMAP_NATIVE_REGISTRY` | Ordered live instance lookup and camera track reconciliation |
+| `SUPERMAP_NATIVE_OUTPUT` | Dense output gathering, within-region propagation and registered label transfer |
+| `SUPERMAP_NATIVE_MASK_EVIDENCE` | Per-mask ground, layer and conflict filtering |
 
 `supermap_kernels` reimplements the loops that stay slow in NumPy/SciPy in C++
 (pybind11, OpenMP when available): the dense-cloud surface graph (normals and
@@ -581,10 +605,9 @@ crops), exact voxel representatives and measured-voxel qualification,
 trimmed bounds, spatial components, support-radius hits, aligned
 old-first point/evidence/capture fusion and conservative view/depth
 classification. Native 2D/3D overlap matrices and 3D containment gates
-feed the existing label-aware association stages. Python retains the
-calibrated transform, seeded point-cap sampling, Hungarian assignment
-and authoritative identity/lifecycle/correction policies; no change to
-fixed-map-frame bounding boxes or retained historical geometry.
+feed the existing label-aware association stages. C++ batches image association
+costs, projects box corners and computes scene relations. Python coordinates
+seeded point-cap sampling, SciPy assignment and map transactions.
 `SUPERMAP_NATIVE_OBJECT=0` restores the prior numerical object path
 independently from dense mapping and preexisting projection kernels.
 
@@ -596,8 +619,8 @@ footprint occlusion with the dense-neighbor exception, and measured-only
 pixel scatter. The CPU path is the portable default. With
 `SUPERMAP_ENABLE_CUDA=ON`, select `SUPERMAP_OBJECT_DEPTH_BACKEND=cuda`
 for explicit GPU rasterization; only compact indices return to the CPU,
-not a full image. The calibrated FP64 matrix products remain the existing
-NumPy/BLAS operations to preserve exact map state. Set
+not a full image. The calibrated FP64 path checks multiply-add rounding
+against NumPy/BLAS and falls back when the local order differs. Set
 `SUPERMAP_OBJECT_DEPTH_BACKEND=reference` to independently restore the
 previous decoding/rasterization path. Explicit CUDA setup failure reports
 an error; a failed raster cannot commit a partial observation. Native
@@ -622,9 +645,9 @@ label-bucket candidate path avoids the dense compatibility/overlap
 matrices before the existing Hungarian assignment. Set
 `SUPERMAP_NATIVE_OBJECT_STATE=0` to restore N4.2 record/association
 operations while retaining native numerical geometry and depth.
-Global `SUPERMAP_NATIVE_OBJECT=0` also disables this path. The Python
-instance metadata, identity, track lifecycle, exact calibrated
-transforms, seeded cap and association assignment remain authoritative.
+Global `SUPERMAP_NATIVE_OBJECT=0` also disables this path. Python owns the
+instance metadata. C++ builds an ordered index per frame and reconciles
+track links against the current live instance IDs.
 
 **Observed normal-aligned boxes (O1–O3).** Set
 `object_box_mode:=normal_obb_shadow` on the object node to add native
@@ -707,9 +730,10 @@ not another input to canonical object fusion.
 runs by default with the compiled kernels. It filters the mapper's valid
 input points, emits original scan indices in order, saves pre-footprint
 nearest depths for shared consumers, then applies pixel and footprint
-occlusion using one depth image rather than two. Measured camera depth,
-mask/foreground/ground policy and map state retain their existing Python
-logic. The native four-camera vote kernel uses float32 sums in camera
+occlusion using one depth image. After the measured camera depth check,
+C++ selects the nearest supported foreground layer and removes ground only
+when enough points remain. It rejects conflicts at both point and voxel
+level before updating the map. The native four-camera vote kernel uses float32 sums in camera
 order, preserves first-camera ties and source bits, and falls back to the
 general reference vote for other dtypes or camera counts. Set
 `SUPERMAP_NATIVE_ANNOTATION=0` to independently restore the old projection

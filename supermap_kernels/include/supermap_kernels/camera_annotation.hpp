@@ -1,8 +1,10 @@
 #pragma once
 
 #include "supermap_kernels/pinhole_projection.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace supermap_kernels {
@@ -35,6 +37,40 @@ struct VoxelEvidence {
 };
 VoxelEvidence reduce_voxel_evidence(const std::int64_t* map_index, const std::int32_t* labels,
                                     const float* scores, std::size_t points, std::size_t voxels);
+
+struct ProjectionView {
+  const std::int64_t *index, *v, *u;
+  const double* depth;
+  const bool* visible;
+  const std::uint64_t* membership;  // optional CUDA membership before visibility
+  std::size_t count;
+};
+
+struct MaskDetection {
+  std::size_t bit;
+  std::int32_t label;
+  float score;
+  const std::uint8_t* mask;  // row-major bytes when membership is absent
+  std::optional<std::array<std::int64_t,4>> ground_bounds;  // y0,y1,x0,x1
+};
+
+struct MaskPolicy {
+  std::int64_t width, height, margin;
+  double clearance, max_slope, gap, gap_ratio;
+  std::size_t minimum;
+};
+
+struct MaskEvidence {
+  VoxelEvidence evidence;
+  std::vector<std::uint8_t> visible;
+};
+
+// Select visible direct evidence by ground and foreground depth layer,
+// reject conflicting classes at both point and voxel level. An unsupported
+// ground-grid coordinate defers the entire frame to the caller.
+std::optional<MaskEvidence> camera_mask_evidence(const double* world, const std::int64_t* mapping,
+    std::size_t points, std::size_t voxels, const ProjectionView& view,
+    const std::vector<MaskDetection>& detections, const double* center, const MaskPolicy& policy);
 
 struct CameraObservation {
   const std::int64_t* voxels;

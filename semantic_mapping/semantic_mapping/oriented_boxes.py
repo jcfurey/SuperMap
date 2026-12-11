@@ -207,6 +207,7 @@ def fit_gravity_box(points, normals, reliable, planarity, weight, voxel_size, tr
     total = float(w.sum())
     gx,gy = float(w@x),float(w@y)
     stats["consensus"] = min(1., math.hypot(gx,gy)/total)
+
     def distance(dx, dy):
         return np.arctan2(np.abs(x*dy-y*dx), x*dx+y*dy)
 

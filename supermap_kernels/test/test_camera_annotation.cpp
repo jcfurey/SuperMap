@@ -42,5 +42,16 @@ int main() {
       updates.evidence.confidence != std::vector<float>{.5f, .75f} ||
       updates.stamps != std::vector<double>{1., 2.} ||
       updates.sources != std::vector<std::uint32_t>{1, 3}) return 6;
+  const std::int64_t indices[]{0,1,2,3,4,5}, rows[]{0,0,0,0,0,0};
+  const bool visible[]{true,true,true,true,true,false};
+  const double depths[]{1.,3.,3.5,4.,10.,3.};
+  const double center[]{0.,0.,0.};
+  const std::uint64_t top = std::uint64_t{1}<<63, bits[]{top,top,top|1,top,top,top};
+  const ProjectionView projection{indices,rows,indices,depths,visible,bits,6};
+  const MaskPolicy policy{6,1,0,.15,.25,.5,0.,3};
+  const auto masks = camera_mask_evidence(points,indices,6,6,projection,
+      {{63,1,.9f,nullptr,std::nullopt},{0,2,.8f,nullptr,std::nullopt}},center,policy);
+  if (!masks || masks->evidence.voxel!=std::vector<std::int64_t>{1,3} ||
+      masks->evidence.label!=std::vector<std::int32_t>{1,1} || masks->visible[5]) return 7;
   return 0;
 }

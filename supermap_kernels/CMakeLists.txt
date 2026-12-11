@@ -18,7 +18,7 @@ find_package(OpenMP COMPONENTS CXX)
 # Reusable pure C++ kernel library. Python and future ROS/native users
 # share implementations instead of translating the same loops twice.
 add_library(supermap_kernel_core STATIC
-  src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp
+  src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/mask_evidence.cpp
   src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp
   src/object_geometry.cpp src/object_depth.cpp src/object_records.cpp src/object_obb.cpp
   src/pose_graph.cpp src/ground_plane.cpp src/point_transform.cpp src/tracking.cpp
