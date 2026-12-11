@@ -77,7 +77,7 @@ class RegisteredSnapshot:
                 pipeline.regions,pipeline._next_region = pipeline._stable_regions(pipeline.regions,old_regions)
                 # Fresh evidence always wins. Unknown can retain a label only
                 # for an identical surviving registered voxel within the TTL.
-                keep = ((pipeline.semantic[new]==0) & (semantic[old]>0) &
+                keep = ((pipeline.semantic[new] == 0) & (semantic[old] > 0) &
                         (stamp-label_stamp[old] <= self.config.label_ttl_sec))
                 old,new = old[keep],new[keep]
                 pipeline.semantic[new] = semantic[old]

@@ -13,7 +13,7 @@ import yaml
 
 _PALETTE = np.array([
     (32, 32, 32),    # other / unshown
-    (125, 105, 189), # ground
+    (125, 105, 189),  # ground
     (59, 104, 31),   # vegetation
     (168, 171, 35),  # sky
     (94, 142, 190),  # buildings

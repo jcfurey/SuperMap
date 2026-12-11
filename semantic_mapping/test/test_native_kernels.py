@@ -464,7 +464,7 @@ def test_cuda_compact_annotation_matches_cpu(radius, max_px):
         actual = workspace.project(*args)
         expected = [K.project_annotation_cpu(xyz[:n],selected_map,poses[i],*intrinsics[i],*sizes[i],radius,max_px,.05,.3)
                     for i in range(c)]
-        assert len(actual)==len(expected)
+        assert len(actual) == len(expected)
         for a,e in zip(actual,expected):
             for aa,ee in zip(a,e):
                 np.testing.assert_array_equal(aa,ee)
@@ -489,7 +489,7 @@ def test_cuda_annotation_rejects_invalid_input():
                  (points,mapping,poses,intrinsics,sizes,-1.,8,.05,.3)]:
         with pytest.raises(ValueError):
             workspace.project(*args)
-    result=workspace.project(points,mapping,poses,intrinsics,sizes,0.,8,.05,.3)
+    result = workspace.project(points,mapping,poses,intrinsics,sizes,0.,8,.05,.3)
     np.testing.assert_array_equal(result[0][0],mapping)
 
 
@@ -497,17 +497,17 @@ def test_packed_mask_encoder_and_canonicalization():
     if not hasattr(K,"encode_mask_spans"):
         pytest.skip("older kernel build")
     from semantic_mapping.dense_cloud_io import mask_runs_array
-    rng=np.random.default_rng(51)
-    for mask in [np.zeros((5,8),bool),np.ones((5,8),bool),rng.random((70,120))>.5]:
+    rng = np.random.default_rng(51)
+    for mask in [np.zeros((5,8),bool),np.ones((5,8),bool),rng.random((70,120)) > .5]:
         for view in [mask,mask[:,::-1],mask.T]:
-            expected=mask_runs_array(view).astype(np.uint32)
-            actual=K.encode_mask_spans(view)
+            expected = mask_runs_array(view).astype(np.uint32)
+            actual = K.encode_mask_spans(view)
             np.testing.assert_array_equal(actual,expected)
-            assert actual.dtype==np.uint32
-            reversed_runs=expected[::-1].astype(np.int64)
+            assert actual.dtype == np.uint32
+            reversed_runs = expected[::-1].astype(np.int64)
             np.testing.assert_array_equal(K.canonical_mask_spans(reversed_runs,view.size),expected)
     # Unaligned image tail and noncanonical bool byte views remain nonzero=true.
-    raw=np.array([[0,2,0,255,1,0,128,0,0,1,2]],np.uint8).view(bool)
+    raw = np.array([[0,2,0,255,1,0,128,0,0,1,2]],np.uint8).view(bool)
     np.testing.assert_array_equal(K.encode_mask_spans(raw),mask_runs_array(raw).astype(np.uint32))
     np.testing.assert_array_equal(K.canonical_mask_spans(np.array([[4,3],[1,3],[3,4]],np.int64),10),[[1,6]])
     for runs in [[[1,0]], [[-1,2]], [[9,2]], [[0,2**63-1]]]:
@@ -518,51 +518,57 @@ def test_packed_mask_encoder_and_canonicalization():
 def test_cuda_packed_membership_exact_and_independent_camera_fallback():
     if not getattr(K,"CUDA_COMPILED",False) or not hasattr(K,"CudaAnnotationWorkspace") or not K.cuda_projection_available():
         pytest.skip("CUDA unavailable")
-    rng=np.random.default_rng(61)
-    poses=np.repeat(np.eye(4)[None],2,axis=0)
-    intr=np.array([[2,2,4,4],[4,3,5,4]],float); sizes=np.array([[9,9],[11,8]],np.int32)
-    points=np.vstack(([[0,0,1],[0,0,2],[.5,0,1]],rng.normal(size=(3000,3))*[2,2,3]))
-    mapping=np.arange(len(points),dtype=np.int64); mapping[::7]=-1
-    masks=[rng.random((9,9))>.7 for _ in range(64)]
-    masks[0][:]=False; masks[63][:]=True
-    parts=[K.encode_mask_spans(m) for m in masks]
-    runs=np.concatenate(parts); offsets=np.array([0]+list(np.cumsum([len(p) for p in parts])),np.uint32)
-    workspace=K.CudaAnnotationWorkspace()
-    args=points,mapping,poses,intr,sizes,.05,8,.05,.3
-    result=workspace.project(*args,packed_masks=[(runs,offsets),None])
-    plain=workspace.project(*args)
+    rng = np.random.default_rng(61)
+    poses = np.repeat(np.eye(4)[None],2,axis=0)
+    intr = np.array([[2,2,4,4],[4,3,5,4]],float); sizes = np.array([[9,9],[11,8]],np.int32)
+    points = np.vstack(([[0,0,1],[0,0,2],[.5,0,1]],rng.normal(size=(3000,3))*[2,2,3]))
+    mapping = np.arange(len(points),dtype=np.int64); mapping[::7] = -1
+    masks = [rng.random((9,9)) > .7 for _ in range(64)]
+    masks[0][:] = False; masks[63][:] = True
+    parts = [K.encode_mask_spans(m) for m in masks]
+    runs = np.concatenate(parts); offsets = np.array([0]+list(np.cumsum([len(p) for p in parts])),np.uint32)
+    workspace = K.CudaAnnotationWorkspace()
+    args = points,mapping,poses,intr,sizes,.05,8,.05,.3
+    result = workspace.project(*args,packed_masks=[(runs,offsets),None])
+    plain = workspace.project(*args)
     for a,b in zip(result,plain):
-        for aa,bb in zip(a[:6],b):np.testing.assert_array_equal(aa,bb)
-    expected=np.zeros(len(result[0][0]),np.uint64)
-    _,v,u,_,_,visible,bits=result[0]
-    for i,mask in enumerate(masks):expected|=((mask[v,u]&visible).astype(np.uint64)<<np.uint64(i))
+        for aa,bb in zip(a[:6],b):
+            np.testing.assert_array_equal(aa,bb)
+    expected = np.zeros(len(result[0][0]),np.uint64)
+    _,v,u,_,_,visible,bits = result[0]
+    for i,mask in enumerate(masks):
+        expected |= ((mask[v,u] & visible).astype(np.uint64) << np.uint64(i))
     np.testing.assert_array_equal(bits,expected)
     assert result[1][6] is None
     # Zero-length mask list, zero valid points, and malformed packed spans.
-    empty=workspace.project(*args,packed_masks=[(np.empty((0,2),np.uint32),np.array([0,0],np.uint32)),None])
+    empty = workspace.project(*args,packed_masks=[(np.empty((0,2),np.uint32),np.array([0,0],np.uint32)),None])
     assert not empty[0][6].any()
     for bad in [(np.array([[1,3],[2,3]],np.uint32),np.array([0,2],np.uint32)),
                 (np.array([[80,2]],np.uint32),np.array([0,1],np.uint32)),
                 (np.array([[0,1]],np.uint32),np.array([0,2],np.uint32))]:
-        with pytest.raises(ValueError):workspace.project(*args,packed_masks=[bad,None])
-    np.testing.assert_array_equal(result[0][6],expected) # independent of reuse
+        with pytest.raises(ValueError):
+            workspace.project(*args,packed_masks=[bad,None])
+    np.testing.assert_array_equal(result[0][6],expected)  # independent of reuse
 
 
 def test_native_voxel_evidence_matches_conflict_and_score_reference():
     if not hasattr(K,"reduce_voxel_evidence"):
         pytest.skip("older kernel build")
     from semantic_mapping.dense_cloud import reduce_camera_voxel_evidence
-    rng=np.random.default_rng(92)
+    rng = np.random.default_rng(92)
     for n in (0,1,1000,50000):
-        mapping=rng.integers(0,10000,size=n,dtype=np.int64)
-        labels=rng.integers(0,5,size=n,dtype=np.int32)
-        scores=rng.random(n,dtype=np.float32)
-        actual=K.reduce_voxel_evidence(mapping,labels,scores,10000)
-        expected=reduce_camera_voxel_evidence(mapping,labels,scores,10000)
-        for a,b in zip(actual,expected):np.testing.assert_array_equal(a,b)
-    actual=K.reduce_voxel_evidence(np.array([3,3,1,1,1,2],np.int64),np.array([1,2,4,4,0,0],np.int32),
+        mapping = rng.integers(0,10000,size=n,dtype=np.int64)
+        labels = rng.integers(0,5,size=n,dtype=np.int32)
+        scores = rng.random(n,dtype=np.float32)
+        actual = K.reduce_voxel_evidence(mapping,labels,scores,10000)
+        expected = reduce_camera_voxel_evidence(mapping,labels,scores,10000)
+        for a,b in zip(actual,expected):
+            np.testing.assert_array_equal(a,b)
+    actual = K.reduce_voxel_evidence(np.array([3,3,1,1,1,2],np.int64),np.array([1,2,4,4,0,0],np.int32),
                                   np.array([.9,.9,.2,.7,.8,.6],np.float32),4)
-    np.testing.assert_array_equal(actual[0],[1]);np.testing.assert_array_equal(actual[1],[4]);np.testing.assert_array_equal(actual[2],np.array([.7],np.float32))
+    np.testing.assert_array_equal(actual[0], [1])
+    np.testing.assert_array_equal(actual[1], [4])
+    np.testing.assert_array_equal(actual[2], np.array([.7], np.float32))
 
 
 @pytest.mark.parametrize("accumulate", [False,True])
@@ -570,17 +576,18 @@ def test_native_voxel_evidence_matches_conflict_and_score_reference():
 def test_native_voxel_index_exact_reference(accumulate,wide):
     if not hasattr(K,"prepare_voxel_scan"):
         pytest.skip("older native kernel build")
-    rng=np.random.default_rng(70)
-    xyz=rng.uniform(-10,10,(50000,3))
-    xyz[100:120]=xyz[:20]  # first return, not centroid or latest duplicate
-    xyz[:4]=[[0.,0.,0.],[-0.,0.,0.],[np.nan,0,0],[np.inf,0,0]]
+    rng = np.random.default_rng(70)
+    xyz = rng.uniform(-10,10,(50000,3))
+    xyz[100:120] = xyz[:20]  # first return, not centroid or latest duplicate
+    xyz[:4] = [[0.,0.,0.],[-0.,0.,0.],[np.nan,0,0],[np.inf,0,0]]
     if wide:
-        xyz[150:250,0]+=2**21
-        xyz[250:350,0]-=2**21
-    old=dc._prepare_voxel_scan_reference(xyz[::3],np.empty((0,3),np.int64),np.empty((0,3)),.25,False,100000)
-    expected=dc._prepare_voxel_scan_reference(xyz,old[0],old[1],.25,accumulate,100000)
-    actual=K.prepare_voxel_scan(xyz,old[0],old[1],.25,accumulate,100000)
-    for a,b in zip(actual,expected):np.testing.assert_array_equal(a,b)
+        xyz[150:250,0] += 2**21
+        xyz[250:350,0] -= 2**21
+    old = dc._prepare_voxel_scan_reference(xyz[::3],np.empty((0,3),np.int64),np.empty((0,3)),.25,False,100000)
+    expected = dc._prepare_voxel_scan_reference(xyz,old[0],old[1],.25,accumulate,100000)
+    actual = K.prepare_voxel_scan(xyz,old[0],old[1],.25,accumulate,100000)
+    for a,b in zip(actual,expected):
+        np.testing.assert_array_equal(a,b)
     np.testing.assert_array_equal(actual[1][actual[5][100:120]],expected[1][expected[5][100:120]])
     for a,b in zip(K.match_voxel_cells(old[0],actual[0]),dc._cell_match(old[0],actual[0],use_native=False)):
         np.testing.assert_array_equal(a,b)
@@ -589,14 +596,15 @@ def test_native_voxel_index_exact_reference(accumulate,wide):
 def test_native_voxel_index_empty_boundaries_and_rejection():
     if not hasattr(K,"prepare_voxel_scan"):
         pytest.skip("older native kernel build")
-    empty_cells=np.empty((0,3),np.int64);empty_points=np.empty((0,3))
-    x=np.array([-2**20,-1.,np.nextafter(-1.,-np.inf),np.nextafter(-1.,np.inf),-0.,0.,np.nextafter(1.,-np.inf),
+    empty_cells = np.empty((0,3),np.int64);empty_points = np.empty((0,3))
+    x = np.array([-2**20,-1.,np.nextafter(-1.,-np.inf),np.nextafter(-1.,np.inf),-0.,0.,np.nextafter(1.,-np.inf),
                 1.,np.nextafter(1.,np.inf),2**20-1.,2**20],float)
-    xyz=np.column_stack([x,np.zeros(len(x)),np.zeros(len(x))])
+    xyz = np.column_stack([x,np.zeros(len(x)),np.zeros(len(x))])
     for points in (np.empty((0,3)),np.full((5,3),np.nan),xyz):
-        a=K.prepare_voxel_scan(points,empty_cells,empty_points,1.,False,100)
-        b=dc._prepare_voxel_scan_reference(points,empty_cells,empty_points,1.,False,100)
-        for aa,bb in zip(a,b):np.testing.assert_array_equal(aa,bb)
+        a = K.prepare_voxel_scan(points,empty_cells,empty_points,1.,False,100)
+        b = dc._prepare_voxel_scan_reference(points,empty_cells,empty_points,1.,False,100)
+        for aa,bb in zip(a,b):
+            np.testing.assert_array_equal(aa,bb)
     with pytest.raises(ValueError,match="voxel index range"):
         K.prepare_voxel_scan(np.array([[2.**62,0,0]]),empty_cells,empty_points,1.,False,100)
     with pytest.raises(ValueError,match="no points were silently cropped"):
@@ -609,45 +617,52 @@ def test_native_voxel_index_empty_boundaries_and_rejection():
 def test_reused_grid_surface_graph_is_bit_exact(partial):
     if not getattr(K,"SURFACE_GRID_REUSE",False):
         pytest.skip("older native kernel build")
-    rng=np.random.default_rng(11)
-    points=_room(12000,seed=8)
-    idx=np.arange(len(points),dtype=np.int64)
+    rng = np.random.default_rng(11)
+    points = _room(12000,seed=8)
+    idx = np.arange(len(points),dtype=np.int64)
     if partial:
-        normal_idx=np.sort(rng.choice(idx,len(idx)//3,replace=False))
-        edge_idx=np.sort(rng.choice(idx,len(idx)//2,replace=False))
+        normal_idx = np.sort(rng.choice(idx,len(idx)//3,replace=False))
+        edge_idx = np.sort(rng.choice(idx,len(idx)//2,replace=False))
     else:
-        normal_idx=edge_idx=idx
-    normals=np.zeros_like(points);reliable=np.zeros(len(points),bool)
-    args=points,normal_idx,edge_idx,.6,.45,18,np.cos(np.radians(30.)),.08,normals,reliable,4
-    old=K.surface_graph(*args,reuse_grid=False)
-    new=K.surface_graph(*args,reuse_grid=True,profile=True)
-    for a,b in zip(old,new[:4]):np.testing.assert_array_equal(a,b)
-    assert all(v>=0 for v in new[4].values())
+        normal_idx = edge_idx = idx
+    normals = np.zeros_like(points);reliable = np.zeros(len(points),bool)
+    args = points,normal_idx,edge_idx,.6,.45,18,np.cos(np.radians(30.)),.08,normals,reliable,4
+    old = K.surface_graph(*args,reuse_grid=False)
+    new = K.surface_graph(*args,reuse_grid=True,profile=True)
+    for a,b in zip(old,new[:4]):
+        np.testing.assert_array_equal(a,b)
+    assert all(v >= 0 for v in new[4].values())
 
 
 @pytest.mark.parametrize("kind",["random","ties","surface"])
 def test_cuda_surface_full_graph_exact_cpu(kind):
     if not getattr(K,"CUDA_COMPILED",False) or not hasattr(K,"CudaSurfaceWorkspace") or not K.cuda_projection_available():
         pytest.skip("CUDA surface unavailable")
-    rng=np.random.default_rng(66)
-    if kind=="ties":
-        points=np.array([(x,y,z) for x in range(-4,5) for y in range(-4,5) for z in range(-2,3)],float)*.1
-        points=np.vstack((points,points[:10]))  # coincident coordinates/tied neighbors
-    elif kind=="surface":points=_room(12000,seed=44)
-    else:points=rng.uniform(-2,2,(10000,3))
-    workspace=K.CudaSurfaceWorkspace()
-    keep=None
+    rng = np.random.default_rng(66)
+    if kind == "ties":
+        points = np.array([(x,y,z) for x in range(-4,5) for y in range(-4,5) for z in range(-2,3)],float)*.1
+        points = np.vstack((points,points[:10]))  # coincident coordinates/tied neighbors
+    elif kind == "surface":
+        points = _room(12000,seed=44)
+    else:
+        points = rng.uniform(-2,2,(10000,3))
+    workspace = K.CudaSurfaceWorkspace()
+    keep = None
     for n in [1,len(points),17,0,len(points)]:
-        p=points[:n];idx=np.arange(n,dtype=np.int64)
-        args=.4,.3,24,np.cos(np.radians(30.)),.04
-        cpu=K.surface_graph(p,idx,idx,*args,np.zeros_like(p),np.zeros(n,bool),4,reuse_grid=True)
-        gpu=workspace.graph(p,*args)
-        for a,b in zip(cpu,gpu):np.testing.assert_array_equal(a,b)
-        if keep is None:keep=gpu[0],gpu[0].copy()
-        else:np.testing.assert_array_equal(*keep)
+        p = points[:n];idx = np.arange(n,dtype=np.int64)
+        args = .4,.3,24,np.cos(np.radians(30.)),.04
+        cpu = K.surface_graph(p,idx,idx,*args,np.zeros_like(p),np.zeros(n,bool),4,reuse_grid=True)
+        gpu = workspace.graph(p,*args)
+        for a,b in zip(cpu,gpu):
+            np.testing.assert_array_equal(a,b)
+        if keep is None:
+            keep = gpu[0],gpu[0].copy()
+        else:
+            np.testing.assert_array_equal(*keep)
     for invalid in [(np.array([[np.nan,0,1]]),.4,.3,24,.9,.04),
                     (points,.4,.3,33,.9,.04),(points,-.4,.3,24,.9,.04)]:
-        with pytest.raises(ValueError):workspace.graph(*invalid)
+        with pytest.raises(ValueError):
+            workspace.graph(*invalid)
 
 
 @pytest.mark.parametrize("radii", [(.25, .4), (.4, .25)])
@@ -797,6 +812,7 @@ def test_native_map_transaction_ownership_rollback_and_corrected_evidence(monkey
     config = dc.DenseCloudConfig(input_mode="scan", voxel_size=.1,
                                  min_region_voxels=1, label_ttl_sec=2.,
                                  max_map_voxels=4)
+
     def run(enabled):
         monkeypatch.setattr(native, "persistent_state", enabled)
         p = dc.DenseCloudPipeline(config)
@@ -919,13 +935,13 @@ def test_cuda_persistent_dirty_graph_matches_cpu_exactly(gpu_halo):
 def test_cpu_edge_run_remap_keeps_exact_rows_and_splits():
     points = np.column_stack([np.arange(601)*.1,np.zeros((601,2))])
     a = np.arange(len(points),dtype=np.int64)
-    kept = a[a!=300]
+    kept = a[a != 300]
     opts = (.11,.11,8,.9,.05,2,2,.5,True)
     legacy = K.update_persistent_surface(None,points,a[:0],a[:0],*opts,None,False)
     compact = K.update_persistent_surface(None,points,a[:0],a[:0],*opts,None,True)
     legacy = K.update_persistent_surface(legacy[0],points[kept],kept,a[:-1],*opts,None,False)
     compact = K.update_persistent_surface(compact[0],points[kept],kept,a[:-1],*opts,None,True)
-    assert compact[3]["edge_runs_retained"]>500
+    assert compact[3]["edge_runs_retained"] > 500
     for x,y in zip(legacy[0].arrays(),compact[0].arrays()):
         np.testing.assert_array_equal(x,y)
     np.testing.assert_array_equal(compact[0].arrays()[-1],np.repeat([0,1],300))

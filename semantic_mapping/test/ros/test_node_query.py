@@ -14,12 +14,16 @@ import numpy as np
 import pytest
 import rclpy
 from action_msgs.msg import GoalStatus
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient, CancelResponse, GoalResponse
 from std_msgs.msg import String
 from supermap_msgs.action import GroundInstruction
 
 from semantic_mapping.node import approach_pose
+from semantic_mapping.pipeline import SemanticMappingPipeline
+from test.helpers import make_object
 from test.ros.helpers import BackgroundExecutor, feed_frames, wait_for
+from test.ros.test_external_object_observation import correction_message, message
+from test.ros.test_review_2026_09_28 import _map_for_grounding
 
 
 def _wait(published, count, timeout=5.0):
@@ -206,6 +210,123 @@ def test_action_cancel_and_busy_rejection(action_setup):
         release.set()
         client.destroy()
         client_node.destroy_node()
+
+
+def _delay_completion(node):
+    started, release = threading.Event(), threading.Event()
+
+    def complete(prompt):
+        started.set()
+        assert release.wait(10.)
+        return "<answer>1</answer>"
+
+    node.grounder.client = SimpleNamespace(complete=complete)
+    return started, release
+
+
+def test_cancel_acknowledged_immediately_before_completion_prevents_output(node_factory):
+    node = node_factory()
+    outputs = _map_for_grounding(node)
+    started, release = _delay_completion(node)
+    client_node = rclpy.create_node("grounding_cancel_client")
+    client = ActionClient(client_node, GroundInstruction, "/semantic_mapping_node/ground_instruction")
+    try:
+        with BackgroundExecutor(node, client_node):
+            assert client.wait_for_server(timeout_sec=5.)
+            goal = _send(client, "go to chair")
+            assert goal.accepted and started.wait(3.)
+            cancel = goal.cancel_goal_async()
+            # Do not wait for the action result or another polling cycle.
+            cancel.add_done_callback(lambda _: release.set())
+            wait_for(cancel.done)
+            assert len(cancel.result().goals_canceling) == 1
+            response = _result(goal)
+            wait_for(lambda: node._grounding_outstanding == 0)
+            assert response.status == GoalStatus.STATUS_CANCELED
+            assert not response.result.success and not response.result.goals
+            assert not response.result.path.poses and not response.result.target_ids
+            assert not any(outputs.values()) and not node._accepted_groundings
+    finally:
+        release.set()
+        client.destroy()
+        client_node.destroy_node()
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_cancellation_window_runs_from_acceptance_to_dispatch(node_factory, early):
+    node = node_factory()
+    outputs = _map_for_grounding(node)
+    goal = GroundInstruction.Goal(instruction="go to chair")
+    assert node._on_ground_goal(goal) == GoalResponse.ACCEPT
+    events = []
+    handle = SimpleNamespace(request=goal, goal_id=SimpleNamespace(uuid=bytes(16)),
+                             publish_feedback=lambda _: None, is_active=True, is_cancel_requested=early,
+                             canceled=lambda: events.append("canceled"), succeed=lambda: events.append("sent"))
+    if early:
+        assert node._on_ground_cancel(handle) == CancelResponse.ACCEPT
+    else:
+        node.grounder.client = SimpleNamespace(complete=lambda _: "<answer>1</answer>")
+        node._send_nav2_goal = lambda pose: events.append(node._on_ground_cancel(handle))
+    result = node._execute_ground_instruction(handle)
+    assert result.success is not early and bool(result.goals) is not early
+    assert events == (["canceled"] if early else [CancelResponse.REJECT, "sent"])
+    assert bool(outputs["goal"]) is not early and bool(outputs["waypoints"]) is not early
+    assert not node._accepted_groundings and node._grounding_outstanding == 0
+
+
+@pytest.mark.parametrize("change", ["load", "correction"])
+def test_map_change_invalidates_inflight_query(node_factory, tmp_path, change):
+    node = node_factory("-p", "external_observation_topic:=/external", "-p", "pose_correction_topic:=/corrections",
+                        "-p", "ground_exclusion:=false")
+    outputs = _map_for_grounding(node)
+    if change == "load":
+        SemanticMappingPipeline().save(tmp_path)
+    else:
+        node.grounder.local_radius_m = 100.
+        node._on_pose_correction(correction_message(1, [0., 0.]))
+        for stamp in (1., 1.2):
+            obs = message(stamp, "left")
+            obs.odometry_frame = "odom"
+            obs.world_from_odometry.rotation.w = 1.
+            node._on_external_observation(obs)
+        obj = node.pipeline.object_map.objects[1]
+        before = float(obj.center[0])
+    started, release = _delay_completion(node)
+    node._on_query(String(data="go to chair"))
+    try:
+        assert started.wait(3.)
+        if change == "load":
+            node._load_map(str(tmp_path))
+            assert not node.pipeline.object_map.objects and node._last_result is None
+        else:
+            node._on_pose_correction(correction_message(2, [25., 25.]))
+            assert obj.center[0] == pytest.approx(before + 25.)
+    finally:
+        release.set()
+    wait_for(lambda: node._grounding_outstanding == 0)
+    assert not any(outputs.values())
+
+
+@pytest.mark.parametrize("answer,expected", [("1", []), ("1, 2", [2])])
+def test_surrounded_object_has_no_approach_or_forwarded_goal(node_factory, answer, expected):
+    node = node_factory()
+    outputs = _map_for_grounding(node)
+    node.grounder.local_radius_m = 20.
+    bounds = [[-2., -2., 0., -.6, 2., 2.], [.6, -2., 0., 2., 2., 2.],
+              [-.6, .6, 0., .6, 2., 2.], [-.6, -2., 0., .6, -.6, 2.]]
+    for i, box in enumerate(bounds, 3):
+        node._last_result.objects.append(make_object(i, "cabinet", box))
+        node._last_result.scene_graph.node_ids.append(i)
+    node.grounder.client = SimpleNamespace(complete=lambda _: f"<answer>{answer}</answer>")
+    node._on_query(String(data="go to chair"))
+    wait_for(lambda: node._grounding_outstanding == 0)
+    payload = json.loads(outputs["answer"][0].data)
+    assert payload["target_ids"] == expected and payload["unresolved_ids"] == [1]
+    assert len(payload["goals"]) == len(payload["waypoints"]) == len(expected)
+    assert bool(payload["error"]) == (not expected)
+    assert len(outputs["nav2"]) == len(outputs["goal"]) == len(outputs["waypoints"]) == len(expected)
+    if expected:
+        assert outputs["nav2"][0].pose.position.x > 8.
 
 
 def test_runtime_tunable_grounding_parameters(node_factory):

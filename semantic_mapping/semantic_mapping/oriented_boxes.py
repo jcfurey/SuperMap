@@ -188,17 +188,17 @@ def fit_gravity_box(points, normals, reliable, planarity, weight, voxel_size, tr
     for b in range(36):
         phi = 2.*math.pi*b/36
         cx,cy = math.cos(phi),math.sin(phi)
-        score = float(w[x*cx+y*cy>=cutoff].sum())
+        score = float(w[x*cx+y*cy >= cutoff].sum())
         rank = (score, cx*gx+cy*gy)
         if rank > best:
             best, bx, by = rank, cx, cy
-    inside = x*bx+y*by>=cutoff
+    inside = x*bx+y*by >= cutoff
     sx,sy = float(w[inside]@x[inside]),float(w[inside]@y[inside])
     norm = math.hypot(sx,sy)
     if not norm:
         return _invalid(BoxStatus.AMBIGUOUS_DIRECTIONS, n, **stats)
     dot = np.clip(x*sx/norm+y*sy/norm,-1.,1.)
-    inside = dot>=cutoff
+    inside = dot >= cutoff
     mass = float(w[inside].sum())
     stats["inlier_fraction"] = min(1., mass/total)
     stats["angular_rms"] = float(np.sqrt(np.sum(w[inside]*(np.arccos(dot[inside])/4.)**2)/mass)) if mass else 0.
@@ -211,25 +211,25 @@ def fit_gravity_box(points, normals, reliable, planarity, weight, voxel_size, tr
         # C++ round is nearest, ties away from zero.
         shifts = math.copysign(math.floor(abs(delta)+.5),delta)
         yaw = _wrap(yaw+shifts*period,2.*math.pi)
-    center,dimensions=bounds_at_yaw(points,voxel_size,trim_percentile,yaw)
+    center,dimensions = bounds_at_yaw(points,voxel_size,trim_percentile,yaw)
     return BoxFit(BoxStatus.VALID,center,dimensions,yaw=yaw,supported_points=n,**stats)
 
 
 def bounds_at_yaw(points, voxel_size, trim_percentile, yaw):
     """Fit only measured extents in an established gravity-aligned basis."""
-    points=_points_array(points)
-    if (not len(points) or not np.isfinite(voxel_size) or voxel_size<=0
-            or not 0<=trim_percentile<50 or not math.isfinite(yaw)):
+    points = _points_array(points)
+    if (not len(points) or not np.isfinite(voxel_size) or voxel_size <= 0
+            or not 0 <= trim_percentile < 50 or not math.isfinite(yaw)):
         raise ValueError("invalid fixed-yaw bounds")
-    k=backend()
+    k = backend()
     if k is not None and hasattr(k,"gravity_obb_bounds"):
         return k.gravity_obb_bounds(points,voxel_size,trim_percentile,yaw)
     c,s = math.cos(yaw),math.sin(yaw)
     basis = np.array([[c,-s,0.],[s,c,0.],[0.,0.,1.]])
-    local=(points-points[0])@basis
-    lo,hi=np.percentile(local,[trim_percentile,100.-trim_percentile],axis=0)
-    center=points[0]+basis@((lo+hi)/2.)
-    dimensions=hi-lo+voxel_size*np.array([abs(c)+abs(s),abs(c)+abs(s),1.])
+    local = (points-points[0])@basis
+    lo,hi = np.percentile(local,[trim_percentile,100.-trim_percentile],axis=0)
+    center = points[0]+basis@((lo+hi)/2.)
+    dimensions = hi-lo+voxel_size*np.array([abs(c)+abs(s),abs(c)+abs(s),1.])
     return center,dimensions
 
 
@@ -263,65 +263,65 @@ class OrientedBoxCache:
         self.last_metrics = {}
 
     def evaluate(self, object_map, objects):
-        started=time.perf_counter()
-        metrics={"normal_ms":0.,"fit_ms":0.,"normal_recomputed":0,"fit_recomputed":0,"cache_hits":0,
+        started = time.perf_counter()
+        metrics = {"normal_ms":0.,"fit_ms":0.,"normal_recomputed":0,"fit_recomputed":0,"cache_hits":0,
                  "supported_points":0,"normal_points_recomputed":0,"valid":0,"evaluated":0}
-        fits={}
-        seen=set()
-        k=backend()
+        fits = {}
+        seen = set()
+        k = backend()
         for obj in objects:
             if (obj.status not in (ObjectStatus.ACTIVE,ObjectStatus.OCCLUDED)
                     or not object_map.has_trusted_geometry(obj)):
                 continue
             seen.add(obj.instance_id)
-            metrics["evaluated"]+=1
-            points, indices=object_map._box_points(obj, with_indices=True)
-            points=np.ascontiguousarray(points,dtype=np.float64)
-            n=len(points)
-            metrics["supported_points"]+=n
+            metrics["evaluated"] += 1
+            points, indices = object_map._box_points(obj, with_indices=True)
+            points = np.ascontiguousarray(points,dtype=np.float64)
+            n = len(points)
+            metrics["supported_points"] += n
             if not len(points) or not np.isfinite(points).all():
-                fits[obj.instance_id]=_invalid(BoxStatus.INVALID_INPUT,n)
+                fits[obj.instance_id] = _invalid(BoxStatus.INVALID_INPUT,n)
                 self.entries.pop(obj.instance_id,None)
                 continue
-            weights=np.ones(n)
-            if object_map.tracks_support and len(obj.point_support)==len(obj.points_world):
-                support=obj.point_support if indices is None else obj.point_support[indices]
-                weights=np.where(np.isfinite(support),np.clip(support,1.,4.),0.)
-            captures=obj.point_capture
-            capture_count=0
-            if len(captures)==len(obj.points_world):
-                anchors=captures if indices is None else captures[indices]
-                capture_count=int(len(np.unique(anchors[anchors>=0])))
-            key=(_digest(points),n,k,self.policy)
-            entry=self.entries.get(obj.instance_id)
-            previous=entry.previous_yaw if entry is not None else math.nan
-            fit_key=(key,_digest(weights),object_map.voxel_size,object_map.bbox_trim_percentile)
-            if entry is not None and fit_key==entry.fit_key:
-                metrics["cache_hits"]+=1
-                fit=entry.fit
+            weights = np.ones(n)
+            if object_map.tracks_support and len(obj.point_support) == len(obj.points_world):
+                support = obj.point_support if indices is None else obj.point_support[indices]
+                weights = np.where(np.isfinite(support),np.clip(support,1.,4.),0.)
+            captures = obj.point_capture
+            capture_count = 0
+            if len(captures) == len(obj.points_world):
+                anchors = captures if indices is None else captures[indices]
+                capture_count = int(len(np.unique(anchors[anchors >= 0])))
+            key = (_digest(points),n,k,self.policy)
+            entry = self.entries.get(obj.instance_id)
+            previous = entry.previous_yaw if entry is not None else math.nan
+            fit_key = (key,_digest(weights),object_map.voxel_size,object_map.bbox_trim_percentile)
+            if entry is not None and fit_key == entry.fit_key:
+                metrics["cache_hits"] += 1
+                fit = entry.fit
             else:
                 try:
-                    if entry is None or entry.key!=key:
-                        t=time.perf_counter()
-                        normals=object_normals(points,self.policy)
-                        metrics["normal_ms"]+=(time.perf_counter()-t)*1000.
-                        metrics["normal_recomputed"]+=1
-                        metrics["normal_points_recomputed"]+=n
+                    if entry is None or entry.key != key:
+                        t = time.perf_counter()
+                        normals = object_normals(points,self.policy)
+                        metrics["normal_ms"] += (time.perf_counter()-t)*1000.
+                        metrics["normal_recomputed"] += 1
+                        metrics["normal_points_recomputed"] += n
                     else:
-                        normals=entry.normals
-                    t=time.perf_counter()
-                    fit=fit_gravity_box(points,*normals[:3],weights,object_map.voxel_size,
+                        normals = entry.normals
+                    t = time.perf_counter()
+                    fit = fit_gravity_box(points,*normals[:3],weights,object_map.voxel_size,
                                          object_map.bbox_trim_percentile,self.policy,previous)
-                    metrics["fit_ms"]+=(time.perf_counter()-t)*1000.
-                    metrics["fit_recomputed"]+=1
-                    self.entries[obj.instance_id]=_CachedFit(key,normals,fit_key,fit,fit.yaw if fit.valid else previous)
+                    metrics["fit_ms"] += (time.perf_counter()-t)*1000.
+                    metrics["fit_recomputed"] += 1
+                    self.entries[obj.instance_id] = _CachedFit(key,normals,fit_key,fit,fit.yaw if fit.valid else previous)
                 except ValueError:
-                    fit=_invalid(BoxStatus.INVALID_INPUT,n)
+                    fit = _invalid(BoxStatus.INVALID_INPUT,n)
                     self.entries.pop(obj.instance_id,None)
-            fits[obj.instance_id]=replace(fit,capture_count=capture_count)
-            metrics["valid"]+=int(fit.valid)
+            fits[obj.instance_id] = replace(fit,capture_count=capture_count)
+            metrics["valid"] += int(fit.valid)
         for i in self.entries.keys()-seen:
             del self.entries[i]
-        metrics["total_ms"]=(time.perf_counter()-started)*1000.
-        self.last_metrics=metrics
+        metrics["total_ms"] = (time.perf_counter()-started)*1000.
+        self.last_metrics = metrics
         return fits

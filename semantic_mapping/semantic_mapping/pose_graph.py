@@ -120,6 +120,13 @@ class CaptureRegistry:
         self.next_id = 0
         self.max_captures = max_captures
 
+    def copy(self):
+        """Stage registrations and pruning independently, sharing immutable captures."""
+        registry = CaptureRegistry(self.max_captures)
+        registry.next_id = self.next_id
+        registry.captures = self.captures.copy()
+        return registry
+
     def to_record(self, field, used_ids):
         """Snapshot applied transforms, bound to one explicitly identified graph."""
         if not field.graph_id:
@@ -168,6 +175,18 @@ class CaptureRegistry:
         self.next_id += 1
         self.captures[ident] = Capture(float(stamp), int(session), rigid_transform(applied).copy())
         return ident
+
+    def unplaced(self, field, used_ids):
+        """Captures that cannot keep their original odometry session in this revision."""
+        invalid = set()
+        for ident in used_ids:
+            if ident < 0:
+                continue
+            capture = self.captures.get(ident)
+            if (capture is None or capture.session not in field.keyframes
+                    or field.session_for(capture.stamp) != capture.session):
+                invalid.add(ident)
+        return invalid
 
     def plan(self, field, used_ids, *, translation_tol=1e-5, rotation_tol=1e-6):
         """Return deltas and proposed replacements; commit only after geometry moves."""

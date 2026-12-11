@@ -14,8 +14,8 @@ pytestmark = pytest.mark.skipif(not hasattr(K, "CpuObjectDepthWorkspace"),
 
 @pytest.mark.parametrize("big", [False, True])
 @pytest.mark.parametrize("homogeneous", [False, True])
-def test_decode_organized_mixed_unaligned_ros_cloud(monkeypatch, big, homogeneous):
-    from sensor_msgs.msg import PointCloud2, PointField
+@pytest.mark.parametrize("ros", [False, True], ids=["buffer", "ros"])
+def test_decode_organized_mixed_unaligned_cloud(monkeypatch, big, homogeneous, ros):
     width, height, step, row = 3, 2, 19, 61
     record = struct.Struct((">" if big else "<") + "xfhdxxxx")
     raw = bytearray(height * row)
@@ -23,6 +23,16 @@ def test_decode_organized_mixed_unaligned_ros_cloud(monkeypatch, big, homogeneou
               (2., 8, np.inf), (-3.7, -32768, -.5), (4., 1, 3.25)]
     for i, value in enumerate(values):
         record.pack_into(raw, i // width * row + i % width * step, *value)
+    if not ros:
+        expected = np.array([record.unpack_from(raw, i // width * row + i % width * step) for i in (0, 1, 4, 5)])
+        if homogeneous:
+            expected = np.column_stack((expected, np.ones(len(expected))))
+        actual = K.decode_object_cloud(raw, width, height, step, row, [1, 5, 7], [7, 3, 8], big, homogeneous)
+        np.testing.assert_array_equal(expected.view(np.uint64), actual.view(np.uint64))
+        return
+    messages = pytest.importorskip("sensor_msgs.msg")
+    pytest.importorskip("sensor_msgs_py.point_cloud2")
+    PointCloud2, PointField = messages.PointCloud2, messages.PointField
     msg = PointCloud2(width=width, height=height, point_step=step, row_step=row,
                       is_bigendian=big, is_dense=True, data=array("B", raw),
                       fields=[PointField(name="z", offset=7, datatype=8, count=1),

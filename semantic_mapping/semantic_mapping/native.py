@@ -36,15 +36,24 @@ if annotation_backend not in ("cpu", "cuda"):
 _annotation_local = threading.local()
 
 
+def _cuda_annotation_enabled():
+    return (annotation_backend == "cuda" and os.environ.get("SUPERMAP_NATIVE_ANNOTATION", "1") != "0"
+            and os.environ.get("SUPERMAP_NATIVE_KERNELS", "1") != "0")
+
+
+def check_annotation_backend():
+    """Check the requested accelerator without allocating a workspace on the configuring thread."""
+    if _cuda_annotation_enabled() and (annotation_kernels is None or not hasattr(annotation_kernels, "CudaAnnotationWorkspace")
+                                      or not annotation_kernels.cuda_projection_available()):
+        raise RuntimeError("CUDA annotation requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
+
+
 def cuda_annotation_workspace():
     """Return a lazily constructed per-worker workspace or None for CPU/reference."""
-    if (annotation_backend != "cuda" or os.environ.get("SUPERMAP_NATIVE_ANNOTATION", "1") == "0"
-            or os.environ.get("SUPERMAP_NATIVE_KERNELS", "1") == "0"):
+    if not _cuda_annotation_enabled():
         return None
     if not hasattr(_annotation_local, "workspace"):
-        if (annotation_kernels is None or not hasattr(annotation_kernels, "CudaAnnotationWorkspace")
-                or not annotation_kernels.cuda_projection_available()):
-            raise RuntimeError("CUDA annotation requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
+        check_annotation_backend()
         _annotation_local.workspace = annotation_kernels.CudaAnnotationWorkspace()
     return _annotation_local.workspace
 
@@ -96,7 +105,7 @@ def new_cuda_persistent_workspace():
     if (not hasattr(persistent_kernels, "CudaPersistentWorkspace")
             or not persistent_kernels.cuda_projection_available()):
         raise RuntimeError("CUDA persistent geometry requested but unavailable; select cpu or build SUPERMAP_ENABLE_CUDA=ON")
-    return persistent_kernels.CudaPersistentWorkspace(gpu_halo=persistent_geometry=="cuda")
+    return persistent_kernels.CudaPersistentWorkspace(gpu_halo=persistent_geometry == "cuda")
 
 
 def cuda_persistent_workspace():

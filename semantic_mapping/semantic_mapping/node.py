@@ -170,8 +170,8 @@ def _ray_distance_for_clearance(half: np.ndarray, direction: np.ndarray, standof
 
 
 def approach_pose(bbox, robot_xy=None, standoff: float = 0.6, obstacles=(), clearance: float = 0.2,
-                  num_directions: int = 16) -> tuple[float, float, float]:
-    """A reachable goal next to an object rather than its (occupied) centroid.
+                  num_directions: int = 16) -> tuple[float, float, float] | None:
+    """Find a goal next to an object that clears the mapped obstacles.
 
     Returns ``(x, y, yaw)``: a point ``standoff`` metres outside the object's
     footprint, facing the object's centre. The approach direction is the one
@@ -182,7 +182,7 @@ def approach_pose(bbox, robot_xy=None, standoff: float = 0.6, obstacles=(), clea
     footprint overlaps the target (a mug's table) are merged into it, so the
     goal lands beside the supporting furniture instead of on it. Obstacles
     wider than ``_MAX_SUPPORT_EXTENT_M`` (floors) are ignored. If every
-    direction is blocked, the first candidate is returned.
+    direction is blocked, return None.
     """
     target = _footprint(bbox)
     center = np.array([(target[0] + target[2]) / 2.0, (target[1] + target[3]) / 2.0])
@@ -214,17 +214,13 @@ def approach_pose(bbox, robot_xy=None, standoff: float = 0.6, obstacles=(), clea
         angles = faces + [k * step for k in range(int(num_directions)) if not any(
             abs(math.remainder(k * step - f, 2 * math.pi)) < 1e-9 for f in faces)]
 
-    first = None
     for angle in angles:
         direction = np.array([math.cos(angle), math.sin(angle)])
         goal = box_center + direction * _ray_distance_for_clearance(half, direction, standoff)
         yaw = math.atan2(center[1] - goal[1], center[0] - goal[0])
-        candidate = (float(goal[0]), float(goal[1]), float(yaw))
-        if first is None:
-            first = candidate
         if not any(b[0] <= goal[0] <= b[2] and b[1] <= goal[1] <= b[3] for b in blockers):
-            return candidate
-    return first
+            return float(goal[0]), float(goal[1]), float(yaw)
+    return None
 
 
 class _ScanRing:
@@ -310,7 +306,15 @@ class _GroundingOutcome:
     goals: list[tuple[float, float, float, float]] = field(default_factory=list)
     """Approach poses ``(x, y, z, yaw)`` in the world frame, one per resolved target."""
     response: str = ""
-    result: GroundingResult | None = None
+
+
+@dataclass
+class _GroundingAction:
+    """Shared by the accept, cancel, execute and dispatch callbacks under the node lock."""
+
+    request: object
+    epoch: int
+    cancelled: bool = False
 
 
 @dataclass
@@ -328,7 +332,7 @@ class _GroundingJob:
     """Callable(stage) publishing action feedback, or None for topic queries."""
     on_done: object = None
     done: threading.Event = field(default_factory=threading.Event)
-    cancelled: bool = False
+    action: _GroundingAction | None = None
     outcome: _GroundingOutcome | None = None
 
 
@@ -423,7 +427,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         for name,value in vars(structural_landmarks.StructuralPolicy()).items():
             d("structural_"+name,value,"Structural review policy: "+name)
         for name,value in vars(landmarks.LandmarkPolicy()).items():
-            d("landmark_"+name,list(value) if name=="static_labels" else value,"O4 review policy: "+name)
+            d("landmark_"+name,list(value) if name == "static_labels" else value,"O4 review policy: "+name)
         for name,value in vars(persistent_obb.ObbTemporalPolicy()).items():
             d("obb_"+name,value,"Persistent oriented box policy: "+name)
         for name, value in vars(oriented_boxes.ObbPolicy()).items():
@@ -655,24 +659,24 @@ class SemanticMappingNode(AutostartLifecycleNode):
         if self._object_box_mode not in ("aabb", "normal_obb_shadow", "normal_obb"):
             raise ValueError("object_box_mode must be aabb, normal_obb_shadow, or normal_obb")
         self._obb_cache = None
-        self._obb_show_history=bool(self._param("obb_show_history"))
-        if self._object_box_mode!="aabb":
-            normal_policy=oriented_boxes.ObbPolicy(
+        self._obb_show_history = bool(self._param("obb_show_history"))
+        if self._object_box_mode != "aabb":
+            normal_policy = oriented_boxes.ObbPolicy(
                 **{name:self._param("obb_"+name) for name in vars(oriented_boxes.ObbPolicy())})
-            if self._object_box_mode=="normal_obb_shadow":
-                self._obb_cache=oriented_boxes.OrientedBoxCache(normal_policy)
+            if self._object_box_mode == "normal_obb_shadow":
+                self._obb_cache = oriented_boxes.OrientedBoxCache(normal_policy)
             else:
-                temporal=persistent_obb.ObbTemporalPolicy(
+                temporal = persistent_obb.ObbTemporalPolicy(
                     **{name:self._param("obb_"+name) for name in vars(persistent_obb.ObbTemporalPolicy())})
                 self.pipeline.enable_persistent_obb(normal_policy,temporal,persistent_obb.ObbContext(self.world_frame))
-            self.get_logger().info("Normal-aligned object boxes ("+self._object_box_mode+"): "+
-                ("native CPU" if oriented_boxes.backend() is not None else "reference CPU")+
+            self.get_logger().info("Normal-aligned object boxes (" + self._object_box_mode + "): " +
+                ("native CPU" if oriented_boxes.backend() is not None else "reference CPU") +
                 "; fixed world-frame +Z, AABB association unchanged")
         if bool(self._param("landmark_review")):
-            if self._object_box_mode!="normal_obb" or not self._external_observation_topic or not self._correction_topic:
+            if self._object_box_mode != "normal_obb" or not self._external_observation_topic or not self._correction_topic:
                 raise ValueError("landmark_review requires normal_obb, external observations and pose graph corrections")
-            policy=landmarks.LandmarkPolicy(**{
-                name:tuple(self._param("landmark_"+name)) if name=="static_labels" else self._param("landmark_"+name)
+            policy = landmarks.LandmarkPolicy(**{
+                name:tuple(self._param("landmark_"+name)) if name == "static_labels" else self._param("landmark_"+name)
                 for name in vars(landmarks.LandmarkPolicy())})
             self.pipeline.enable_landmark_review(policy)
             self.get_logger().info("O4 independent landmark review enabled; localization feedback disabled")
@@ -680,9 +684,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
             self.pipeline.enable_structural_review(structural_landmarks.StructuralPolicy(**{
                 name:self._param("structural_"+name) for name in vars(structural_landmarks.StructuralPolicy())}))
             self.get_logger().info("O4.1 structural plane/edge shadow review enabled")
-        self._obb_marker_ids=set()
-        self._obb_reset_pending=True
-        self._obb_metrics={}
+        self._obb_marker_ids = set()
+        self._obb_reset_pending = True
+        self._obb_metrics = {}
         # Initialize the selected external rasterizer before subscribing.
         # In particular, CUDA context/stream startup should not consume a
         # qualified capture or block the first active observation callback.
@@ -736,7 +740,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         )
         self._grounding_jobs: queue.Queue[_GroundingJob | None] = queue.Queue()
         self._grounding_outstanding = 0
-        self._accepted_groundings: dict[int, tuple[int, object]] = {}
+        self._accepted_groundings: dict[int, _GroundingAction] = {}
         self._query_counter = 0
 
         self._stats = self._empty_stats()
@@ -1007,14 +1011,14 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self.obj_points_pub = self._publisher(PointCloud2, "obj_points_topic", _MAP_QOS)
         self.obj_boxes_pub = self._publisher(MarkerArray, "obj_boxes_topic", _MAP_QOS)
         self.obj_obb_pub = (self._publisher(MarkerArray, "obj_obb_topic", _MAP_QOS)
-                            if self._object_box_mode!="aabb" else None)
+                            if self._object_box_mode != "aabb" else None)
         self.obj_obb_details_pub = (self._publisher(String, "obj_obb_details_topic", _MAP_QOS)
-                                    if self._object_box_mode!="aabb" else None)
-        self.obj_obb_typed_pub=(self._publisher(Detection3DArray,"obj_obb_typed_topic",_MAP_QOS)
-                                if self._object_box_mode=="normal_obb" else None)
-        self.landmark_review_pub=(self._publisher(String,"landmark_review_topic",_MAP_QOS)
+                                    if self._object_box_mode != "aabb" else None)
+        self.obj_obb_typed_pub = (self._publisher(Detection3DArray,"obj_obb_typed_topic",_MAP_QOS)
+                                if self._object_box_mode == "normal_obb" else None)
+        self.landmark_review_pub = (self._publisher(String,"landmark_review_topic",_MAP_QOS)
                                   if self.pipeline._landmark_tracker is not None else None)
-        self.structural_review_pub=(self._publisher(String,"structural_review_topic",_MAP_QOS)
+        self.structural_review_pub = (self._publisher(String,"structural_review_topic",_MAP_QOS)
                                     if self.pipeline._structural_tracker is not None else None)
         self.objects_pub = self._publisher(Detection3DArray, "objects_topic", _MAP_QOS)
         self.annotated_image_pub = self._publisher(Image, "annotated_image_topic", _IMAGE_QOS)
@@ -1042,7 +1046,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
             self, GroundInstruction, "~/ground_instruction",
             execute_callback=self._execute_ground_instruction,
             goal_callback=self._on_ground_goal,
-            cancel_callback=lambda goal_handle: CancelResponse.ACCEPT,
+            cancel_callback=self._on_ground_cancel,
             callback_group=self._query_group)
 
     def _setup_diagnostics(self) -> None:
@@ -1090,11 +1094,11 @@ class SemanticMappingNode(AutostartLifecycleNode):
             stat.add(phase,f"{value:.3f}")
         for key, value in getattr(self, "_obb_metrics", {}).items():
             stat.add("obb_" + key, str(value))
-        tracker=getattr(getattr(self,"pipeline",None),"_landmark_tracker",None)
+        tracker = getattr(getattr(self,"pipeline",None),"_landmark_tracker",None)
         if tracker is not None:
             for key,value in tracker.last_metrics.items():
                 stat.add("landmark_"+key,str(value))
-        tracker=getattr(getattr(self,"pipeline",None),"_structural_tracker",None)
+        tracker = getattr(getattr(self,"pipeline",None),"_structural_tracker",None)
         if tracker is not None:
             for key,value in tracker.last_metrics.items():
                 stat.add("structural_"+key,str(value))
@@ -1143,19 +1147,20 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._last_input_stamp = self._last_detector_stamp = self._last_publish_stamp = -float("inf")
         self._last_external_cloud_stamp = -float("inf")
         self._last_capture_session = None
-        if getattr(self, "_object_box_mode", "aabb")!="aabb":
+        if getattr(self, "_object_box_mode", "aabb") != "aabb":
             if self._obb_cache is not None:
                 self._obb_cache.clear()
-            tracker=getattr(getattr(self,"pipeline",None),"_obb_tracker",None)
+            tracker = getattr(getattr(self,"pipeline",None),"_obb_tracker",None)
             if tracker is not None:
                 tracker.clear()
             self._obb_marker_ids.clear()
-            self._obb_reset_pending=True
-            self._obb_metrics={}
+            self._obb_reset_pending = True
+            self._obb_metrics = {}
 
     def _restart_clock_epoch(self) -> None:
         """Time went backwards: forget queued input and let the pipeline accept the new
         epoch, rebasing the map's stamps the same way it does after a map load. Caller holds the lock."""
+        self._grounding_epoch += 1
         self._reset_input_state()
         self.pipeline.begin_new_epoch()
         self.pipeline.clear_pose_provenance()
@@ -1183,9 +1188,9 @@ class SemanticMappingNode(AutostartLifecycleNode):
             snapshot = copy.copy(self.pipeline)
             snapshot.object_map = copy.deepcopy(self.pipeline.object_map)
             if self.pipeline._landmark_tracker is not None:
-                snapshot._landmark_tracker=copy.deepcopy(self.pipeline._landmark_tracker)
+                snapshot._landmark_tracker = copy.deepcopy(self.pipeline._landmark_tracker)
             if self.pipeline._structural_tracker is not None:
-                snapshot._structural_tracker=copy.deepcopy(self.pipeline._structural_tracker)
+                snapshot._structural_tracker = copy.deepcopy(self.pipeline._structural_tracker)
             metadata = {"world_frame": self.world_frame}
             if self._pending_pose_provenance is not None:
                 metadata["pose_provenance"] = copy.deepcopy(self._pending_pose_provenance)
@@ -1199,7 +1204,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
         with self._lock:
             registry = CaptureRegistry()
             provenance = None
-            # Validate before the persistence layer commits the loaded objects.
+            # Keep the old map and its provenance paired through validation,
+            # resume and any correction needed to reach the current revision.
 
             def validate(header):
                 nonlocal registry, provenance
@@ -1215,27 +1221,32 @@ class SemanticMappingNode(AutostartLifecycleNode):
                         provenance, self._correction_field):
                     raise ValueError("saved map belongs to a different pose graph")
                 registry = CaptureRegistry.from_record(provenance)
-                field = self._correction_field
-                if field is not None and field.revision >= provenance["revision"] and any(
-                        field.session_for(c.stamp) != c.session or c.session not in field.keyframes
-                        for c in registry.captures.values()):
-                    raise ValueError("saved captures disagree with the graph's odometry sessions")
-            header = self.pipeline.load(path, validate_header=validate)
-            self._capture_registry = registry
-            self._pending_pose_provenance = provenance
+
+            candidate = self.pipeline.for_restore()
+            candidate.load(path, validate_header=validate)
             if provenance is None:
-                self.pipeline.clear_pose_provenance()
+                candidate.clear_pose_provenance()
             elif (self._correction_field is not None
                     and self._correction_field.revision >= provenance["revision"]):
-                self._restore_pose_provenance(self._correction_field)
+                self._restore_pose_provenance(candidate, registry, provenance, self._correction_field)
+                provenance = None
+            self.pipeline = candidate
+            self._capture_registry = registry
+            self._pending_pose_provenance = provenance
+            self._grounding_epoch += 1
             self._last_result = None  # the next frame re-derives the graph from the restored map
             self._reset_input_state()
             self._published_marker_ids = set()
             self._marker_reset_pending = True
             self._cloud_signature = None
+            message = f"restored {len(candidate.object_map.objects)} instances from {path}"
             if self._active:
-                self._publish_marker_reset()
-        return f"restored {header['num_instances']} instances from {path}"
+                try:
+                    self._publish_marker_reset()
+                except Exception as exc:  # noqa: BLE001 - the map is already committed
+                    self._count_failure("map marker reset", exc)
+                    message += ". Visualization marker reset failed and will retry on the next published frame."
+        return message
 
     def _publish_marker_reset(self) -> None:
         header = Header(stamp=self.get_clock().now().to_msg(), frame_id=self.world_frame)
@@ -1407,16 +1418,19 @@ class SemanticMappingNode(AutostartLifecycleNode):
 
     def _publish_topic_answer(self, job: _GroundingJob) -> None:
         outcome = job.outcome
-        payload = outcome.result.to_dict() if outcome.result is not None else {
-            "instruction": job.instruction, "target_ids": [], "waypoints": [], "unresolved_ids": [],
-            "response": outcome.response, "error": outcome.message}
-        payload["request_id"] = job.request_id
-        payload["goals"] = [list(goal) for goal in outcome.goals]
+        payload = {
+            "request_id": job.request_id, "instruction": job.instruction,
+            "target_ids": outcome.target_ids, "unresolved_ids": outcome.unresolved_ids,
+            "waypoints": [job.request.centers_by_id[i].tolist() for i in outcome.target_ids],
+            "goals": outcome.goals, "response": outcome.response,
+            "error": None if outcome.success else outcome.message,
+        }
         self.answer_pub.publish(String(data=json.dumps(payload)))
 
     def _grounding_current(self, job: _GroundingJob) -> bool:
         """Caller holds the lifecycle lock through any resulting output."""
-        return self._active and self._configured and job.epoch == self._grounding_epoch and not job.cancelled
+        return (self._active and self._configured and job.epoch == self._grounding_epoch
+                and (job.action is None or not job.action.cancelled))
 
     def _grounding_loop(self, stop_event: threading.Event, jobs: queue.Queue) -> None:
         while not stop_event.is_set():
@@ -1429,14 +1443,14 @@ class SemanticMappingNode(AutostartLifecycleNode):
             try:
                 with self._lock:
                     if not self._grounding_current(job):
-                        job.outcome = _GroundingOutcome(False, "grounding invalidated by lifecycle transition")
+                        job.outcome = _GroundingOutcome(False, "grounding invalidated by map or lifecycle change")
                         continue
                     grounder = self.grounder
                     self._send_feedback(job, "querying")
                 result = grounder.complete(job.request)
                 with self._lock:
                     if stop_event.is_set() or not self._grounding_current(job):
-                        job.outcome = _GroundingOutcome(False, "grounding invalidated by lifecycle transition")
+                        job.outcome = _GroundingOutcome(False, "grounding invalidated by map or lifecycle change")
                         continue
                     self._send_feedback(job, "parsing")
                     job.outcome = self._finish_grounding(job, result)
@@ -1447,6 +1461,10 @@ class SemanticMappingNode(AutostartLifecycleNode):
                         self._count_failure("grounding", exc)
             finally:
                 with self._lock:
+                    # Close the cancellation window under the same lock as
+                    # dispatch. Once removed, a late cancel must be rejected.
+                    if job.action is not None:
+                        self._accepted_groundings.pop(id(job.action.request), None)
                     if not stop_event.is_set() and self._grounding_current(job) and job.outcome is not None:
                         try:
                             if job.on_done is not None:
@@ -1459,7 +1477,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
 
     @staticmethod
     def _send_feedback(job: _GroundingJob, stage: str) -> None:
-        if job.feedback is not None and not job.cancelled:
+        if job.feedback is not None and (job.action is None or not job.action.cancelled):
             try:
                 job.feedback(stage)
             except Exception:  # noqa: BLE001 - the goal may have been cancelled meanwhile
@@ -1470,7 +1488,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
             self.get_logger().warning(f"grounding '{job.instruction}': {result.error}")
         else:
             self.get_logger().info(f"grounding '{job.instruction}' -> instances {result.target_ids}")
-        goals, labels, targets = [], [], []
+        goals, labels, targets, blocked = [], [], [], []
         for target in result.target_ids if result.ok else []:
             if target not in job.request.centers_by_id or target in result.unresolved_ids:
                 continue
@@ -1478,16 +1496,20 @@ class SemanticMappingNode(AutostartLifecycleNode):
             if bbox is None:
                 continue
             others = [b for i, b in job.obstacles.items() if i != target]
-            x, y, yaw = approach_pose(bbox, job.robot_xy, self._goal_standoff_m, others, self._goal_clearance_m)
+            approach = approach_pose(bbox, job.robot_xy, self._goal_standoff_m, others, self._goal_clearance_m)
+            if approach is None:
+                blocked.append(target)
+                continue
+            x, y, yaw = approach
             goals.append((x, y, job.goal_z, yaw))
             labels.append(job.labels.get(target, ""))
             targets.append(target)
         ok = result.error is None and bool(goals)
-        message = result.error or ("" if goals else "no answered instance is in the map")
-        return _GroundingOutcome(ok, message or f"{len(goals)} goals",
+        failure = "no clear approach to target" if blocked else "no answered instance is in the map"
+        return _GroundingOutcome(ok, f"{len(goals)} goals" if ok else result.error or failure,
                                  target_ids=targets,
-                                 target_labels=labels, unresolved_ids=list(result.unresolved_ids),
-                                 goals=goals, response=result.response, result=result)
+                                 target_labels=labels, unresolved_ids=[*result.unresolved_ids, *blocked],
+                                 goals=goals, response=result.response)
 
     def _goal_poses(self, outcome: _GroundingOutcome) -> list[PoseStamped]:
         header = Header(stamp=self.get_clock().now().to_msg(), frame_id=self.world_frame)
@@ -1541,10 +1563,18 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 self.get_logger().warning("grounding queue full; goal rejected", throttle_duration_sec=5.0)
                 return GoalResponse.REJECT
             # rclpy gives the same request to the goal callback and goal
-            # handle. Retain it until execution so acceptance cannot cross
+            # handle. Retain it until dispatch so acceptance cannot cross
             # deactivation/reactivation (or a whole new configuration).
-            self._accepted_groundings[id(goal_request)] = (self._grounding_epoch, goal_request)
+            self._accepted_groundings[id(goal_request)] = _GroundingAction(goal_request, self._grounding_epoch)
             return GoalResponse.ACCEPT
+
+    def _on_ground_cancel(self, goal_handle) -> CancelResponse:
+        with self._lock:
+            action = self._accepted_groundings.get(id(goal_handle.request))
+            if action is None or action.epoch != self._grounding_epoch:
+                return CancelResponse.REJECT
+            action.cancelled = True
+            return CancelResponse.ACCEPT
 
     def _execute_ground_instruction(self, goal_handle):
         goal = goal_handle.request
@@ -1553,42 +1583,55 @@ class SemanticMappingNode(AutostartLifecycleNode):
         def feedback(stage: str) -> None:
             goal_handle.publish_feedback(GroundInstruction.Feedback(stage=stage))
 
+        job = None
         with self._lock:
-            accepted = self._accepted_groundings.pop(id(goal), None)
-            if accepted is None or not self._active or accepted[0] != self._grounding_epoch:
-                if accepted is not None:
-                    self._release_grounding_slot()
-                result.message = "grounding invalidated by lifecycle transition"
-                goal_handle.abort()
-                return result
-            try:
-                feedback("serializing")
-                job = self._prepare_grounding(goal.instruction.strip(), uuid.UUID(bytes=bytes(goal_handle.goal_id.uuid)).hex,
-                                              local_radius_m=goal.local_radius_m, feedback=feedback)
-            except Exception as exc:  # noqa: BLE001 - _GroundingUnavailable or a serialization error
+            action = self._accepted_groundings.get(id(goal))
+            if action is not None and action.cancelled:
+                self._accepted_groundings.pop(id(goal))
                 self._release_grounding_slot()
-                if not isinstance(exc, _GroundingUnavailable):
-                    self._count_failure("grounding", exc)
-                result.success, result.message = False, str(exc)
+            elif action is None or not self._active or action.epoch != self._grounding_epoch:
+                if action is not None:
+                    self._accepted_groundings.pop(id(goal))
+                    self._release_grounding_slot()
+                result.message = "grounding invalidated by map or lifecycle change"
                 goal_handle.abort()
                 return result
-            self._grounding_jobs.put(job)
-            feedback("queued")
-        while not job.done.wait(0.05):
-            if goal_handle.is_cancel_requested:
-                job.cancelled = True  # a running model call finishes in the background and is discarded
-                goal_handle.canceled()
-                result.message = "canceled"
-                return result
-            with self._lock:
-                if not self._grounding_current(job):
-                    job.cancelled = True
+            else:
+                try:
+                    feedback("serializing")
+                    job = self._prepare_grounding(goal.instruction.strip(), uuid.UUID(bytes=bytes(goal_handle.goal_id.uuid)).hex,
+                                                  local_radius_m=goal.local_radius_m, feedback=feedback)
+                except Exception as exc:  # noqa: BLE001 - _GroundingUnavailable or a serialization error
+                    self._accepted_groundings.pop(id(goal))
+                    self._release_grounding_slot()
+                    if not isinstance(exc, _GroundingUnavailable):
+                        self._count_failure("grounding", exc)
+                    result.success, result.message = False, str(exc)
                     goal_handle.abort()
-                    result.message = "grounding invalidated by lifecycle transition"
                     return result
+                job.action = action
+                self._grounding_jobs.put(job)
+                feedback("queued")
+        while job is not None and not job.done.wait(0.05):
+            with self._lock:
+                if action.cancelled:
+                    break
+                if not self._grounding_current(job):
+                    goal_handle.abort()
+                    result.message = "grounding invalidated by map or lifecycle change"
+                    return result
+        if action.cancelled:
+            # rclpy enters CANCELING just after our cancel callback returns.
+            # Do not hold the dispatch lock while that transition completes.
+            while rclpy.ok(context=self.context) and goal_handle.is_active and not goal_handle.is_cancel_requested:
+                time.sleep(0.001)
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+            result.message = "canceled"
+            return result
         with self._lock:
             outcome = (job.outcome or _GroundingOutcome(False, "grounding did not complete")) \
-                if self._grounding_current(job) else _GroundingOutcome(False, "grounding invalidated by lifecycle transition")
+                if self._grounding_current(job) else _GroundingOutcome(False, "grounding invalidated by map or lifecycle change")
         poses = self._goal_poses(outcome)
         result.success, result.message = outcome.success, outcome.message
         result.target_ids = [int(i) for i in outcome.target_ids if int(i) >= 0]
@@ -1597,9 +1640,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         result.goals = poses
         result.path = Path(header=poses[0].header if poses else Header(frame_id=self.world_frame), poses=poses)
         result.response = outcome.response
-        if goal_handle.is_cancel_requested:
-            goal_handle.canceled()
-        elif outcome.success:
+        if outcome.success:
             goal_handle.succeed()
         else:
             goal_handle.abort()
@@ -1615,24 +1656,20 @@ class SemanticMappingNode(AutostartLifecycleNode):
             raise ValueError("external observation requires an explicit finite unit quaternion")
         return rigid_transform(_transform_msg_to_se3(transform))
 
-    def _restore_pose_provenance(self, field):
+    @staticmethod
+    def _restore_pose_provenance(pipeline, registry, record, field):
         """Reattach saved captures only to their original graph."""
-        record = self._pending_pose_provenance
-        if record is None:
-            return False
-        if not self._capture_registry.matches_graph(record, field):
+        if not registry.matches_graph(record, field):
             raise ValueError("saved map belongs to a different pose graph")
         if field.revision < record["revision"]:
             raise CaptureNotPlaced("waiting for the saved graph revision or newer")
-        if any(field.session_for(c.stamp) != c.session or c.session not in field.keyframes
-               for c in self._capture_registry.captures.values()):
+        if registry.unplaced(field, registry.captures):
             raise ValueError("saved captures disagree with the graph's odometry sessions")
-        delta, replacements = self._capture_registry.plan(field, self.pipeline.used_captures())
-        changed = self.pipeline.apply_pose_corrections(delta,obb_context=persistent_obb.ObbContext(
-            field.world_frame,field.graph_id,int(field.revision)))
-        self._capture_registry.commit(replacements, self.pipeline.used_captures())
-        self._pending_pose_provenance = None
-        return changed
+        delta, replacements = registry.plan(field, pipeline.used_captures())
+        changed = pipeline.apply_pose_corrections(delta, obb_context=persistent_obb.ObbContext(
+            field.world_frame, field.graph_id, int(field.revision)))
+        registry.commit(replacements, pipeline.used_captures())
+        return changed, len(delta)
 
     def _on_pose_correction(self, msg: PoseGraphCorrection) -> None:
         """Correct already-fused geometry, boxes and history under the normal map lock."""
@@ -1649,40 +1686,45 @@ class SemanticMappingNode(AutostartLifecycleNode):
                         or self._pending_pose_provenance is not None and not
                         self._capture_registry.matches_graph(self._pending_pose_provenance, field)):
                     self._pose_graph_blocked = True
-                    changed_review=False
+                    changed_review = False
                     for tracker in self.pipeline.review_trackers():
-                        changed_review=tracker.revoke_all("graph_mismatch") or changed_review
-                    if changed_review:self._publish_landmark_review()
+                        changed_review = tracker.revoke_all("graph_mismatch") or changed_review
+                    if changed_review:
+                        self._publish_landmark_review()
                     raise ValueError("different pose graph; refusing to mix capture provenance")
-                self._pose_graph_blocked = False
                 if previous is not None and field.revision <= previous.revision:
                     return
-                restoring=self._pending_pose_provenance is not None
-                restored = self._restore_pose_provenance(field)
-                restored_obb=restoring and self.pipeline._obb_correction_changed
-                restored_landmark=restoring and self.pipeline._landmark_correction_changed
-                canonical_captures=self.pipeline.used_captures(include_landmarks=False)
-                invalid_anchors=set()
-                for tracker in self.pipeline.review_trackers():
-                    for i in tracker.used_captures():
-                        capture=self._capture_registry.captures.get(i)
-                        if capture is None or field.session_for(capture.stamp)!=capture.session or capture.session not in field.keyframes:
-                            invalid_anchors.add(i)
-                delta, replacements = self._capture_registry.plan(
-                    field, self.pipeline.used_captures(), translation_tol=.005, rotation_tol=.0001)
-                # Retaining review-only anchors must not alter O3 or
-                # canonical correction decisions/counters.
-                canonical_delta={i:d for i,d in delta.items() if i in canonical_captures}
-                changed = self.pipeline.apply_pose_corrections(canonical_delta,obb_context=persistent_obb.ObbContext(
-                    field.world_frame,field.graph_id,int(field.revision)),landmark_invalid_anchors=invalid_anchors,
-                    review_deltas=delta) or restored
-                landmark_changed=restored_landmark or self.pipeline._landmark_correction_changed
-                obb_changed=restored_obb or self.pipeline._obb_correction_changed
-                self._capture_registry.commit(replacements, self.pipeline.used_captures())
+                canonical_captures = self.pipeline.used_captures(include_landmarks=False)
+                if self._capture_registry.unplaced(field, canonical_captures):
+                    self._pose_graph_blocked = True
+                    raise ValueError("pose graph revision cannot place existing object captures")
+                if self._pending_pose_provenance is not None:
+                    # A load starts with empty review trackers. Restore its
+                    # canonical anchors once, using the tighter resume tolerance.
+                    changed, corrected = self._restore_pose_provenance(
+                        self.pipeline, self._capture_registry, self._pending_pose_provenance, field)
+                else:
+                    invalid_anchors = set()
+                    for tracker in self.pipeline.review_trackers():
+                        invalid_anchors.update(self._capture_registry.unplaced(field, tracker.used_captures()))
+                    delta, replacements = self._capture_registry.plan(
+                        field, self.pipeline.used_captures(), translation_tol=.005, rotation_tol=.0001)
+                    # Review-only anchors must not affect canonical geometry or counters.
+                    canonical_delta = {i: d for i, d in delta.items() if i in canonical_captures}
+                    corrected = len(canonical_delta)
+                    changed = self.pipeline.apply_pose_corrections(
+                        canonical_delta, obb_context=persistent_obb.ObbContext(field.world_frame, field.graph_id, field.revision),
+                        landmark_invalid_anchors=invalid_anchors, review_deltas=delta)
+                    self._capture_registry.commit(replacements, self.pipeline.used_captures())
+                landmark_changed = self.pipeline._landmark_correction_changed
+                obb_changed = self.pipeline._obb_correction_changed
                 self._correction_field = field
+                self._pending_pose_provenance = None
+                self._pose_graph_blocked = False
                 if changed:
+                    self._grounding_epoch += 1
                     self._pose_graph_rebuilds += 1
-                    self._pose_graph_corrected_captures += len(canonical_delta)
+                    self._pose_graph_corrected_captures += corrected
                 if changed or obb_changed:
                     if self._last_result is not None:
                         self._last_result.scene_graph = self.pipeline.build_graph()
@@ -1775,7 +1817,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
                 if (self.pipeline._landmark_tracker is not None and capture is not None
                         and msg.has_scan_quality and msg.registration_consistent and msg.detections_evaluated):
                     # Real source returns, not back-projected/fill-completed depth.
-                    observation.landmark_scan=landmarks.LandmarkScan(
+                    observation.landmark_scan = landmarks.LandmarkScan(
                         int(msg.cloud.header.stamp.sec)*10**9+int(msg.cloud.header.stamp.nanosec),
                         msg.cloud.header.frame_id,int(capture[1]),world_from_cloud,
                         homogeneous[:,:3],points,depth,float(msg.sensor_motion_bound))
@@ -2251,7 +2293,7 @@ class SemanticMappingNode(AutostartLifecycleNode):
         self._publish_objects(header, displayed)
         if self.obj_obb_pub is not None:
             try:
-                if self._object_box_mode=="normal_obb":
+                if self._object_box_mode == "normal_obb":
                     self._publish_persistent_oriented_boxes(header,displayed)
                 else:
                     self._publish_oriented_boxes(header, displayed)
@@ -2434,29 +2476,29 @@ class SemanticMappingNode(AutostartLifecycleNode):
             "objects": details}, allow_nan=False)))
         self._obb_marker_ids = valid_ids
 
-    def _publish_persistent_oriented_boxes(self,header:Header,displayed:list)->None:
+    def _publish_persistent_oriented_boxes(self,header:Header,displayed:list) -> None:
         """Versioned observed-envelope output; typed current only, never landmark-qualified."""
         from semantic_mapping.persistent_obb import ObbPhase
-        objects=list(displayed)
+        objects = list(displayed)
         if self._obb_show_history:
-            present={o.instance_id for o in objects}
+            present = {o.instance_id for o in objects}
             objects.extend(o for o in self.pipeline.object_map.objects.values()
                            if o.instance_id not in present and o.obb_state is not None)
-        markers=MarkerArray()
-        typed=Detection3DArray(header=header)
+        markers = MarkerArray()
+        typed = Detection3DArray(header=header)
         if self._obb_reset_pending:
             markers.markers.append(Marker(header=header,action=Marker.DELETEALL))
             self._obb_marker_ids.clear()
-            self._obb_reset_pending=False
-        colors={ObbPhase.CURRENT:(.12,.95,1.,.95),ObbPhase.RETAINED:(.25,.55,1.,.8),
+            self._obb_reset_pending = False
+        colors = {ObbPhase.CURRENT:(.12,.95,1.,.95),ObbPhase.RETAINED:(.25,.55,1.,.8),
                 ObbPhase.PROVISIONAL:(1.,.72,.12,.9),ObbPhase.HISTORICAL:(.65,.65,.65,.55)}
-        details=[];shown=set()
+        details = [];shown = set()
         for obj in objects:
-            state=obj.obb_state
+            state = obj.obb_state
             if state is None:
                 continue
-            phase=state.phase
-            estimate=(state.candidate if phase==ObbPhase.PROVISIONAL else
+            phase = state.phase
+            estimate = (state.candidate if phase == ObbPhase.PROVISIONAL else
                       state.estimate if state.placement_valid else None)
             # Independent map state metadata, including the last accepted
             # estimate if the candidate is waiting for confirmation.
@@ -2467,41 +2509,41 @@ class SemanticMappingNode(AutostartLifecycleNode):
                             "dimensions":list(estimate.dimensions) if estimate else None,
                             "yaw":estimate.yaw if estimate else None,"localization_qualified":False})
             if (estimate is None or phase not in colors or
-                    (phase==ObbPhase.HISTORICAL and not self._obb_show_history) or
-                    (phase!=ObbPhase.PROVISIONAL and not state.placement_valid)):
+                    (phase == ObbPhase.HISTORICAL and not self._obb_show_history) or
+                    (phase != ObbPhase.PROVISIONAL and not state.placement_valid)):
                 continue
-            i=obj.instance_id;shown.add(i)
-            if estimate.context.world_frame!=header.frame_id:
+            i = obj.instance_id;shown.add(i)
+            if estimate.context.world_frame != header.frame_id:
                 shown.discard(i)
                 continue
-            marker=Marker(header=header,ns="observed_obb",id=i,type=Marker.LINE_LIST,action=Marker.ADD)
-            marker.pose.position.x,marker.pose.position.y,marker.pose.position.z=estimate.center
+            marker = Marker(header=header,ns="observed_obb",id=i,type=Marker.LINE_LIST,action=Marker.ADD)
+            marker.pose.position.x,marker.pose.position.y,marker.pose.position.z = estimate.center
             (marker.pose.orientation.x,marker.pose.orientation.y,
-             marker.pose.orientation.z,marker.pose.orientation.w)=estimate.quaternion
-            marker.scale.x=.025
-            r,g,b,a=colors[phase];marker.color=ColorRGBA(r=r,g=g,b=b,a=a)
-            half=np.asarray(estimate.dimensions)/2.
-            corners=[Point(x=float(x*half[0]),y=float(y*half[1]),z=float(z*half[2]))
+             marker.pose.orientation.z,marker.pose.orientation.w) = estimate.quaternion
+            marker.scale.x = .025
+            r,g,b,a = colors[phase];marker.color = ColorRGBA(r=r,g=g,b=b,a=a)
+            half = np.asarray(estimate.dimensions)/2.
+            corners = [Point(x=float(x*half[0]),y=float(y*half[1]),z=float(z*half[2]))
                      for x in (-1,1) for y in (-1,1) for z in (-1,1)]
-            marker.points=[corners[k] for j in range(8) for axis in (1,2,4)
-                           if not j&axis for k in (j,j|axis)]
+            marker.points = [corners[k] for j in range(8) for axis in (1,2,4)
+                           if not j & axis for k in (j,j | axis)]
             markers.markers.append(marker)
-            center=Marker(header=header,ns="observed_centroid",id=i,type=Marker.SPHERE,action=Marker.ADD)
-            center.pose.position=marker.pose.position
-            center.pose.orientation.w=1.
-            center.scale.x=center.scale.y=center.scale.z=.10
-            center.color=marker.color
+            center = Marker(header=header,ns="observed_centroid",id=i,type=Marker.SPHERE,action=Marker.ADD)
+            center.pose.position = marker.pose.position
+            center.pose.orientation.w = 1.
+            center.scale.x = center.scale.y = center.scale.z = .10
+            center.color = marker.color
             markers.markers.append(center)
-            if (phase==ObbPhase.CURRENT and obj.status==ObjectStatus.ACTIVE and
+            if (phase == ObbPhase.CURRENT and obj.status == ObjectStatus.ACTIVE and
                     self.pipeline.object_map.has_trusted_geometry(obj)):
-                detection=Detection3D(header=header,id=str(i))
-                detection.bbox.center=marker.pose
-                detection.bbox.size.x,detection.bbox.size.y,detection.bbox.size.z=estimate.dimensions
+                detection = Detection3D(header=header,id=str(i))
+                detection.bbox.center = marker.pose
+                detection.bbox.size.x,detection.bbox.size.y,detection.bbox.size.z = estimate.dimensions
                 for label,score in sorted(obj.label_belief.items(),key=lambda p:p[1],reverse=True)[:_MAX_HYPOTHESES]:
-                    hypothesis=ObjectHypothesisWithPose()
-                    hypothesis.hypothesis.class_id=str(label)
-                    hypothesis.hypothesis.score=float(score)
-                    hypothesis.pose.pose=marker.pose
+                    hypothesis = ObjectHypothesisWithPose()
+                    hypothesis.hypothesis.class_id = str(label)
+                    hypothesis.hypothesis.score = float(score)
+                    hypothesis.pose.pose = marker.pose
                     detection.results.append(hypothesis)
                 typed.detections.append(detection)
         for i in sorted(self._obb_marker_ids-shown):
@@ -2513,8 +2555,8 @@ class SemanticMappingNode(AutostartLifecycleNode):
             "stamp":_stamp_to_seconds(header.stamp),
             "pose_graph_revision":self._correction_field.revision if self._correction_field else 0,
             "objects":details},allow_nan=False)))
-        self._obb_marker_ids=shown
-        self._obb_metrics=dict(self.pipeline._obb_tracker.last_metrics)
+        self._obb_marker_ids = shown
+        self._obb_metrics = dict(self.pipeline._obb_tracker.last_metrics)
 
     def _publish_objects(self, header: Header, displayed: list) -> None:
         """Typed map output (R12): one Detection3D per object, its box in the world frame."""

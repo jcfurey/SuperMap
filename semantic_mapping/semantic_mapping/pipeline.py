@@ -10,6 +10,7 @@ back the updated map and scene graph.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import time
 from dataclasses import dataclass, field, fields
@@ -481,33 +482,51 @@ class SemanticMappingPipeline:
         )
 
     def enable_persistent_obb(self, normal_policy, temporal_policy, context):
-        self._obb_tracker=persistent_obb.PersistentObbTracker(normal_policy,temporal_policy,context)
+        self._obb_tracker = persistent_obb.PersistentObbTracker(normal_policy,temporal_policy,context)
 
     def enable_landmark_review(self, policy):
         if self._obb_tracker is None:
             raise ValueError("landmark review requires persistent observed OBBs")
-        self._landmark_tracker=landmarks.LandmarkTracker(policy,self._obb_tracker.normal_policy,
+        self._landmark_tracker = landmarks.LandmarkTracker(policy,self._obb_tracker.normal_policy,
                                                          self._obb_tracker.context)
 
     def enable_structural_review(self,policy):
         if self._landmark_tracker is None:
             raise ValueError("structural review requires the O4 qualified scan path")
-        self._structural_tracker=structural_landmarks.StructuralTracker(
+        self._structural_tracker = structural_landmarks.StructuralTracker(
             policy,self._landmark_tracker.policy,self._obb_tracker.normal_policy,self._obb_tracker.context)
 
     def review_trackers(self):
         return tuple(t for t in (self._landmark_tracker,self._structural_tracker) if t is not None)
 
     # ------------------------------------------------------------ persistence
+    def for_restore(self) -> SemanticMappingPipeline:
+        """Isolate a pending ROS restore without reloading models or copying live geometry."""
+        candidate = copy.copy(self)
+        candidate.object_map = copy.copy(self.object_map)
+        candidate.object_map.objects = {}
+        candidate.object_map.stats = self.object_map.stats.copy()
+        candidate._camera_tracks = {}
+        candidate._source_tracks = {}
+        candidate._obb_correction_changed = candidate._landmark_correction_changed = False
+        tracker = self._obb_tracker
+        if tracker is not None:
+            candidate.enable_persistent_obb(tracker.normal_policy, tracker.temporal_policy, tracker.context)
+        if self._landmark_tracker is not None:
+            candidate.enable_landmark_review(self._landmark_tracker.policy)
+        if self._structural_tracker is not None:
+            candidate.enable_structural_review(self._structural_tracker.policy)
+        return candidate
+
     def save(self, path: str | Path, metadata: dict | None = None) -> Path:
         """Write the current map M_t to a directory (see :mod:`semantic_mapping.persistence`)."""
-        metadata={"frame_index": self._frame_index, **(metadata or {})}
+        metadata = {"frame_index": self._frame_index, **(metadata or {})}
         if self._landmark_tracker is not None:
             # Export a frozen review artifact, not a trusted resumable pose
             # factor. Loading a map deliberately starts the review afresh.
-            metadata["landmark_review"]=self._landmark_tracker.snapshot()
+            metadata["landmark_review"] = self._landmark_tracker.snapshot()
         if self._structural_tracker is not None:
-            metadata["structural_landmark_review"]=self._structural_tracker.snapshot()
+            metadata["structural_landmark_review"] = self._structural_tracker.snapshot()
         return persistence.save_map(self.object_map,path,metadata=metadata)
 
     def load(self, path: str | Path, resume: bool = True, validate_header=None) -> dict:
@@ -527,12 +546,20 @@ class SemanticMappingPipeline:
         way ages, Kalman time steps, re-identification age limits, and
         reconciliation gaps never see negative or mixed-epoch intervals.
         """
-        header = persistence.load_map(path, self.object_map, resume=resume, validate_header=validate_header)
+        # Rebuild bounds and parse the session counters before publishing any
+        # loaded instance, including for callers using the offline API.
+        candidate = copy.copy(self.object_map)
+        header = persistence.load_map(path, candidate, resume=resume, validate_header=validate_header)
+        frame_index = header.get("metadata", {}).get("frame_index", 0)
+        if type(frame_index) is not int or frame_index < 0:
+            raise ValueError("invalid saved frame index")
         if resume and self.config.geometry_cluster_voxel_m > 0:
-            for obj in self.object_map.objects.values():
-                if self.object_map.has_measured_geometry(obj) and obj.status != ObjectStatus.UNLOCALIZED:
-                    obj.bbox3d = self.object_map._instance_bbox(obj)
-        self._frame_index = int(header.get("metadata", {}).get("frame_index", 0))
+            for obj in candidate.objects.values():
+                if candidate.has_measured_geometry(obj) and obj.status != ObjectStatus.UNLOCALIZED:
+                    obj.bbox3d = candidate._instance_bbox(obj)
+        self.object_map.objects, self.object_map._next_id = candidate.objects, candidate._next_id
+        self.object_map.discard_prepared_evidence()
+        self._frame_index = frame_index
         if self._obb_tracker is not None:
             self._obb_tracker.clear()
         self.begin_new_epoch()
@@ -773,6 +800,7 @@ class SemanticMappingPipeline:
             filtered[mask] = np.where(selected, depth[mask], 0.0)
             depth = filtered
         completion_range = None
+        completion_stat = "mask_completions"
         if has_instance_mask and (contact or detection.label in cfg.mask_completion_labels):
             # Range for the silhouette from kept real returns only (before filling).
             kept = depth[mask]
@@ -780,20 +808,33 @@ class SemanticMappingPipeline:
             if kept.size >= cfg.mask_completion_min_returns:
                 if detection.label in cfg.mask_completion_labels:
                     completion_range = float(np.median(kept))
-                    self.object_map.stats["mask_completions"] += 1
             elif contact and plane is not None:
                 completion_range = self._ground_contact_range(mask, K, T_world_from_cam, plane, origin, image_height)
-                if completion_range is not None:
-                    self.object_map.stats["ground_contact_completions"] += 1
-        if self.config.depth_fill_radius_px > 0:
-            depth = self._fill_within(depth, mask, self.config.depth_fill_radius_px)
-        points_cam = back_project_depth(
-            K, depth, mask=mask, max_points=self.config.max_points_per_detection,
-            depth_mad_factor=self.config.mask_depth_mad_factor if has_instance_mask else 3.0,
-            depth_min_tolerance=self.config.mask_depth_min_tolerance_m if has_instance_mask else 0.05,
-            pixel_origin=origin,
-        )
+                completion_stat = "ground_contact_completions"
+
+        def project(readings):
+            return back_project_depth(
+                K, readings, mask=mask, max_points=cfg.max_points_per_detection,
+                depth_mad_factor=cfg.mask_depth_mad_factor if has_instance_mask else 3.0,
+                depth_min_tolerance=cfg.mask_depth_min_tolerance_m if has_instance_mask else 0.05,
+                pixel_origin=origin,
+            )
+
+        # Filled pixels and silhouette completion can refine an accepted
+        # shape, but cannot satisfy a multi-voxel measurement requirement.
+        points_cam = None
+        if cfg.min_geometry_voxels > 1 and (cfg.depth_fill_radius_px > 0 or completion_range is not None):
+            points_cam = project(depth)
+            measured = transform_points(T_world_from_cam, points_cam)
+            if not len(self.object_map.validated_measurement(measured)):
+                return np.zeros((0, 3))
+        if cfg.depth_fill_radius_px > 0:
+            depth = self._fill_within(depth, mask, cfg.depth_fill_radius_px)
+            points_cam = project(depth)
+        elif points_cam is None:
+            points_cam = project(depth)
         if completion_range is not None:
+            self.object_map.stats[completion_stat] += 1
             points_cam = np.concatenate((points_cam, self._complete_mask(
                 mask, depth, K, completion_range, cfg.max_points_per_detection - len(points_cam),
                 T_world_from_cam, plane, origin)))
@@ -858,44 +899,44 @@ class SemanticMappingPipeline:
             obj.box_capture = -1
             obj.box_corners = None
             obj.trajectory_capture = []
-            obj.obb_state=persistent_obb.clear_provenance(obj.obb_state)
+            obj.obb_state = persistent_obb.clear_provenance(obj.obb_state)
         if self._obb_tracker is not None:
             self._obb_tracker.clear()
-            self._obb_tracker.context=persistent_obb.ObbContext(self._obb_tracker.context.world_frame)
+            self._obb_tracker.context = persistent_obb.ObbContext(self._obb_tracker.context.world_frame)
 
         for tracker in self.review_trackers():
             tracker.clear()
-            tracker.context=self._obb_tracker.context
+            tracker.context = self._obb_tracker.context
 
     def _correct_landmarks(self,deltas,context,invalid_anchors,review_deltas=None):
-        self._landmark_correction_changed=False
+        self._landmark_correction_changed = False
         for tracker in self.review_trackers():
             try:
-                review_deltas=deltas if review_deltas is None else review_deltas
+                review_deltas = deltas if review_deltas is None else review_deltas
                 if tracker is self._structural_tracker:
-                    changed=tracker.correct(self.object_map,review_deltas,context,invalid_anchors)
+                    changed = tracker.correct(self.object_map,review_deltas,context,invalid_anchors)
                 else:
-                    changed=tracker.correct(self.object_map,set(review_deltas)|set(invalid_anchors),context)
-                self._landmark_correction_changed=changed or self._landmark_correction_changed
+                    changed = tracker.correct(self.object_map,set(review_deltas) | set(invalid_anchors),context)
+                self._landmark_correction_changed = changed or self._landmark_correction_changed
             except Exception:
-                self._landmark_correction_changed=(tracker.revoke_all("correction_review_error")
+                self._landmark_correction_changed = (tracker.revoke_all("correction_review_error")
                     or self._landmark_correction_changed)
 
     def apply_pose_corrections(self, deltas, *, obb_context=None, landmark_invalid_anchors=(),review_deltas=None):
         """Reproject each acquired point and temporal location without changing ID/evidence."""
         from semantic_mapping.pose_graph import apply_point_deltas
         from semantic_mapping import object_records
-        self._obb_correction_changed=False
-        self._landmark_correction_changed=False
+        self._obb_correction_changed = False
+        self._landmark_correction_changed = False
         if not deltas:
             if obb_context is not None:
                 for obj in self.object_map.objects.values():
-                    state=obj.obb_state
+                    state = obj.obb_state
                     if not persistent_obb.context_compatible(state,obb_context):
-                        obj.obb_state=persistent_obb.invalidate_context(state)
-                        self._obb_correction_changed=True
+                        obj.obb_state = persistent_obb.invalidate_context(state)
+                        self._obb_correction_changed = True
                 if self._obb_tracker is not None:
-                    self._obb_tracker.context=obb_context
+                    self._obb_tracker.context = obb_context
             self._correct_landmarks(deltas,obb_context,landmark_invalid_anchors,review_deltas)
             return False
         updates = []
@@ -924,31 +965,31 @@ class SemanticMappingPipeline:
                 if history_changed:
                     trajectory = [(t, center, status) for (t, _, status), center in zip(obj.trajectory, hist)]
                     changed = True
-            state=obj.obb_state
+            state = obj.obb_state
             if state is not None:
-                context=obb_context or (self._obb_tracker.context if self._obb_tracker is not None else
+                context = obb_context or (self._obb_tracker.context if self._obb_tracker is not None else
                     (state.estimate or state.candidate).context if (state.estimate or state.candidate) is not None else
                     persistent_obb.ObbContext())
-                corrected=dataclasses.replace(obj,points_world=points,bbox3d=box)
-                state=persistent_obb.stage_correction(obj,corrected,self.object_map,moved,deltas,context,self._obb_tracker)
+                corrected = dataclasses.replace(obj,points_world=points,bbox3d=box)
+                state = persistent_obb.stage_correction(obj,corrected,self.object_map,moved,deltas,context,self._obb_tracker)
             if changed or state is not obj.obb_state:
                 updates.append((obj, object_records.stage_points(obj, points), box, corners, trajectory,state,changed))
-        canonical_changed=False
+        canonical_changed = False
         for obj, records, box, corners, trajectory,state,changed in updates:
             if records is not None:
                 object_records.commit(obj, records)
             if changed:
                 obj.bbox3d, obj.box_corners, obj.trajectory = box, corners, trajectory
                 obj.motion_tracks.clear()
-                canonical_changed=True
+                canonical_changed = True
             if state is not obj.obb_state:
-                obj.obb_state=state
-                self._obb_correction_changed=True
+                obj.obb_state = state
+                self._obb_correction_changed = True
         if canonical_changed:
             self.object_map.discard_prepared_evidence()
         if self._obb_tracker is not None:
             if obb_context is not None:
-                self._obb_tracker.context=obb_context
+                self._obb_tracker.context = obb_context
             self._obb_tracker.clear()
         self._correct_landmarks(deltas,obb_context,landmark_invalid_anchors,review_deltas)
         return canonical_changed
@@ -984,9 +1025,9 @@ class SemanticMappingPipeline:
         self.object_map.camera_id = observation.camera_id
         self.object_map.allow_mask_geometry = observation.geometry_weight >= self.config.min_geometry_camera_weight
         self._rebase_stamps_for(observation.stamp)
-        landmark_priors=(self._landmark_tracker.priors(self.object_map)
+        landmark_priors = (self._landmark_tracker.priors(self.object_map)
                          if self._landmark_tracker is not None else None)
-        structural_priors=(self._structural_tracker.priors(self.object_map)
+        structural_priors = (self._structural_tracker.priors(self.object_map)
                            if self._structural_tracker is not None else None)
         self._last_stamp = observation.stamp
         self._frame_index += 1
@@ -1021,7 +1062,7 @@ class SemanticMappingPipeline:
         retired_before = {o.instance_id for o in self.object_map.objects.values() if o.status == ObjectStatus.DISAPPEARED}
 
         if self.embedder is not None and observation.rgb is not None:
-            missing = [d for d in detections if d.embedding is None]
+            missing = [d for d in detections if d.observed and d.embedding is None]
             if missing:
                 for detection, embedding in zip(missing, self.embedder.embed(observation.rgb, missing)):
                     detection.embedding = embedding
@@ -1094,7 +1135,7 @@ class SemanticMappingPipeline:
         measurement_boxes: list[np.ndarray | None] = []
         for detection in detections:
             points = (self._detection_points_world(detection, depth, K, T_world_from_cam)
-                      if depth is not None else np.zeros((0, 3)))
+                      if depth is not None and detection.observed else np.zeros((0, 3)))
             points = self.object_map.validated_measurement(points)
             det_points.append(points)
             measurement = bbox3d_from_points(points, cfg.bbox_trim_percentile) if len(points) else None
@@ -1104,7 +1145,7 @@ class SemanticMappingPipeline:
         detection_bboxes = [d.bbox for d in detections]
         detection_labels = [d.label for d in detections]
         track_beliefs = [o.label_belief for o in live_objects]
-        high = ([i for i, d in enumerate(detections) if d.score >= cfg.high_score_threshold]
+        high = ([i for i, d in enumerate(detections) if d.observed and d.score >= cfg.high_score_threshold]
                 if not stream or observation.detections_evaluated else [])
         high_set = set(high)
         low = [i for i in range(len(detections)) if i not in high_set]
@@ -1117,6 +1158,8 @@ class SemanticMappingPipeline:
             by_id = {obj.instance_id: i for i, obj in enumerate(live_objects)}
             used = set()
             for j, d in enumerate(detections):
+                if not d.observed:
+                    continue  # only the low-confidence 2D association stage may use a held mask
                 entry = self._source_tracks.get((stream, d.track_id))
                 if entry is None or observation.stamp - entry[1] > 3.0:
                     continue
@@ -1391,36 +1434,36 @@ class SemanticMappingPipeline:
                 # OBB geometry is an independent extension. No optional fit
                 # failure may invalidate an already-completed AABB frame.
                 self._obb_tracker.clear()
-                self._obb_tracker.last_metrics={"errors":1}
+                self._obb_tracker.last_metrics = {"errors":1}
                 for obj in self.object_map.objects.values():
-                    obj.obb_state=persistent_obb.historical(obj.obb_state,"fit_error")
+                    obj.obb_state = persistent_obb.historical(obj.obb_state,"fit_error")
         else:
             for obj in self.object_map.objects.values():
                 if obj.obb_state is not None and obj.obb_state.phase in (
                         persistent_obb.ObbPhase.CURRENT,persistent_obb.ObbPhase.RETAINED,persistent_obb.ObbPhase.PROVISIONAL):
-                    obj.obb_state=persistent_obb.historical(obj.obb_state,"obb_disabled")
-        t_obb=time.perf_counter()
+                    obj.obb_state = persistent_obb.historical(obj.obb_state,"obb_disabled")
+        t_obb = time.perf_counter()
         if self._landmark_tracker is not None:
             try:
                 self._landmark_tracker.update(self.object_map,observation,landmark_priors,
-                    detection_instance_ids,fusion_points,set(merged)|set(merged.values())|
-                    set(reconciled)|set(reconciled.values()),self._obb_tracker.context,
+                    detection_instance_ids,fusion_points,set(merged) | set(merged.values()) |
+                    set(reconciled) | set(reconciled.values()),self._obb_tracker.context,
                     cfg.min_depth_m,cfg.max_depth_m or np.inf)
             except Exception:
                 # Optional review cannot reject a committed AABB or OBB frame.
                 self._landmark_tracker.revoke_all("review_error")
-                self._landmark_tracker.last_metrics={"errors":1}
-        t_landmark=time.perf_counter()
+                self._landmark_tracker.last_metrics = {"errors":1}
+        t_landmark = time.perf_counter()
         if self._structural_tracker is not None:
             try:
                 self._structural_tracker.update(self.object_map,observation,structural_priors,
-                    detection_instance_ids,fusion_points,set(merged)|set(merged.values())|
-                    set(reconciled)|set(reconciled.values()),self._obb_tracker.context,
+                    detection_instance_ids,fusion_points,set(merged) | set(merged.values()) |
+                    set(reconciled) | set(reconciled.values()),self._obb_tracker.context,
                     cfg.min_depth_m,cfg.max_depth_m or np.inf)
             except Exception:
                 self._structural_tracker.revoke_all("review_error")
-                self._structural_tracker.last_metrics={"errors":1}
-        t_structural=time.perf_counter()
+                self._structural_tracker.last_metrics = {"errors":1}
+        t_structural = time.perf_counter()
 
         return FrameResult(
             objects=list(self.object_map.objects.values()),
@@ -1437,7 +1480,7 @@ class SemanticMappingPipeline:
                 "scene_graph": t_graph - t_update,
                 "total": t_structural - t_start if self._structural_tracker is not None else (
                     t_landmark - t_start if self._landmark_tracker is not None else (
-                    t_obb - t_start if self._obb_tracker is not None else t_graph - t_start)),
+                        t_obb - t_start if self._obb_tracker is not None else t_graph - t_start)),
                 **({"obb":t_obb-t_graph} if self._obb_tracker is not None else {}),
                 **({"landmark_review":t_landmark-t_obb} if self._landmark_tracker is not None else {}),
                 **({"structural_review":t_structural-t_landmark} if self._structural_tracker is not None else {}),

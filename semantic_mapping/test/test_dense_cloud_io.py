@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,6 +28,27 @@ def test_manual_mask_run_schema_and_no_model_provider():
     assert np.flatnonzero(observation.detections[0].mask).tolist() == [55, 56, 65, 66]
     data["source"] = "unverified_model"
     with pytest.raises(ValueError, match="source must be manual"):
+        camera_labels_from_dict(data)
+
+
+def test_held_mask_age_survives_json_including_zero():
+    from semantic_mapping.dense_cloud_io import annotations_payload
+
+    data = payload()
+    data["detections"] += [dict(data["detections"][0], held_age_s=age) for age in (0., .25)]
+    camera = camera_labels_from_dict(data)
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0), frame_id="camera")
+    encoded = annotations_payload(header, camera.intrinsics, camera.detections, "test")
+    assert "held_age_s" not in encoded["detections"][0]
+    decoded = camera_labels_from_dict(json.loads(json.dumps(encoded)), T_world_from_camera=np.eye(4), allow_yoloe=True)
+    assert [(d.observed, d.temporal_age) for d in decoded.detections] == [(True, 0.), (False, 0.), (False, .25)]
+
+
+@pytest.mark.parametrize("age", [True, -1, None, "0", float("inf"), float("nan")])
+def test_invalid_held_mask_age_is_not_direct_evidence(age):
+    data = payload()
+    data["detections"][0]["held_age_s"] = age
+    with pytest.raises(ValueError, match="held mask age"):
         camera_labels_from_dict(data)
 
 
@@ -340,6 +362,29 @@ def test_annotations_msg_round_trip_preserves_masks_labels_and_stamp():
     assert camera_labels_from_msg(msg, allow_yoloe=True).T_world_from_camera[0, 3] == 4.
 
 
+def test_mixed_mask_origins_survive_ros_serialization_and_gate_landmark_returns():
+    serialization = pytest.importorskip("rclpy.serialization")
+    from semantic_mapping.dense_cloud_io import annotation_metadata, annotations_to_msg, camera_labels_from_msg
+    from semantic_mapping.landmarks import mask_return_indices
+    from semantic_mapping.types import Detection2D
+
+    header, info = _info_and_header()
+    detections = [Detection2D(np.zeros(4), "wall", .9, np.ones((13, 17), bool),
+                              observed=age is None, temporal_age=age or 0.) for age in (None, 0., .125)]
+    encoded = annotations_to_msg(header, info, detections, model={"name": "test"})
+    msg = serialization.deserialize_message(serialization.serialize_message(encoded), type(encoded))
+    model, ages = annotation_metadata(msg)
+    assert json.loads(model) == {"name": "test"} and ages == [None, 0., .125]
+    camera = camera_labels_from_msg(msg, T_world_from_camera=np.eye(4), allow_yoloe=True)
+    assert [(d.observed, d.temporal_age) for d in camera.detections] == [(True, 0.), (False, 0.), (False, .125)]
+    projected = np.array([100]), np.array([8]), np.array([6])
+    assert [mask_return_indices(projected, d).tolist() for d in camera.detections] == [[100], [], []]
+    for invalid in ([None], [None, 0., -1.], [None, 0., True]):
+        msg.model = json.dumps({"model": "test", "held_mask_ages_s": invalid})
+        with pytest.raises(ValueError, match="held mask age"):
+            camera_labels_from_msg(msg, T_world_from_camera=np.eye(4), allow_yoloe=True)
+
+
 def test_annotations_msg_rejects_distortion_bad_masks_and_hostile_runs():
     from semantic_mapping.dense_cloud_io import annotations_to_msg, camera_labels_from_msg
     from semantic_mapping.types import Detection2D
@@ -396,12 +441,12 @@ def test_voxel_map_optional_rgb_preserves_semantic_ids():
     pytest.importorskip("sensor_msgs.msg")
     from std_msgs.msg import Header
     from semantic_mapping.dense_cloud_io import _records
-    pipeline=DenseCloudPipeline(DenseCloudConfig(min_region_voxels=1))
+    pipeline = DenseCloudPipeline(DenseCloudConfig(min_region_voxels=1))
     pipeline.update(np.array([[0.,0.,2.],[1.,0.,2.]]),1.,return_result=False)
-    pipeline.labels[1]="terrain"
-    pipeline.semantic[0]=1
-    result=pipeline.result()
-    record=_records(voxel_map_message(result,Header(frame_id="map"),colorize=True))
+    pipeline.labels[1] = "terrain"
+    pipeline.semantic[0] = 1
+    result = pipeline.result()
+    record = _records(voxel_map_message(result,Header(frame_id="map"),colorize=True))
     np.testing.assert_array_equal(record["semantic_id"].reshape(-1),[1,0])
     np.testing.assert_array_equal(record["rgb"].reshape(-1).view(np.uint32),[0xbd697d,0x545b65])
 
@@ -409,17 +454,17 @@ def test_voxel_map_optional_rgb_preserves_semantic_ids():
 def test_packed_mask_cache_only_for_immutable_observation():
     from semantic_mapping.types import Detection2D
     from semantic_mapping.dense_cloud_io import mask_runs_array
-    mask=np.zeros((5,9),bool);mask[1,1:3]=True
-    det=Detection2D(np.array([1.,1.,3.,2.]),"car",.9,mask=mask)
-    first=det.packed_mask_runs()
-    mask[2,2]=True
-    second=det.packed_mask_runs()
+    mask = np.zeros((5,9),bool);mask[1,1:3] = True
+    det = Detection2D(np.array([1.,1.,3.,2.]),"car",.9,mask=mask)
+    first = det.packed_mask_runs()
+    mask[2,2] = True
+    second = det.packed_mask_runs()
     assert not np.array_equal(first,second)
     np.testing.assert_array_equal(second,mask_runs_array(mask))
-    frozen=det.freeze_mask_runs()
+    frozen = det.freeze_mask_runs()
     assert not det.mask.flags.writeable and not frozen.flags.writeable
     assert det.packed_mask_runs() is frozen
-    det.mask=np.ones((5,9),bool)
+    det.mask = np.ones((5,9),bool)
     np.testing.assert_array_equal(det.packed_mask_runs(),[[0,45]])
 
 
@@ -427,41 +472,44 @@ def test_packed_camera_mask_limits_preserve_detection_positions():
     from semantic_mapping.dense_cloud import CameraLabels
     from semantic_mapping.types import CameraIntrinsics, Detection2D
     from semantic_mapping.dense_cloud_io import packed_camera_masks
-    mask=np.ones((5,9),bool)
-    detections=[Detection2D(np.array([0.,0.,9.,5.]),"low",.1,mask=mask),
+    mask = np.ones((5,9),bool)
+    detections = [Detection2D(np.array([0.,0.,9.,5.]),"low",.1,mask=mask),
                 Detection2D(np.array([0.,0.,9.,5.]),"high",.9,mask=mask)]
-    camera=CameraLabels(1.,CameraIntrinsics(1.,1.,4.,2.,9,5),np.eye(4),detections)
-    runs,offsets=packed_camera_masks(camera,.5)
+    camera = CameraLabels(1.,CameraIntrinsics(1.,1.,4.,2.,9,5),np.eye(4),detections)
+    runs,offsets = packed_camera_masks(camera,.5)
     np.testing.assert_array_equal(runs,[[0,45]])
     np.testing.assert_array_equal(offsets,[0,0,1])
     assert packed_camera_masks(camera,.5,max_bytes=1) is None
-    camera.detections=detections*33
+    camera.detections = detections*33
     assert packed_camera_masks(camera,.5) is None
 
 
 def test_native_region_summary_matches_reference(monkeypatch):
     from semantic_mapping import native
     from semantic_mapping.dense_cloud_io import region_statistics
-    from types import SimpleNamespace
     rng = np.random.default_rng(51)
     for n in (0, 1, 10000):
         result = SimpleNamespace(map_points_world=rng.normal(size=(n,3)),
             map_region_ids=rng.choice(np.array([-1,3,10,2000000000],np.int32),n),
             map_semantic_ids=rng.integers(0,20,n,dtype=np.int32))
         monkeypatch.setattr(native,"native_region_summary",False)
-        reference=region_statistics(result)
+        reference = region_statistics(result)
         monkeypatch.setattr(native,"native_region_summary",True)
-        actual=region_statistics(result)
+        actual = region_statistics(result)
         for key in reference:
             np.testing.assert_array_equal(actual[key],reference[key],err_msg=key)
 
 
-def test_native_region_summary_typed_and_json_output_parity(monkeypatch):
+@pytest.mark.parametrize("typed", [False, True], ids=["json", "ros"])
+def test_native_region_summary_output_parity(monkeypatch, typed):
     from semantic_mapping import native
     from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline
     from semantic_mapping.dense_cloud_io import region_array_msg, result_metadata, region_statistics
-    from rclpy.serialization import serialize_message
-    from std_msgs.msg import Header
+    if typed:
+        serialization = pytest.importorskip("rclpy.serialization")
+        pytest.importorskip("supermap_msgs.msg")
+        from std_msgs.msg import Header
+        header = Header(frame_id="map")
     rng = np.random.default_rng(54)
     p = DenseCloudPipeline(DenseCloudConfig(input_mode="scan", voxel_size=.1,
                                            min_region_voxels=1))
@@ -470,10 +518,12 @@ def test_native_region_summary_typed_and_json_output_parity(monkeypatch):
     p.labels.update({1:"road",2:"tree"})
     p.semantic[:] = rng.integers(0,3,len(p.cells),dtype=np.int32)
     result = p.result()
-    header = Header(frame_id="map")
+
     def pack(enabled):
         monkeypatch.setattr(native,"native_region_summary",enabled)
         stats = region_statistics(result)
-        msg = region_array_msg(result,header,region_stats=stats)
-        return serialize_message(msg),result_metadata(result,region_stats=stats)
-    assert pack(False)==pack(True)
+        if typed:
+            return serialization.serialize_message(region_array_msg(result, header, region_stats=stats))
+        return result_metadata(result, region_stats=stats)
+
+    assert pack(False) == pack(True)

@@ -721,7 +721,7 @@ def iou_3d_matrix(boxes_a: Array, boxes_b: Array) -> Array:
     if (kernels is not None and hasattr(kernels,"object_box_iou_matrix")
             and np.isfinite(a).all() and np.isfinite(b).all()):
         return kernels.object_box_iou_matrix(a,b,3)
-    a,b=a[:,None,:],b[None,:,:]
+    a,b = a[:,None,:],b[None,:,:]
     inter = np.prod(np.clip(np.minimum(a[..., 3:], b[..., 3:]) - np.maximum(a[..., :3], b[..., :3]), 0.0, None), axis=-1)
     vol_a = np.prod(np.clip(a[..., 3:] - a[..., :3], 0.0, None), axis=-1)
     vol_b = np.prod(np.clip(b[..., 3:] - b[..., :3], 0.0, None), axis=-1)

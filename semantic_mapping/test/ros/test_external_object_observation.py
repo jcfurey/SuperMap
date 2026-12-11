@@ -62,6 +62,7 @@ def test_external_observations_validate_and_keep_world_id(node_factory):
 
 def correction_message(revision, translations, graph_id="test-graph"):
     from supermap_msgs.msg import KeyframeCorrection, PoseGraphCorrection
+
     def entry(stamp, x):
         t = Transform()
         t.rotation.w = 1.

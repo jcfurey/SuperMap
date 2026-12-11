@@ -111,8 +111,8 @@ class TemporalMaskStabilizer:
         width = min(w,self.config.flow_width)
         height = max(1,round(h*width/w))
         small_image = cv2.resize(image,(width,height),interpolation=cv2.INTER_AREA)
-        gray = cv2.cvtColor(small_image,cv2.COLOR_BGR2GRAY) if small_image.ndim==3 else small_image
-        candidates = [d for d in detections if d.mask is not None and d.score>=self.config.retain_score]
+        gray = cv2.cvtColor(small_image,cv2.COLOR_BGR2GRAY) if small_image.ndim == 3 else small_image
+        candidates = [d for d in detections if d.mask is not None and d.score >= self.config.retain_score]
         for d in candidates:
             d.validate_mask((h,w))
         masks = [cv2.resize(d.mask.astype(np.uint8),(width,height),

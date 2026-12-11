@@ -10,5 +10,7 @@ sensor_msgs/CameraInfo camera_info
 bool has_world_from_camera
 string world_frame
 geometry_msgs/Transform world_from_camera
+# Model text or, for temporal continuations, JSON with the original "model"
+# string and "held_mask_ages_s" aligned to detections. Null means direct.
 string model
 MaskDetection[] detections

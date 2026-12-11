@@ -6,6 +6,7 @@ Region IDs identify connected surfaces; they are not semantic object identities.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import math
 
@@ -263,7 +264,7 @@ def transform_world_points(xyz, transform):
 def prepare_voxel_scan(points, old_cells, old_points, config):
     """Index a scan without mutating old map state, including capacity failure."""
     kernels = native.voxel_kernels if config.native_kernels else None
-    args = (points, old_cells, old_points, config.voxel_size, config.input_mode=="scan", config.max_map_voxels)
+    args = (points, old_cells, old_points, config.voxel_size, config.input_mode == "scan", config.max_map_voxels)
     if kernels is not None and hasattr(kernels, "prepare_voxel_scan"):
         return kernels.prepare_voxel_scan(*args)
     return _prepare_voxel_scan_reference(*args)
@@ -374,7 +375,7 @@ def _native_surface_graph(kernels, points, normal_index, edge_index, normals, re
 
 
 def _persistent_kernels(config):
-    kernels = native.persistent_kernels if config.native_kernels and config.input_mode=="scan" else None
+    kernels = native.persistent_kernels if config.native_kernels and config.input_mode == "scan" else None
     return kernels if kernels is not None and hasattr(kernels,"update_persistent_surface") else None
 
 
@@ -561,7 +562,7 @@ def ground_points(world: np.ndarray, u: np.ndarray, v: np.ndarray, mask: np.ndar
         bounds = mask_bounds(mask)
     if bounds is None:
         return None
-    y0,y1,x0,x1=bounds
+    y0,y1,x0,x1 = bounds
     m = config.ground_context_px
     context = (u >= x0-m) & (u < x1+m) & (v >= y0-m) & (v < y1+m)
     plane, fitted = fit_ground_plane(world[context], config.ground_clearance, config.ground_max_slope,
@@ -621,6 +622,24 @@ class DenseCloudPipeline:
         self._native_arrays = None
         self._persistent_workspace = None
         self.last_segmentation = {"incremental": False, "dirty_voxels": 0}
+
+    @contextmanager
+    def geometry_transaction(self):
+        """Roll back a failed geometry update and its subsequent annotations.
+
+        The caller holds the pipeline lock. Both geometry backends install new
+        arrays before annotation, so retaining the previous references suffices
+        for rollback. Only the vocabulary and source set grow in place. Keep
+        the pipeline identity stable for callers that instrument its methods.
+        """
+        previous = vars(self).copy()
+        try:
+            self.labels = self.labels.copy()
+            self._annotation_sources = self._annotation_sources.copy()
+            yield
+        except BaseException:
+            self.__dict__ = previous
+            raise
 
     def _stable_regions(self, components, old_region):
         persistent = _persistent_kernels(self.config)
@@ -837,7 +856,6 @@ class DenseCloudPipeline:
             return workspace.project(*args,packed_masks=packed)
         return workspace.project(*args)
 
-
     def annotate(self, camera: CameraLabels, *, return_result=True, record_projection=False,
                  _projection=None, _compact_evidence=False) -> CloudResult | tuple | None:
         camera.validate(allow_yoloe=self.config.allow_yoloe_labels)
@@ -961,8 +979,13 @@ class DenseCloudPipeline:
             seeds = np.flatnonzero((semantic > 0) & (self.regions >= 0))
             target = np.flatnonzero((semantic == 0) & (self.regions >= 0))
             if len(seeds) and len(target):
-                distance, nearest = cKDTree(self.points[seeds]).query(self.points[target],
-                                                                      workers=self.config.workers)
+                # A fourth coordinate separates regions by more than the
+                # search radius. Distances within a region remain Euclidean.
+                def regional_points(indices):
+                    return np.column_stack((self.points[indices], self.regions[indices].astype(float) * (2 * radius)))
+
+                distance, nearest = cKDTree(regional_points(seeds)).query(
+                    regional_points(target), workers=self.config.workers)
                 seed = seeds[nearest]
                 keep = (distance <= radius) & (self.regions[seed] == self.regions[target])
                 target, seed, distance = target[keep], seed[keep], distance[keep]

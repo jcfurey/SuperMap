@@ -27,10 +27,10 @@ def vote_labels(labels, weights, unknown=0, *, use_native=True):
     best = np.zeros(n,np.float32)
     sources = np.zeros(n,np.uint32)
     for i in range(k):
-        valid = (labels[i]!=unknown) & (weights[i]>0)
-        agree = (labels==labels[i]) & (weights>0)
+        valid = (labels[i] != unknown) & (weights[i] > 0)
+        agree = (labels == labels[i]) & (weights > 0)
         score = np.sum(np.where(agree,weights,0.),axis=0)
-        change = valid & (score>best)
+        change = valid & (score > best)
         if change.any():
             winner[change] = labels[i,change]
             best[change] = score[change]
@@ -66,10 +66,10 @@ def _annotate_sparse_batch(pipeline, cameras, projected):
             ids[i, pos], confidence[i, pos], stamps[i, pos] = labels, scores, camera.stamp
         reliability = np.asarray([weight for _,weight in cameras],np.float32)[:,None]
         chosen, _, bits = vote_labels(ids, confidence*reliability,use_native=pipeline.config.native_kernels)
-        agrees = (ids==chosen)&(ids>0)
+        agrees = (ids == chosen) & (ids > 0)
         score = np.max(np.where(agrees,confidence,0.),axis=0)
         latest = np.max(np.where(agrees,stamps,-np.inf),axis=0)
-        accepted = (chosen>0)&(latest>=pipeline.label_stamp[union])
+        accepted = (chosen > 0) & (latest >= pipeline.label_stamp[union])
         index = union[accepted]
         pipeline.semantic[index], pipeline.confidence[index] = chosen[accepted], score[accepted]
         pipeline.label_stamp[index], sources[index] = latest[accepted], bits[accepted]
@@ -93,23 +93,24 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False, return_evide
     cameras = list(cameras)
     if not cameras:
         return [], np.zeros(len(pipeline.cells),np.uint32)
-    if len(cameras)>32 or any(not np.isfinite(w) or not 0 < w <= 1 for _,w in cameras):
+    if len(cameras) > 32 or any(not np.isfinite(w) or not 0 < w <= 1 for _,w in cameras):
         raise ValueError("Expected at most 32 cameras with reliability in (0,1]")
     for camera,_ in cameras:
         camera.validate(allow_yoloe=pipeline.config.allow_yoloe_labels)
-        if abs(camera.stamp-pipeline.stamp)>pipeline.config.max_camera_time_delta:
+        if abs(camera.stamp-pipeline.stamp) > pipeline.config.max_camera_time_delta:
             raise ValueError("Camera annotation is not synchronized with the latest cloud")
     # Check all labels before clearing any retained state.
     names = set(pipeline.labels.values())
     names.update(d.label for camera,_ in cameras for d in camera.detections
-                 if d.score>=pipeline.config.min_camera_score)
-    if len(names)>pipeline.config.max_labels:
+                 if d.score >= pipeline.config.min_camera_score)
+    if len(names) > pipeline.config.max_labels:
         raise ValueError("label vocabulary is full")
     # Precompute all camera geometry before mutating retained map state. Each
     # scan uploads the world points/map-validity once; mask policy still runs
     # independently per camera with the same compact projection contract.
     projected = pipeline._cuda_projections([camera for camera,_ in cameras])
-    if preserve_previous and not return_evidence and pipeline.config.native_kernels and native.kernels is not None and native.sparse_dense_evidence:
+    if (preserve_previous and not return_evidence and pipeline.config.native_kernels
+            and native.kernels is not None and native.sparse_dense_evidence):
         return _annotate_sparse_batch(pipeline, cameras, projected)
     previous = (pipeline.semantic.copy(), pipeline.confidence.copy(), pipeline.label_stamp.copy()) \
         if preserve_previous else None
@@ -130,7 +131,7 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False, return_evide
     confidence = np.stack([e.confidence for e in evidence])
     reliability = np.asarray([weight for _,weight in cameras],np.float32)[:,None]
     chosen,_,sources = vote_labels(ids,confidence*reliability,use_native=pipeline.config.native_kernels)
-    agrees = (ids==chosen) & (ids>0)
+    agrees = (ids == chosen) & (ids > 0)
     # Keep the commit's lifetime-pinned evidence buffers authoritative.
     # Rebinding one of these arrays would detach the Python adapter from
     # its native map owner and lose history on the next voxel transaction.
@@ -138,12 +139,12 @@ def annotate_cameras(pipeline, cameras, *, preserve_previous=False, return_evide
     np.max(np.where(agrees,confidence,0.),axis=0,out=pipeline.confidence)
     np.max(np.where(agrees,np.stack(stamps),-np.inf),axis=0,out=pipeline.label_stamp)
     if previous is not None:
-        old_semantic,old_confidence,old_stamp=previous
-        keep=(chosen==0)|(pipeline.label_stamp<old_stamp)
-        pipeline.semantic[keep]=old_semantic[keep]
-        pipeline.confidence[keep]=old_confidence[keep]
-        pipeline.label_stamp[keep]=old_stamp[keep]
-        sources[keep]=0
+        old_semantic,old_confidence,old_stamp = previous
+        keep = (chosen == 0) | (pipeline.label_stamp < old_stamp)
+        pipeline.semantic[keep] = old_semantic[keep]
+        pipeline.confidence[keep] = old_confidence[keep]
+        pipeline.label_stamp[keep] = old_stamp[keep]
+        sources[keep] = 0
     pipeline._visible = np.logical_or.reduce([e.visible for e in evidence])
     pipeline._last_camera = max(e.stamp for e in evidence)
     return (evidence if return_evidence else []),sources

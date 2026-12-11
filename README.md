@@ -232,6 +232,16 @@ is used; for a distorted camera run `image_proc` and set
 ignores `D`/`R`. Dense-annotation export requires rectified input and embeds
 the matching calibration (`K` = `P`, `D` = 0) in each `CameraAnnotations`.
 
+Temporal tracking can carry a mask across a missed detection. A held mask
+can maintain an image track. Only a direct detection can start an object,
+confirm its oriented box or supply landmark returns. For mixed or held
+frames, `CameraAnnotations.model` carries JSON with the original model
+string in `model` and one entry per mask in `held_mask_ages_s`. A null entry
+denotes a direct detection. A nonnegative age in seconds, including zero,
+denotes a held mask. The JSON annotation format uses `held_age_s` on each
+held detection. Legacy recordings without this information decode as direct
+detections. Direct-only frames retain the original model string.
+
 For Ouster pinhole panels, use each panel's matching `camera_info` and metric
 `depth_image` (`32FC1` metres), not its radial `range_image`. Full-panel `K`
 and dimensions plus a cropped `CameraInfo.roi` are supported directly. The
@@ -369,6 +379,13 @@ pose faces the object. Its height is the robot frame's (`goal_use_robot_z`) or
 `goal_z_m`. At most `grounding_max_queue` requests are queued or running; more
 goals are rejected and legacy queries answered with a "busy" error.
 
+The action accepts cancellation up to the start of dispatch. An accepted
+cancellation returns no goals and suppresses publication and forwarding.
+Loading a map, resetting the clock or moving mapped geometry through a
+pose correction invalidates pending requests. A target with no clear
+approach appears in `unresolved_ids`. Any reachable targets keep their
+order. If none are reachable, the query fails without sending a goal.
+
 **Nav2.** Set `robot_frame: base_link` (or your base frame) and a standoff
 larger than the robot radius plus costmap inflation. Either consume
 `semantic_mapping/goal` / the action result in your own behaviour tree, or set
@@ -437,6 +454,7 @@ With a LiDAR projected into a camera, instance masks of compact outdoor objects 
 - `bbox_support_miss` > 0 makes that support two-sided, so boxes trim as well as grow. A matched frame that looked at a mapped point (it projects inside the image, in front of the camera, with no nearer depth reading on its pixel) and did not re-hit it takes `bbox_support_miss` off its support; points that fall to `bbox_support_cull_at` are removed. Occluded points and points outside a truncated view keep their support. New regions join the box once re-hit `bbox_min_support` times, and `bbox_support_max` caps support so a long-established wrong region can still decay.
 - `existence_hit_gain` > 0 gives each instance an existence log-odds: each matched detection adds `existence_hit_gain` times its score, and each frame in which the detector could have seen the instance but did not subtracts `existence_miss_penalty`. Below `existence_cull_log_odds` the instance is culled (disappeared), even when confirmed; `existence_max_log_odds` caps it so long-lived instances stay cullable. The box label shows the resulting probability, and it is saved with the map.
 - `class_size_limits`: `'label:D'` bounds the 3D box diagonal, `'label:H,V'` the footprint diagonal and height. An observation whose lifted (trimmed) points exceed its class limit keeps its 2D association but contributes no geometry, and an association or duplicate merge that would grow an instance past its limit is refused (the detection starts its own instance). Counts are in `ObjectMap.stats` and on the node's "mapping state" diagnostic.
+- When `min_geometry_voxels` exceeds one, the retained depth readings must occupy that many distinct world voxels before depth filling or silhouette completion can refine the shape. The `max_points_per_object` budget applies from the first observation.
 - `mask_completion_labels`: where the LiDAR leaves gaps, the few real returns alone give a box around the first ring that hits the object. For these classes, once the kept layer (after ground removal and layer selection) has `mask_completion_min_returns` real returns, the mask pixels without a reading are back-projected at the median range of those returns (on a `mask_completion_stride_px` grid plus the silhouette's extreme pixels, within `max_points_per_detection`, and never below a fitted ground). Width and height then follow the mask, and depth extent follows the real returns. Completed points only add geometry to the detection: they are not used for layer selection, image-span checks, or the depth evidence, and size limits still apply to them. With `bbox_min_support`, a completion earns one frame of support like any other observation, so a one-off wrong range drops out of the box.
 - `ground_contact_depth_labels`: a mask with fewer kept returns than that is completed at the range where the ray through its bottom-centre pixel meets the fitted local ground (`ground_contact_completions` in the stats). There is no geometry if the ground fell back to level, the mask touches the image bottom, or the hit is behind the camera or beyond `max_depth_m`.
 
@@ -788,7 +806,10 @@ ros2 service call /semantic_mapping_node/load_map supermap_msgs/srv/LoadMap "{pa
 Saving snapshots the map under the lock and writes it in the service's own
 callback group, so it does not stall sensor processing; the response carries
 the directory written. Loading replaces the map, clears RViz markers and
-restarts the input sequence.
+restarts the input sequence. A failed load leaves the active map and capture
+history intact. A graph revision must preserve the odometry session of each
+retained geometry capture. After a mismatch, fusion waits for a compatible
+revision newer than the last accepted revision.
 
 Restored instances resume as *occluded* with a reset 2D tracklet (a tracklet is camera-relative and meaningless after a restart); re-observation runs through the 3D re-activation stage like any object that left the field of view, and the geometric-consistency update retires objects that are gone. New instances keep counting from the saved ID counter, so IDs recorded by downstream consumers stay unique. Format: a `map_arrays-<timestamp>-<id>.npz` array file plus `map.json`, which names it and is written last as the commit marker, so an interrupted save never pairs new arrays with an old header; maps saved as `map_arrays.npz` by older versions still load (`semantic_mapping/persistence.py`).
 
@@ -857,5 +878,8 @@ and performs visibility-tested weighted camera voting, retaining previous
 world-voxel labels where no new evidence exists. Both `scan` and `snapshot`
 input modes work with this interface; duplicates and stale/unmatched cameras
 are rejected. An empty camera array is a geometry-only update.
+Geometry, labels and capture history commit together. After a failed batch
+the same timestamp can be retried. If CUDA annotation is explicitly enabled,
+the node checks backend availability during configuration.
 `colorize_voxel_map:=true` appends a packed semantic RGB field while preserving
 the region, label, confidence, and evidence fields.

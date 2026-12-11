@@ -172,6 +172,28 @@ def _model_text(model) -> str:
     return json.dumps(json_safe(model), sort_keys=True, allow_nan=False)
 
 
+def _held_age(value):
+    """Validate an explicit continuation age. A zero-age continuation is still held."""
+    if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
+        raise ValueError("held mask age must be a finite nonnegative number")
+    return float(value)
+
+
+def annotation_metadata(msg):
+    """Unpack optional per-mask ages without changing the CDR layout of recorded scans."""
+    text = msg.model
+    if '"held_mask_ages_s"' not in text:
+        return text, None
+    metadata = json.loads(text)
+    if not isinstance(metadata, dict) or "held_mask_ages_s" not in metadata:
+        return text, None
+    ages = metadata["held_mask_ages_s"]
+    if (not isinstance(metadata.get("model"), str) or not isinstance(ages, list)
+            or len(ages) != len(msg.detections)):
+        raise ValueError("held mask ages must align with detections")
+    return metadata["model"], [None if age is None else _held_age(age) for age in ages]
+
+
 def annotations_payload(header, intrinsics, detections, model):
     items = []
     for detection in detections:
@@ -180,6 +202,8 @@ def annotations_payload(header, intrinsics, detections, model):
         detection.validate_mask((intrinsics.height, intrinsics.width))
         items.append({"label": detection.label, "score": float(detection.score),
                       "mask_runs": mask_runs(detection.mask)})
+        if not detection.observed:
+            items[-1]["held_age_s"] = _held_age(detection.temporal_age)
     return {"source": "yoloe", "rectified": True, "stamp": stamp_to_seconds(header.stamp),
             "frame_id": header.frame_id, "intrinsics": asdict(intrinsics),
             "detections": items, "model": model}
@@ -298,7 +322,9 @@ def camera_labels_from_dict(payload: dict, *, intrinsics=None, T_world_from_came
                 raise ValueError("mask_runs must contain valid integer [start, positive length] spans")
             mask = decode_mask_runs(np.asarray(runs, dtype=np.int64).reshape(-1, 2), size, limits)
         mask = mask.reshape(intrinsics.height, intrinsics.width)
-        detections.append(Detection2D(_mask_box(mask), label, float(score), mask=mask))
+        age = _held_age(item["held_age_s"]) if "held_age_s" in item else None
+        detections.append(Detection2D(_mask_box(mask), label, float(score), mask=mask,
+                                      observed=age is None, temporal_age=age or 0.))
     camera.detections = detections
     if "depth" in payload:
         try:
@@ -316,7 +342,9 @@ def annotations_to_msg(header, camera_info, detections, model: str = "", source:
     ``header`` is the image header (capture stamp, optical frame) and
     ``camera_info`` its calibration; masks must match the ROI/binning-adjusted
     image size. ``model`` may be a string or a metadata dict (stored as sorted
-    JSON). Mask runs are flattened ``[start0, length0, start1, length1, ...]``.
+    JSON). If any masks are held, the model text and mask ages are wrapped
+    together for :func:`annotation_metadata`. Mask runs are flattened
+    ``[start0, length0, start1, length1, ...]``.
     """
     from supermap_msgs.msg import CameraAnnotations, MaskDetection
 
@@ -334,7 +362,7 @@ def annotations_to_msg(header, camera_info, detections, model: str = "", source:
     msg.camera_info = copy.deepcopy(camera_info)
     msg.has_world_from_camera = False
     msg.model = _model_text(model)
-    items = []
+    items, ages = [], []
     for detection in detections:
         if detection.mask is None:
             raise ValueError("camera annotations need segmentation masks; boxes alone are not labels")
@@ -344,6 +372,11 @@ def annotations_to_msg(header, camera_info, detections, model: str = "", source:
         item = MaskDetection(label=str(detection.label), score=float(detection.score))
         item.mask_runs = runs
         items.append(item)
+        ages.append(None if detection.observed else _held_age(detection.temporal_age))
+    if any(age is not None for age in ages):
+        # The same message is nested in existing object and dense bag records.
+        # Leave direct-only producers' model strings and all wire types intact.
+        msg.model = json.dumps({"model": msg.model, "held_mask_ages_s": ages}, allow_nan=False)
     msg.detections = items
     return msg
 
@@ -384,15 +417,17 @@ def camera_labels_from_msg(msg, *, intrinsics=None, T_world_from_camera=None, al
     camera.validate(allow_yoloe=allow_yoloe)
     size = limits.check_image(intrinsics)
     limits.check_detection_count(len(msg.detections), size)
+    _, ages = annotation_metadata(msg)
     detections = []
-    for item in msg.detections:
+    for index, item in enumerate(msg.detections):
         label = limits.check_label(item.label)
         runs = np.frombuffer(item.mask_runs, dtype=np.uint32) if isinstance(item.mask_runs, array.array) \
             else np.asarray(item.mask_runs, dtype=np.int64)
         if runs.size % 2:
             raise ValueError("mask_runs must hold [start, length] pairs")
         mask, bounds = _decode_mask_and_box(runs, intrinsics.width, intrinsics.height, limits)
-        detection = Detection2D(bounds, label, float(item.score), mask=mask)
+        age = ages[index] if ages is not None else None
+        detection = Detection2D(bounds, label, float(item.score), mask=mask, observed=age is None, temporal_age=age or 0.)
         if native.cuda_mask_association:
             # This reconstructed observation is ours; preserve its already
             # validated wire spans rather than re-encoding a full dense mask.
@@ -404,7 +439,7 @@ def camera_labels_from_msg(msg, *, intrinsics=None, T_world_from_camera=None, al
             else:
                 detection.packed_mask_runs()
             x0,y0,x1,y1 = map(int,bounds)
-            detection.__dict__["_mask_bounds"] = (mask, (y0,y1,x0,x1) if x1>x0 and y1>y0 else None)
+            detection.__dict__["_mask_bounds"] = (mask, (y0,y1,x0,x1) if x1 > x0 and y1 > y0 else None)
         detections.append(detection)
     camera.detections = detections
     camera.validate(allow_yoloe=allow_yoloe)
@@ -644,7 +679,7 @@ def voxel_map_message(result: CloudResult, header, *, colorize: bool = False):
                       ("semantic_id", "<i4"), ("semantic_confidence", "<f4"), ("label_source", "<u4")])
     if colorize:
         fields.append(PointField(name="rgb",offset=28,datatype=PointField.FLOAT32,count=1))
-        dtype=np.dtype(dtype.descr+[("rgb","<f4")])
+        dtype = np.dtype(dtype.descr+[("rgb","<f4")])
     records = np.empty(len(result.map_points_world), dtype=dtype)
     for axis, name in enumerate(("x", "y", "z")):
         records[name] = result.map_points_world[:, axis]
@@ -652,14 +687,16 @@ def voxel_map_message(result: CloudResult, header, *, colorize: bool = False):
     records["semantic_confidence"], records["label_source"] = result.map_confidence, result.map_label_source
     if colorize:
         from semantic_mapping.ros_node_utils import stable_label_color
-        groups={"terrain":(189,105,125),"vegetation":(31,104,59),"buildings":(190,142,94),
+        groups = {"terrain":(189,105,125),"vegetation":(31,104,59),"buildings":(190,142,94),
                 "sky":(35,171,168),"road":(189,105,125),"gravel":(189,105,125),
                 "grass":(31,104,59)}
-        palette=np.full(max(result.labels,default=0)+1,0x545b65,np.uint32)
+        palette = np.full(max(result.labels,default=0)+1,0x545b65,np.uint32)
         for ident,label in result.labels.items():
-            if ident==0:continue
-            rgb=groups.get(label)
-            if rgb is None:rgb=tuple(int(x*255) for x in stable_label_color(label))
-            palette[ident]=(rgb[0]<<16)|(rgb[1]<<8)|rgb[2]
-        records["rgb"]=palette[result.map_semantic_ids].view(np.float32)
+            if ident == 0:
+                continue
+            rgb = groups.get(label)
+            if rgb is None:
+                rgb = tuple(int(x*255) for x in stable_label_color(label))
+            palette[ident] = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
+        records["rgb"] = palette[result.map_semantic_ids].view(np.float32)
     return point_cloud2.create_cloud(header, fields, records, point_step=dtype.itemsize)

@@ -109,6 +109,38 @@ def test_empty_map_roundtrip(tmp_path):
     assert restored.objects == {} and restored._next_id == 1
 
 
+@pytest.mark.parametrize("field", ["next_instance_id", "frame_index", "num_instances"])
+@pytest.mark.parametrize("invalid", ["invalid", False, -1, 1.5])
+def test_invalid_header_keeps_live_pipeline(tmp_path, field, invalid):
+    live = SemanticMappingPipeline()
+    live.process_frame(_observation(1., 2., True))
+    original = live.object_map.objects
+    counter = live.object_map._next_id
+    SemanticMappingPipeline().save(tmp_path)
+    filename = tmp_path / persistence.MAP_JSON
+    header = json.loads(filename.read_text())
+    section = header["metadata"] if field == "frame_index" else header
+    section[field] = invalid
+    filename.write_text(json.dumps(header))
+    with pytest.raises(ValueError):
+        live.load(tmp_path)
+    assert live.object_map.objects is original and original
+    assert live.object_map._next_id == counter
+    assert live._frame_index == 1 and live._last_stamp == 1.
+
+
+def test_save_only_collects_its_own_generations(tmp_path):
+    persistence.save_map(_populated_map(), tmp_path)
+    first = tmp_path / json.loads((tmp_path / persistence.MAP_JSON).read_text())["arrays_file"]
+    original = first.read_bytes()
+    backups = [tmp_path / name for name in ("map_arrays_backup.npz", "map_arrays-survey.npz", ".map.json.notes.tmp")]
+    for path in backups:
+        path.write_bytes(original)
+    persistence.save_map(ObjectMap(), tmp_path)
+    assert not first.exists()
+    assert all(path.read_bytes() == original for path in backups)
+
+
 def test_rejects_unknown_format_version(tmp_path):
     persistence.save_map(_populated_map(), tmp_path / "map")
     header_path = tmp_path / "map" / persistence.MAP_JSON

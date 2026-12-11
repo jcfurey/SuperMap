@@ -535,16 +535,16 @@ class ObjectMap:
                 support,captures,incoming,self.voxel_size,self.capture_id,self.tracks_support)
         except ValueError:
             return False
-        if len(points)>self.max_points_per_object:
-            keep=self._cap_record_indices(instance.instance_id,np.arange(len(points),dtype=np.int64),
+        if len(points) > self.max_points_per_object:
+            keep = self._cap_record_indices(instance.instance_id,np.arange(len(points),dtype=np.int64),
                 odds,member,counts if self.tracks_support else None,existing)
-            points,odds,member,anchors=points[keep],odds[keep],member[keep],anchors[keep]
+            points,odds,member,anchors = points[keep],odds[keep],member[keep],anchors[keep]
             if self.tracks_support:
-                counts=counts[keep]
-        instance.points_world,instance.point_log_odds,instance.point_membership=points,odds,member
-        instance.point_capture=anchors
+                counts = counts[keep]
+        instance.points_world,instance.point_log_odds,instance.point_membership = points,odds,member
+        instance.point_capture = anchors
         if self.tracks_support:
-            instance.point_support=counts
+            instance.point_support = counts
         object_records.adopt(instance)
         self._refresh_bbox(instance)
         return True
@@ -603,7 +603,7 @@ class ObjectMap:
                                         self._support(instance) if self.tracks_support else None,n_existing)
 
     def _cap_record_indices(self, instance_id, keep, log_odds, membership, support, n_existing):
-        cap=self.max_points_per_object
+        cap = self.max_points_per_object
         evidence = (log_odds[keep] != 0) | (membership[keep] != 0)
         if support is not None:
             evidence |= support[keep] > 1
@@ -853,6 +853,12 @@ class ObjectMap:
         self._next_id += 1
 
         fused_points = voxel_downsample(self.validated_measurement(points_world), self.voxel_size)
+        if len(fused_points) > self.max_points_per_object:
+            # All points on a new object are in the same priority tier. Use
+            # the same deterministic sampling policy as later fusion.
+            rng = np.random.default_rng(instance_id)
+            keep = rng.choice(len(fused_points), size=self.max_points_per_object, replace=False)
+            fused_points = fused_points[np.sort(keep)]
         n = fused_points.shape[0]
         staged = object_records.spawned(fused_points, self.capture_id, self.tracks_support)
         if staged is not None:
@@ -919,6 +925,12 @@ class ObjectMap:
         """
         prior_status = instance.status
         instance.track = track
+        if not detection.observed:
+            # A short optical-flow continuation can maintain the image track.
+            # Only the actual range image can contribute fresh evidence.
+            self.update_unmatched(instance, K, T_world_from_cam, depth_image, in_view=in_view,
+                                  detections_evaluated=False)
+            return
         instance.latest_stamp = stamp
         instance.frames_since_seen = 0
         instance.missed_detection_frames = 0
@@ -1303,7 +1315,7 @@ class ObjectMap:
             keep.track = drop.track
         if _STATUS_RANK[drop.status] > _STATUS_RANK[keep.status]:
             keep.status = drop.status
-        keep.obb_state=persistent_obb.transferred(prior_obb,merged_obb,"duplicate_merge")
+        keep.obb_state = persistent_obb.transferred(prior_obb,merged_obb,"duplicate_merge")
         del self.objects[drop.instance_id]
 
     def merge_duplicates(self, iou_threshold: float = 0.3, distance_threshold: float = 0.25,
@@ -1445,7 +1457,7 @@ class ObjectMap:
     def _absorb_relocated(self, keep: ObjectInstance, moved: ObjectInstance) -> None:
         """``keep`` (retired) takes over ``moved``'s geometry and tracking state."""
         object_records.copy_geometry(keep, moved, copy=False)
-        keep.obb_state=persistent_obb.transferred(keep.obb_state,moved.obb_state,"relocated_body")
+        keep.obb_state = persistent_obb.transferred(keep.obb_state,moved.obb_state,"relocated_body")
         keep.box_capture = moved.box_capture
         keep.box_corners = moved.box_corners
         keep.bbox3d = moved.bbox3d
@@ -1505,7 +1517,7 @@ class ObjectMap:
                 object_records.cleared(instance)
             if instance.obb_state is not None and instance.obb_state.phase in (
                     persistent_obb.ObbPhase.CURRENT,persistent_obb.ObbPhase.RETAINED,persistent_obb.ObbPhase.PROVISIONAL):
-                instance.obb_state=persistent_obb.historical(instance.obb_state,"disappeared")
+                instance.obb_state = persistent_obb.historical(instance.obb_state,"disappeared")
         evicted: list[int] = []
         if len(retired) > max_retired:
             for instance in sorted(retired, key=lambda o: o.latest_stamp)[: len(retired) - max_retired]:
@@ -1527,7 +1539,7 @@ class ObjectMap:
             obj.match_stamps = [stamp + offset for stamp in obj.match_stamps]
             obj.geometry_match_stamps = [stamp + offset for stamp in obj.geometry_match_stamps]
             obj.motion_tracks.clear()
-            obj.obb_state=persistent_obb.shift_stamps(obj.obb_state,offset)
+            obj.obb_state = persistent_obb.shift_stamps(obj.obb_state,offset)
             obj.trajectory = [(stamp + offset, center, status) for stamp, center, status in obj.trajectory]
 
     def newest_stamp(self) -> float | None:

@@ -41,6 +41,7 @@ from std_msgs.msg import Header, String
 from supermap_msgs.msg import CameraAnnotations, RegionArray, DenseObservation, PoseGraphCorrection
 import tf2_ros
 
+from semantic_mapping import native
 from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline, rigid_transform
 from semantic_mapping.multi_camera import annotate_cameras
 from semantic_mapping.pose_graph import (
@@ -48,7 +49,7 @@ from semantic_mapping.pose_graph import (
     validate_scan_quality, validate_capture_session,
 )
 from semantic_mapping.dense_cloud_io import (
-    ANNOTATION_FIELDS, AnnotationLimits, annotate_pointcloud_message, camera_labels_from_dict,
+    ANNOTATION_FIELDS, AnnotationLimits, annotate_pointcloud_message, annotation_metadata, camera_labels_from_dict,
     camera_labels_from_msg, check_rectified_camera_info, dumps_json, full_pointcloud_xyz,
     region_array_msg, region_statistics, result_metadata, voxel_map_message, _transform_msg_to_se3,
 )
@@ -265,7 +266,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
     def on_configure(self, state) -> TransitionCallbackReturn:
         try:
             self._configure()
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RuntimeError) as exc:
             self.get_logger().error(f"configure failed: {exc}")
             self._teardown()
             return TransitionCallbackReturn.FAILURE
@@ -273,6 +274,8 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
 
     def _configure(self) -> None:
         config = self._config_from_parameters()
+        if config.native_kernels:
+            native.check_annotation_backend()
         world_frame = str(self._param("world_frame"))
         if not world_frame:
             raise ValueError("world_frame must not be empty")
@@ -425,9 +428,9 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
     # ---------------------------------------------------------------- clouds
     @staticmethod
     def _explicit_pose(t):
-        q=np.array([t.rotation.x,t.rotation.y,t.rotation.z,t.rotation.w],dtype=np.float64)
-        p=np.array([t.translation.x,t.translation.y,t.translation.z],dtype=np.float64)
-        if not np.isfinite(q).all() or not np.isfinite(p).all() or abs(np.linalg.norm(q)-1.)>1e-3:
+        q = np.array([t.rotation.x,t.rotation.y,t.rotation.z,t.rotation.w],dtype=np.float64)
+        p = np.array([t.translation.x,t.translation.y,t.translation.z],dtype=np.float64)
+        if not np.isfinite(q).all() or not np.isfinite(p).all() or abs(np.linalg.norm(q)-1.) > 1e-3:
             raise ValueError("dense observation requires a finite unit-quaternion pose")
         return rigid_transform(_transform_msg_to_se3(t))
 
@@ -444,29 +447,50 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                         or previous.odometry_frame != field.odometry_frame):
                     self._pose_graph_blocked = True
                     raise ValueError("different pose graph; refusing to mix capture provenance")
+                if previous is not None and field.revision <= previous.revision:
+                    return
+                if self._capture_registry.unplaced(field, self._capture_registry.captures):
+                    self._pose_graph_blocked = True
+                    raise ValueError("pose graph revision cannot place existing dense captures")
+                self._correction_field = field
                 self._pose_graph_blocked = False
-                if previous is None or field.revision > previous.revision:
-                    self._correction_field = field
-                    self._stats.set("pose_graph_revision", field.revision)
+                self._stats.set("pose_graph_revision", field.revision)
         except Exception as exc:
             self.get_logger().warning(f"Pose graph correction rejected: {exc}", throttle_duration_sec=_THROTTLE)
 
-    def _apply_pose_corrections(self):
-        """Caller holds pipeline lock. At most one correction rebuild per dense update."""
+    def _stage_corrections(self):
+        """Stage registrations and any pending correction inside a geometry transaction."""
+        registry = self._capture_registry.copy()
         field = self._correction_field
         if field is None or field.revision <= self._applied_revision:
-            return
-        delta, replacements = self._capture_registry.plan(
+            return registry, 0
+        delta, replacements = registry.plan(
             field, self.pipeline.used_captures(),
             translation_tol=float(self._param("pose_correction_translation_tol")),
             rotation_tol=float(self._param("pose_correction_rotation_tol")))
-        if self.pipeline.apply_pose_corrections(delta):
+        moved = self.pipeline.apply_pose_corrections(delta)
+        registry.commit(replacements, self.pipeline.used_captures())
+        return registry, len(delta) if moved else 0
+
+    def _commit_captures(self, registry, corrected):
+        """Caller holds the pipeline lock through staging and commit."""
+        self._capture_registry = registry
+        if self._correction_field is not None:
+            self._applied_revision = self._correction_field.revision
+        if corrected:
             self._stats.add("pose_graph_rebuilds")
-            self._stats.add("pose_graph_corrected_captures", len(delta))
-            if self._last_cloud is not None:
-                self._mark_dirty(self.pipeline.result(), self._last_cloud)
-        self._capture_registry.commit(replacements, self.pipeline.used_captures())
-        self._applied_revision = field.revision
+            self._stats.add("pose_graph_corrected_captures", corrected)
+
+    def _apply_pose_corrections(self):
+        """Apply corrections between scans when the publish timer runs first."""
+        if self._correction_field is None or self._correction_field.revision <= self._applied_revision:
+            return
+        with self.pipeline.geometry_transaction():
+            registry, corrected = self._stage_corrections()
+            result = self.pipeline.result() if corrected and self._last_cloud is not None else None
+        self._commit_captures(registry, corrected)
+        if result is not None:
+            self._mark_dirty(result, self._last_cloud)
 
     def _on_observation(self, observation):
         """Atomic, explicitly registered multi-camera observation.
@@ -478,19 +502,19 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         if not self._active or self.pipeline is None:
             self._stats.add("clouds_dropped_inactive")
             return
-        started=time.perf_counter()
-        message=observation.cloud
+        started = time.perf_counter()
+        message = observation.cloud
         with self._pipeline_lock:
             try:
-                if observation.world_frame!=self.world_frame or not message.header.frame_id:
+                if observation.world_frame != self.world_frame or not message.header.frame_id:
                     raise ValueError("dense observation is in a different world frame")
                 validate_scan_quality(observation)
-                stamp=stamp_to_seconds(message.header.stamp)
-                if not math.isfinite(stamp) or stamp<=self.pipeline.stamp:
+                stamp = stamp_to_seconds(message.header.stamp)
+                if not math.isfinite(stamp) or stamp <= self.pipeline.stamp:
                     raise ValueError("duplicate or out-of-order dense observation")
-                if set(ANNOTATION_FIELDS)&{item.name for item in message.fields}:
+                if set(ANNOTATION_FIELDS) & {item.name for item in message.fields}:
                     raise ValueError("incoming cloud already has segmentation fields")
-                transform=self._explicit_pose(observation.world_from_cloud)
+                transform = self._explicit_pose(observation.world_from_cloud)
                 correction = np.eye(4)
                 capture = None
                 if self._correction_topic:
@@ -503,47 +527,48 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                                              [stamp_to_seconds(m.header.stamp) for m in observation.cameras])
                     transform = correction @ transform
                     capture = (stamp, session, applied)
-                if len(observation.cameras)!=len(observation.camera_weights) or len(observation.cameras)>8:
+                if len(observation.cameras) != len(observation.camera_weights) or len(observation.cameras) > 8:
                     raise ValueError("invalid camera batch size")
-                cameras=[]
-                frames=set()
+                cameras = []
+                frames = set()
                 for msg,weight in zip(observation.cameras,observation.camera_weights):
-                    if (not msg.has_world_from_camera or msg.world_frame!=self.world_frame
-                        or not msg.header.frame_id or msg.header.frame_id in frames
-                        or msg.camera_info.header!=msg.header
-                        or not math.isfinite(weight) or not 0<weight<=1
-                        or abs(stamp_to_seconds(msg.header.stamp)-stamp)>self.pipeline.config.max_camera_time_delta):
+                    if (not msg.has_world_from_camera or msg.world_frame != self.world_frame
+                            or not msg.header.frame_id or msg.header.frame_id in frames
+                            or msg.camera_info.header != msg.header
+                            or not math.isfinite(weight) or not 0 < weight <= 1
+                            or abs(stamp_to_seconds(msg.header.stamp)-stamp) > self.pipeline.config.max_camera_time_delta):
                         raise ValueError("invalid, duplicate or stale camera in dense observation")
                     frames.add(msg.header.frame_id)
                     self._check_capture(msg.header.frame_id,stamp_to_seconds(msg.header.stamp),msg.source)
-                    if 4*sum(len(d.mask_runs) for d in msg.detections)>self._max_annotation_bytes:
+                    if 4*sum(len(d.mask_runs) for d in msg.detections) > self._max_annotation_bytes:
                         raise ValueError("camera annotation exceeds byte limit")
-                    camera=camera_labels_from_msg(msg,T_world_from_camera=correction @ self._explicit_pose(msg.world_from_camera),
+                    camera = camera_labels_from_msg(msg,T_world_from_camera=correction @ self._explicit_pose(msg.world_from_camera),
                                                  allow_yoloe=self.pipeline.config.allow_yoloe_labels,
                                                  limits=self._limits)
                     if self._platform.enabled:
-                        platform=self._platform.mask(self.tf_buffer,msg.header.frame_id,
+                        platform = self._platform.mask(self.tf_buffer,msg.header.frame_id,
                                                      Time.from_msg(msg.header.stamp),camera.intrinsics,
                                                      timeout=self._tf_timeout)
-                        camera.detections,dropped=exclude_platform(camera.detections,platform,self._platform.max_overlap)
+                        camera.detections,dropped = exclude_platform(camera.detections,platform,self._platform.max_overlap)
                         self._stats.add("platform_detections",dropped)
                     cameras.append((camera,weight))
-                names=set(self.pipeline.labels.values())
+                names = set(self.pipeline.labels.values())
                 names.update(d.label for camera,_ in cameras for d in camera.detections
-                             if d.score>=self.pipeline.config.min_camera_score)
-                if len(names)>self.pipeline.config.max_labels:
+                             if d.score >= self.pipeline.config.min_camera_score)
+                if len(names) > self.pipeline.config.max_labels:
                     raise ValueError("label vocabulary full")
-                self._apply_pose_corrections()
-                capture_id = self._capture_registry.register(*capture) if capture is not None else -1
-                geometry_start=time.perf_counter()
-                self.pipeline.update(full_pointcloud_xyz(message),stamp,transform,return_result=False,
-                                     capture_id=capture_id)
-                self._capture_registry.commit({}, self.pipeline.used_captures())
-                annotation_start=time.perf_counter()
-                annotate_cameras(self.pipeline,cameras,preserve_previous=True,return_evidence=False)
-                result_start=time.perf_counter()
-                result=self.pipeline.result()
-                self._dense_phase_ms={"geometry_ms":(annotation_start-geometry_start)*1000,
+                geometry_start = time.perf_counter()
+                xyz = full_pointcloud_xyz(message)
+                with self.pipeline.geometry_transaction():
+                    registry, corrected = self._stage_corrections()
+                    capture_id = registry.register(*capture) if capture is not None else -1
+                    self.pipeline.update(xyz, stamp, transform, return_result=False, capture_id=capture_id)
+                    registry.commit({}, self.pipeline.used_captures())
+                    annotation_start = time.perf_counter()
+                    annotate_cameras(self.pipeline, cameras, preserve_previous=True, return_evidence=False)
+                    result_start = time.perf_counter()
+                    result = self.pipeline.result()
+                self._dense_phase_ms = {"geometry_ms":(annotation_start-geometry_start)*1000,
                                       "annotation_ms":(result_start-annotation_start)*1000,
                                       "result_ms":(time.perf_counter()-result_start)*1000}
             except CaptureNotPlaced as exc:
@@ -554,13 +579,14 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                 self._stats.add("clouds_rejected")
                 self.get_logger().warning(f"Dense observation rejected: {exc}",throttle_duration_sec=_THROTTLE)
                 return
+            self._commit_captures(registry, corrected)
             self._stats.add("clouds_processed")
             self._stats.add("annotations_received",len(cameras))
             self._stats.add("annotations_applied",len(cameras))
             self._stats.set("last_dirty_voxels",self.pipeline.last_segmentation["dirty_voxels"])
-            self._last_cloud=message
-            self._last_annotation_model=",".join(sorted({msg.model for msg in observation.cameras}))
-            self._last_processing_seconds=time.perf_counter()-started
+            self._last_cloud = message
+            self._last_annotation_model = ",".join(sorted({annotation_metadata(msg)[0] for msg in observation.cameras}))
+            self._last_processing_seconds = time.perf_counter()-started
             self._stats.set("processing_seconds",self._last_processing_seconds)
             self._publish_cloud(result,message)
             self._mark_dirty(result,message)
@@ -709,7 +735,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                 self._limits.check_label(item.label)
             if message.has_world_from_camera and message.world_frame not in ("", self.world_frame):
                 raise ValueError(f"explicit pose is in {message.world_frame!r}, not {self.world_frame!r}")
-            entry = _PendingAnnotation(stamp, frame, message.source, message.model, msg=message)
+            entry = _PendingAnnotation(stamp, frame, message.source, annotation_metadata(message)[0], msg=message)
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             self._reject_annotation(exc)
             return
@@ -863,17 +889,17 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             self._dirty = self._cloud_dirty = False
             last_cloud = self._latest_cloud
         self._last_publish = time.monotonic()
-        publish_start=time.perf_counter()
-        region_ms=0.
+        publish_start = time.perf_counter()
+        region_ms = 0.
         try:
             if cloud_dirty:
                 self._publish_cloud(result, last_cloud)
             header = Header(stamp=last_cloud.header.stamp, frame_id=self.world_frame)
             if bool(self._param("publish_voxel_map")) and self.map_pub is not None:
                 self.map_pub.publish(voxel_map_message(result, header,colorize=bool(self._param("colorize_voxel_map"))))
-            region_start=time.perf_counter()
+            region_start = time.perf_counter()
             region_stats = region_statistics(result) if self.regions_pub is not None or self.regions_json_pub is not None else None
-            region_ms=(time.perf_counter()-region_start)*1000
+            region_ms = (time.perf_counter()-region_start)*1000
             if self.regions_pub is not None:
                 self.regions_pub.publish(region_array_msg(result, header, region_stats=region_stats))
             if self.regions_json_pub is not None:
@@ -881,7 +907,7 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                 metadata.update(world_frame=self.world_frame, input_frame=last_cloud.header.frame_id,
                                 counters=self._stats.snapshot(), last_annotation_model=self._last_annotation_model)
                 self.regions_json_pub.publish(String(data=dumps_json(metadata)))
-            self._publication_phase_ms={"map_publication_ms":(time.perf_counter()-publish_start)*1000,
+            self._publication_phase_ms = {"map_publication_ms":(time.perf_counter()-publish_start)*1000,
                                         "region_summary_ms":region_ms}
         except Exception as exc:  # noqa: BLE001
             self.get_logger().error(f"Publishing the map failed ({type(exc).__name__}): {exc}",

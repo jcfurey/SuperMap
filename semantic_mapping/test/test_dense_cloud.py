@@ -182,6 +182,22 @@ def test_propagation_is_opt_in_bounded_same_region_and_never_reseeds_itself():
     assert np.count_nonzero(pipeline.semantic) == direct.sum()
 
 
+def test_propagation_uses_nearest_direct_seed_within_target_region():
+    pipeline = make_pipeline(voxel_size=.01, neighbor_radius=.11, normal_radius=.11,
+                             label_propagation_radius=.25, workers=1)
+    xyz = np.array([[0., 0., 2.], [.1, 0., 2.], [.2, 0., 2.], [0., .13, 2.]])
+    regions = pipeline.update(xyz, 1.).region_ids
+    assert regions[0] == regions[1] == regions[2] != regions[3]
+    pipeline.labels.update({1: "road", 2: "tree"})
+    pipeline.semantic[pipeline.points[:, 0] > .15] = 1
+    pipeline.semantic[pipeline.points[:, 1] > .10] = 2
+    pipeline.confidence[pipeline.semantic > 0] = 1.
+    result = pipeline.result()
+    assert result.semantic_ids.tolist() == [1, 1, 1, 2]
+    assert result.confidence[0] == pytest.approx(.2)
+    assert result.label_source.tolist() == [PROPAGATED, PROPAGATED, DIRECT, DIRECT]
+
+
 def test_empty_cloud_modes_and_clock_rewind():
     for mode, count in [("snapshot", 0), ("scan", 1)]:
         pipeline = make_pipeline(input_mode=mode)

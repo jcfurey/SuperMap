@@ -175,7 +175,7 @@ def test_native_merge_cap_and_clear_equal_reference(monkeypatch, track_support):
         if kernels is not None:
             assert object_records.current(keep) is not None
         return merged, bbox
-    a,abox=run(None);b,bbox=run(K)
+    a,abox = run(None);b,bbox = run(K)
     assert_records(a,b)
     np.testing.assert_array_equal(abox,bbox)
 
@@ -201,7 +201,7 @@ def test_sparse_candidate_pairs_match_dense_geometry(monkeypatch):
     boxes = np.column_stack([low, low + rng.uniform(.1, 1.5, (no, 3))])
     low = rng.normal(size=(nd, 3))
     detections = np.column_stack([low, low + rng.uniform(.1, 1.5, (nd, 3))])
-    obj_labels = [rng.choice(9, 3, replace=True).tolist() if i%4 else [] for i in range(no)]
+    obj_labels = [rng.choice(9, 3, replace=True).tolist() if i % 4 else [] for i in range(no)]
     det_labels = rng.integers(-1, 9, nd, dtype=np.int64)
     offsets = np.r_[0, np.cumsum([len(a) for a in obj_labels])].astype(np.int64)
     labels = np.array([code for a in obj_labels for code in a], np.int64)
@@ -221,8 +221,8 @@ def test_sparse_candidate_pairs_match_dense_geometry(monkeypatch):
                     "car",.9,float(i)) for i in range(9)]
     objs[1].label_belief = {"car":.03,"truck":.97}
     objs[4].points_world = np.zeros((0,3))
-    det_boxes = [objs[i].bbox3d.copy() if i%3 else None for i in range(9)]
-    det_labels = ["truck" if i%2 else "car" for i in range(9)]
+    det_boxes = [objs[i].bbox3d.copy() if i % 3 else None for i in range(9)]
+    det_labels = ["truck" if i % 2 else "car" for i in range(9)]
     results = []
     for backend in (None,K):
         monkeypatch.setattr(native,"object_record_kernels",backend)
@@ -265,7 +265,7 @@ def test_graph_correction_stages_all_record_updates_before_commit(monkeypatch):
         assert all(a is b for a,b in zip(object_records.arrays(obj)[1:],views[1:]))
     p.clear_pose_provenance()
     for obj in objects:
-        assert len(obj.point_capture)==0 and object_records.current(obj) is not None
+        assert len(obj.point_capture) == 0 and object_records.current(obj) is not None
 
 
 def test_native_state_map_serialization_remains_backend_independent(monkeypatch, tmp_path):
@@ -290,5 +290,5 @@ def test_native_state_map_serialization_remains_backend_independent(monkeypatch,
     persistence.load_map(tmp_path/"reference",restored,resume=False)
     loaded = restored.objects[1]
     assert object_records.current(loaded) is not None
-    assert len(loaded.point_capture)==0
+    assert len(loaded.point_capture) == 0
     assert_records(object_records.arrays(loaded),object_records.arrays(reference.objects[1]))
