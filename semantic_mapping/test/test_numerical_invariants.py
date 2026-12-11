@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from semantic_mapping import geometry_utils as gu, native
+from semantic_mapping.multi_camera import vote_labels
 from semantic_mapping.oriented_boxes import ObbPolicy, fit_gravity_box, object_normals
 from semantic_mapping.scene_graph import _footprint_iou
 
@@ -14,7 +15,7 @@ def backend(request, monkeypatch):
     if request.param == "native" and native.kernels is None:
         pytest.skip("native kernels unavailable")
     kernels = native.kernels if request.param == "native" else None
-    for name in ("kernels", "object_kernels", "object_obb_kernels"):
+    for name in ("kernels", "object_kernels", "object_obb_kernels", "annotation_kernels"):
         monkeypatch.setattr(native, name, kernels)
     return kernels
 
@@ -129,3 +130,27 @@ def test_cuda_normals_on_distant_plane():
         pytest.skip("CUDA surface unavailable")
     result = k.CudaSurfaceWorkspace().graph(_distant_plane(), .02, .02, 32, .95, .001)
     _assert_tilt(*result[:2])
+
+
+def test_invalid_depth_does_not_hide_a_valid_return(backend):
+    u = np.array([1, 1, 0, 0, 2, 2])
+    v = np.zeros(len(u), dtype=np.int64)
+    z = np.array([np.nan, 2., 0., -1., np.inf, 3.])
+    buffer = gu.splat_depth_buffer(u, v, z, 100., 4, 1, .04, 5)
+    np.testing.assert_array_equal(buffer, [2., 2., 2., 2.])
+    for radius, tail in [(0., True), (.04, False)]:
+        visible = gu.occlusion_visible(u, v, z, 100., 4, 1, radius_m=radius, keep_dense_surfaces=True)
+        np.testing.assert_array_equal(visible, [False, True, False, False, False, tail])
+    if backend is not None:
+        np.testing.assert_array_equal(backend.depth_image(u, v, z, 4, 1), [[0., 2., 3., 0.]])
+
+
+def test_votes_ignore_invalid_weights_and_report_only_contributors(backend):
+    ids = np.array([[1, 4, 2], [2, 5, 3], [2, 4, 4], [2, 5, 4]], dtype=np.int32)
+    weights = [[np.inf, .5, 0.], [.25, .25, np.nan], [.5, 0., -1.], [np.nan, .25, np.inf]]
+    label, score, bits = vote_labels(ids, weights)
+    np.testing.assert_array_equal(label, [2, 4, 0])
+    np.testing.assert_array_equal(score, [.75, .5, 0.])
+    np.testing.assert_array_equal(bits, [0b0110, 0b0001, 0])
+    with pytest.raises(ValueError, match="32"):
+        vote_labels(np.ones((33, 1)), np.ones((33, 1)))

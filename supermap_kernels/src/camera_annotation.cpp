@@ -106,12 +106,12 @@ void vote_camera_labels_cpu(const std::int32_t* labels, const float* weights,
     std::uint32_t source = 0;
     for (std::size_t i = 0; i < cameras; ++i) {
       const auto label = labels[i*points+p];
-      if (label == unknown || !(weights[i*points+p] > 0)) continue;
+      if (label == unknown || !(weights[i*points+p] > 0) || !std::isfinite(weights[i*points+p])) continue;
       float sum = 0.f;
       std::uint32_t bits = 0;
       for (std::size_t j = 0; j < cameras; ++j) {
         const auto k = j*points+p;
-        if (labels[k] == label && weights[k] > 0) {
+        if (labels[k] == label && weights[k] > 0 && std::isfinite(weights[k])) {
           sum += weights[k];
           bits |= std::uint32_t{1} << j;
         }

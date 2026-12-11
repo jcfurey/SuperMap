@@ -239,8 +239,8 @@ def splat_depth_buffer(us: Array, vs: Array, z: Array, focal: float, width: int,
     """Flat per-pixel nearest depth where each point covers a square footprint.
 
     A point at depth ``z`` covers the pixels within ``round(focal * radius_m / z)``
-    (at most ``max_px``) of its own, i.e. a disc of ``radius_m`` metres on its
-    surface. ``us``/``vs`` are integer pixel indices inside the image. Unset
+    (at most ``max_px``) of its own on both axes. Nonpositive and nonfinite
+    depths are ignored. ``us``/``vs`` are integer pixel indices inside the image. Unset
     pixels hold +inf; ``radius_m <= 0`` returns all +inf.
     """
     if native.kernels is not None:  # the same buffer, computed in one pass per point
@@ -248,7 +248,10 @@ def splat_depth_buffer(us: Array, vs: Array, z: Array, focal: float, width: int,
     buffer = np.full(width * height, np.inf)
     if radius_m <= 0 or not len(z):
         return buffer
-    radius = np.minimum(np.floor(focal * radius_m / z + 0.5), max_px).astype(np.int64)
+    valid = (z > 0.) & np.isfinite(z)
+    radius = np.full(len(z), -1, dtype=np.int64)
+    cap = min(max_px, max(width, height))
+    radius[valid] = np.minimum(np.floor(focal * radius_m / z[valid] + 0.5), cap).astype(np.int64)
     for r in range(int(radius.max()) + 1):
         # Points whose footprint reaches Chebyshev ring r write that ring.
         sel = np.flatnonzero(radius >= r)
@@ -274,7 +277,7 @@ def occlusion_visible(us: Array, vs: Array, z: Array, focal: float, width: int, 
     (:func:`splat_depth_buffer`) covers its pixel more than ``gap_m`` in front
     of it. ``grid_px > 1`` decides this on cells of that many pixels, which
     bounds the cost for high-resolution cameras; a LiDAR's angular spacing is
-    coarser than such cells anyway. ``radius_m <= 0`` keeps every point.
+    coarser than such cells anyway. ``radius_m <= 0`` keeps every valid point.
 
     ``keep_dense_surfaces`` keeps a point whose own surface is sampled densely
     around it: a reading within ``gap_m`` of its depth on an adjacent pixel
@@ -284,20 +287,20 @@ def occlusion_visible(us: Array, vs: Array, z: Array, focal: float, width: int, 
     A spinning LiDAR's rings lie several pixels apart, so its returns never
     qualify. Accumulated clouds can: do not use it for map snapshots.
     """
-    visible = np.ones(len(z), dtype=bool)
-    if radius_m <= 0 or not len(z):
-        return visible
     if native.kernels is not None:  # the same test without full-image temporaries
         return native.kernels.occlusion_visible(us, vs, z, focal, width, height, radius_m, max_px, gap_m, int(grid_px),
                                                 keep_dense_surfaces)
+    valid = (z > 0.) & np.isfinite(z)
+    if radius_m <= 0 or not len(z):
+        return valid
     dense = np.zeros(len(z), dtype=bool)
     if keep_dense_surfaces:
         nearest = np.full(width * height, np.inf)
-        np.minimum.at(nearest, vs * width + us, z)
+        np.minimum.at(nearest, vs[valid] * width + us[valid], z[valid])
 
         def neighbour(du: int, dv: int) -> Array:
             uu, vv = us + du, vs + dv
-            inside = (uu >= 0) & (uu < width) & (vv >= 0) & (vv < height)
+            inside = valid & (uu >= 0) & (uu < width) & (vv >= 0) & (vv < height)
             found = np.zeros(len(z), dtype=bool)
             found[inside] = np.abs(nearest[vv[inside] * width + uu[inside]] - z[inside]) <= gap_m
             return found
@@ -311,7 +314,7 @@ def occlusion_visible(us: Array, vs: Array, z: Array, focal: float, width: int, 
         width, height = -(-width // grid), -(-height // grid)
         focal, max_px = focal / grid, -(-int(max_px) // grid)
     buffer = splat_depth_buffer(us, vs, z, focal, width, height, radius_m, max_px)
-    return dense | (z <= buffer[vs * width + us] + gap_m)
+    return valid & (dense | (z <= buffer[vs * width + us] + gap_m))
 
 
 def occlusion_grid_for(width: int, height: int, cells_long_side: int = 640) -> int:
@@ -338,7 +341,7 @@ def rasterize_depth(points_cam: Array, K: Array, width: int, height: int, *, spl
         return np.zeros((height, width), dtype=np.float64)
 
     z = points_cam[:, 2]
-    in_front = z > 1e-6
+    in_front = (z > 1e-6) & np.isfinite(z)
     points_cam = points_cam[in_front]
     z = z[in_front]
     if points_cam.shape[0] == 0:
@@ -397,6 +400,7 @@ def fill_sparse_depth(depth: Array, radius_px: int) -> Array:
     depth = np.asarray(depth, dtype=np.float64)
     if radius_px <= 0:
         return depth
+    radius_px = min(radius_px, max(depth.shape, default=0))
     if native.kernels is not None:  # one separable pass, no full-image temporaries
         return native.kernels.fill_sparse_depth(depth, int(radius_px))
     import cv2

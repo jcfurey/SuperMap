@@ -347,6 +347,19 @@ def projector(request):
     return workspace.project
 
 
+def test_projection_inverts_pose_and_rounds_ties_to_even(projector):
+    # Camera (x,y,z) is world (z+1,x+2,y+3). The first two land
+    # exactly on the left and right half-pixel limits of a 5-column image.
+    pose = np.array([[0., 0., 1., 1.], [1., 0., 0., 2.], [0., 1., 0., 3.], [0., 0., 0., 1.]])
+    points = np.array([[3., .75, 4.], [3., 3.25, 3.], [3., 2., 1.],
+                       [0., 2., 3.], [1., 2., 3.], [3., 3.26, 3.]])
+    u, v, z = projector(points, pose[None], np.array([[4., 2., 2., 1.5]]),
+                        np.array([[5, 4]], dtype=np.int32))
+    np.testing.assert_array_equal(u, [[0, 4, 2, -1, -1, -1]])
+    np.testing.assert_array_equal(v, [[2, 2, 0, -1, -1, -1]])
+    np.testing.assert_array_equal(z, [[2., 2., 2., 0., 0., 0.]])
+
+
 def test_batched_projection_matches_reference_and_reuses_buffers(projector):
     rng = np.random.default_rng(72)
     poses = np.repeat(np.eye(4)[None], 4, axis=0)

@@ -8,7 +8,8 @@ from semantic_mapping import native
 def vote_labels(labels, weights, unknown=0, *, use_native=True):
     """Weighted agreement over independent camera observations (K,N arrays).
 
-    Unknown observations never vote. Ties are deterministic in camera order;
+    Unknown observations and nonpositive or nonfinite weights never vote.
+    Ties are deterministic in camera order and
     the returned bitset identifies every agreeing source camera.
     """
     labels = np.asarray(labels)
@@ -16,6 +17,8 @@ def vote_labels(labels, weights, unknown=0, *, use_native=True):
     if labels.ndim != 2 or weights.shape != labels.shape:
         raise ValueError("Expected matching camera-by-point label and weight arrays")
     k,n = labels.shape
+    if k > 32:
+        raise ValueError("camera source bitset supports at most 32 cameras")
     kernels = native.annotation_kernels if use_native else None
     # Preserve the general reference API and its reduction order for other
     # dtypes or larger camera sets. The operational comparison has four views.
@@ -26,9 +29,10 @@ def vote_labels(labels, weights, unknown=0, *, use_native=True):
     winner = np.full(n,unknown,np.int32)
     best = np.zeros(n,np.float32)
     sources = np.zeros(n,np.uint32)
+    eligible = (weights > 0) & np.isfinite(weights)
     for i in range(k):
-        valid = (labels[i] != unknown) & (weights[i] > 0)
-        agree = (labels == labels[i]) & (weights > 0)
+        valid = (labels[i] != unknown) & eligible[i]
+        agree = (labels == labels[i]) & eligible
         score = np.sum(np.where(agree,weights,0.),axis=0)
         change = valid & (score > best)
         if change.any():

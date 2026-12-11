@@ -579,13 +579,13 @@ py::object fit_ground_plane(Points points, double tolerance, double max_slope, d
   return py::make_tuple(result, fit.status == GroundStatus::Fitted);
 }
 
-// np.minimum semantics: NaN in either operand gives NaN.
-inline double nan_min(double a, double b) {
-  if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<double>::quiet_NaN();
-  return b < a ? b : a;
-}
+inline bool valid_depth(double z) { return z > 0. && std::isfinite(z); }
 
 void check_pixels(const Index* u, const Index* v, Index n, Index width, Index height) {
+  constexpr Index limit = std::numeric_limits<Index>::max() / sizeof(double);
+  if (width < 0 || height < 0 || (height && width > limit/height)) {
+    throw std::invalid_argument("invalid depth image dimensions");
+  }
   for (Index i = 0; i < n; ++i) {
     if (u[i] < 0 || u[i] >= width || v[i] < 0 || v[i] >= height) throw std::out_of_range("pixel outside the image");
   }
@@ -615,8 +615,9 @@ class Occupancy {
 void scatter_nearest(double* values, Occupancy& occupied, const Index* u, const Index* v, const double* z, Index n,
                      Index width) {
   for (Index i = 0; i < n; ++i) {
+    if (!valid_depth(z[i])) continue;
     const std::size_t p = static_cast<std::size_t>(v[i] * width + u[i]);
-    values[p] = occupied.mark(p) ? nan_min(values[p], z[i]) : nan_min(std::numeric_limits<double>::infinity(), z[i]);
+    values[p] = occupied.mark(p) ? std::min(values[p], z[i]) : z[i];
   }
 }
 
@@ -625,7 +626,9 @@ void splat_into(double* out, const Index* u, const Index* v, const double* z, In
   std::fill(out, out + width * height, std::numeric_limits<double>::infinity());
   if (!(radius_m > 0) || count == 0) return;
   const double scale = focal * radius_m;
+  max_px = std::min(max_px, std::max(width, height));
   for (Index i = 0; i < count; ++i) {
+    if (!valid_depth(z[i])) continue;
     // Footprint radius exactly as NumPy computes it; a NaN radius never writes.
     const double r = std::min(std::floor(scale / z[i] + 0.5), static_cast<double>(max_px));
     if (std::isnan(r) || r < 0) continue;
@@ -650,7 +653,7 @@ py::array_t<bool> occlusion_visible(Indices us, Indices vs, Points z_in, double 
   py::array_t<bool> visible(n);
   bool* out = visible.mutable_data();
   if (!(radius_m > 0) || n == 0) {
-    std::fill(out, out + n, true);
+    for (Index i = 0; i < n; ++i) out[i] = valid_depth(z_in.data()[i]);
     return visible;
   }
   const Index* u = us.data();
@@ -697,7 +700,8 @@ py::array_t<bool> occlusion_visible(Indices us, Indices vs, Points z_in, double 
     std::vector<double> buffer(static_cast<std::size_t>(w * h));
     splat_into(buffer.data(), su, sv, z, n, f, w, h, radius_m, cap);
     for (Index i = 0; i < n; ++i) {
-      out[i] = dense[i] || z[i] <= buffer[static_cast<std::size_t>(sv[i] * w + su[i])] + gap_m;
+      out[i] = valid_depth(z[i]) &&
+               (dense[i] || z[i] <= buffer[static_cast<std::size_t>(sv[i] * w + su[i])] + gap_m);
     }
   }
   return visible;
@@ -719,10 +723,6 @@ py::array_t<double> depth_image(Indices us, Indices vs, Points z_in, Index width
     py::gil_scoped_release release;
     Occupancy occupied(static_cast<std::size_t>(width * height));
     scatter_nearest(out, occupied, u, v, z_in.data(), n, width);
-    for (Index i = 0; i < n; ++i) {
-      double& value = out[static_cast<std::size_t>(v[i] * width + u[i])];
-      if (!std::isfinite(value)) value = 0.0;
-    }
   }
   return image;
 }
@@ -738,6 +738,8 @@ py::array_t<double> fill_sparse_depth(Points depth_in, Index radius_px, int work
   const Index h = depth_in.shape(0), w = depth_in.shape(1);
   const double* depth = depth_in.data();
   py::array_t<double> filled({h, w});
+  if (!h || !w) return filled;
+  radius_px = std::min(radius_px, std::max(h, w));
   double* out = filled.mutable_data();
   {
     py::gil_scoped_release release;
@@ -797,6 +799,7 @@ py::array_t<double> splat_depth_buffer(Indices us, Indices vs, Points z_in, doub
   if (width < 0 || height < 0) throw std::invalid_argument("image size must be non-negative");
   const Index count = us.shape(0);
   if (z_in.size() != count) throw std::invalid_argument("z must hold one depth per point");
+  check_pixels(us.data(), vs.data(), count, width, height);
   py::array_t<double> buffer(width * height);
   double* out = buffer.mutable_data();
   const Index* u = us.data();
