@@ -4,6 +4,24 @@ from semantic_mapping.registered_snapshot import RegisteredSnapshot
 from semantic_mapping.types import CameraIntrinsics, Detection2D
 
 
+def test_registered_isolated_voxels_reconcile_one_based_region_ids():
+    for enabled in (True, False):
+        cfg = DenseCloudConfig(voxel_size=.1, neighbor_radius=.2, min_region_voxels=1, native_kernels=enabled)
+        for n in (1, 5):
+            history = RegisteredSnapshot(cfg)
+            pose = np.eye(4)
+            xyz = np.column_stack((np.arange(n), np.zeros(n), np.ones(n)))
+            for stamp in (1., 1.1):
+                pipeline = history.prepare(xyz, stamp, pose, pose)
+                history.reconcile(pipeline, pose, pose)
+                np.testing.assert_array_equal(pipeline.regions, np.arange(1, n+1))
+                assert pipeline._next_region == n+1
+            result, counter = pipeline._stable_regions(
+                np.array([2**31-1, -1, 9, 9], np.int32), np.array([5, -1, 5, -1], np.int32))
+            np.testing.assert_array_equal(result, [n+1, -1, 5, 5])
+            assert counter == n+2
+
+
 def test_registered_history_retains_only_current_voxels_until_ttl():
     cfg = DenseCloudConfig(voxel_size=.1,neighbor_radius=.3,normal_radius=.4,
         min_region_voxels=1,allow_yoloe_labels=True,min_camera_score=.1,
