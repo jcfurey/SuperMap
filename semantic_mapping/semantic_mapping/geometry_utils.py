@@ -108,7 +108,9 @@ def project_points(K: Array, T_world_to_cam: Array, points_world: Array) -> tupl
     """
     points_cam = transform_points(T_world_to_cam, points_world)
     depths = points_cam[:, 2]
-    safe_depths = np.where(np.abs(depths) < 1e-9, 1e-9, depths)
+    # Projection is invariant under positive ray scaling. Keep even tiny
+    # nonzero denominators intact and let callers apply their near plane.
+    safe_depths = np.where(depths == 0., 1.e-9, depths)
     homogeneous_pixels = (K @ points_cam.T).T
     pixels = homogeneous_pixels[:, :2] / safe_depths[:, None]
     return pixels, depths
@@ -227,15 +229,34 @@ def back_project_depth(
         # avoid computing and allocating XYZ for pixels that will be discarded.
         indices = np.random.default_rng(0).choice(us.size, size=max_points, replace=False)
         vs, us, z = vs[indices], us[indices], z[indices]
-    fx, fy = K[0, 0], K[1, 1]
+    return lift_depth_samples(K, us, vs, z)
+
+
+def lift_depth_samples(K: Array, us: Array, vs: Array, z: Array) -> Array:
+    """Invert the pinhole projection at aligned pixel coordinates and axial depths."""
+    K = np.asarray(K, dtype=np.float64)
+    if K.shape != (3, 3) or K[2, 0] != 0. or K[2, 1] != 0. or K[2, 2] != 1.:
+        raise ValueError("expected a 3x3 pinhole calibration")
+    fx, fy, k01, k10 = K[0, 0], K[1, 1], K[0, 1], K[1, 0]
     cx, cy = K[0, 2], K[1, 2]
-    if samples is not None:
-        try:
-            return kernels.lift_object_depth(us, vs, z, fx, fy, cx, cy)
-        except ValueError:
-            pass
-    x = (us.astype(np.float64) - cx) * z / fx
-    y = (vs.astype(np.float64) - cy) * z / fy
+    kernels = native.object_kernels
+    if getattr(kernels, "CALIBRATED_LIFT", False) and us.dtype == vs.dtype == np.int64:
+        return kernels.lift_object_depth(us, vs, z, fx, fy, cx, cy, k01, k10)
+    if not np.isfinite(K).all() or us.ndim != 1 or vs.shape != us.shape or z.shape != us.shape:
+        raise ValueError("invalid depth samples or camera calibration")
+    a = (us.astype(np.float64, copy=False) - cx) * z
+    b = (vs.astype(np.float64, copy=False) - cy) * z
+    if abs(k10) > abs(fx):
+        fx, k01, k10, fy = k10, fy, fx, k01
+        a, b = b, a
+    if fx == 0.:
+        raise ValueError("singular camera calibration")
+    multiplier = k10 / fx
+    pivot = fy - multiplier * k01
+    if pivot == 0. or not np.isfinite(pivot):
+        raise ValueError("singular camera calibration")
+    y = (b - multiplier * a) / pivot if k10 else b / fy
+    x = (a - k01 * y) / fx if k01 else a / fx
     return np.stack([x, y, z], axis=1)
 
 

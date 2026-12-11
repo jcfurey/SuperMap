@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from semantic_mapping import native
 from semantic_mapping.geometry_utils import (
     back_project_depth,
     bbox3d_from_points,
@@ -10,13 +11,42 @@ from semantic_mapping.geometry_utils import (
     invert_se3,
     iou_xy,
     iou_xyxy,
+    lift_depth_samples,
     project_point,
+    project_points,
     quaternion_to_rotation_matrix,
     rasterize_depth,
     rotation_matrix_to_quaternion,
     se3_from_translation_quaternion,
     transform_points,
 )
+
+
+def test_skewed_intrinsics_round_trip_cropped_depth_and_tiny_rays(monkeypatch):
+    for kernels in (native.object_kernels, None):
+        monkeypatch.setattr(native, "object_kernels", kernels)
+        K = np.array([[10., 2., 0.], [0., 10., 0.], [0., 0., 1.]])
+        points = back_project_depth(K, np.array([[2.]]), pixel_origin=(6, 5))
+        np.testing.assert_array_equal(points, [[1., 1., 2.]])
+        pixels, _ = project_points(K, np.eye(4), np.vstack((points, points * 1.e-12)))
+        np.testing.assert_allclose(pixels, [[6., 5.], [6., 5.]], atol=1.e-14)
+        K[:2, :2] = [[1., 2.], [2., 4.]]
+        with pytest.raises(ValueError, match="singular"):
+            back_project_depth(K, np.ones((1, 1)))
+
+
+def test_calibrated_depth_samples_match_independent_solve(monkeypatch):
+    rng = np.random.default_rng(237)
+    u, v = rng.integers(0, 500, (2, 2048), dtype=np.int64)
+    z = rng.uniform(.02, 150., len(u))
+    for xy, yx in [(0., 0.), (5., 0.), (-3., 2.), (305., 520.)]:
+        K = np.array([[200., xy, 251.7], [yx, 220., 197.5], [0., 0., 1.]])
+        result = lift_depth_samples(K, u, v, z)
+        expected = np.linalg.solve(K, np.vstack((u, v, np.ones(len(z))))).T * z[:, None]
+        np.testing.assert_allclose(result, expected, rtol=2.e-14, atol=1.e-13)
+        with monkeypatch.context() as reference:
+            reference.setattr(native, "object_kernels", None)
+            np.testing.assert_array_equal(result, lift_depth_samples(K, u, v, z))
 
 
 def test_robust_bbox_rejects_sparse_depth_outliers_without_changing_default_bounds():

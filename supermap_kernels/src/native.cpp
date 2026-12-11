@@ -1079,11 +1079,16 @@ py::tuple collect_object_depth(py::array_t<double,py::array::forcecast> depth,py
   {py::gil_scoped_release release;out=supermap_kernels::collect_object_depth(d,m,h,w,dr,dc,mr,mc,origin_u,origin_v,mad_factor,min_tolerance);}
   return py::make_tuple(vector_array(std::move(out.u)),vector_array(std::move(out.v)),vector_array(std::move(out.z)));
 }
-py::array lift_object_depth(Indices u,Indices v,Points z,double fx,double fy,double cx,double cy) {
+py::array lift_object_depth(Indices u,Indices v,Points z,double fx,double fy,double cx,double cy,
+                            double k01,double k10) {
   if(u.ndim()!=1||v.ndim()!=1||z.ndim()!=1||u.size()!=v.size()||u.size()!=z.size())
     throw std::invalid_argument("expected aligned depth samples");
   const auto* up=u.data();const auto* vp=v.data();const auto* zp=z.data();const auto n=u.size();
-  std::vector<double> out;{py::gil_scoped_release release;out=supermap_kernels::lift_object_depth(up,vp,zp,n,fx,fy,cx,cy);}
+  std::vector<double> out;
+  {
+    py::gil_scoped_release release;
+    out=supermap_kernels::lift_object_depth(up,vp,zp,n,fx,fy,cx,cy,k01,k10);
+  }
   return vector_array(std::move(out)).reshape({n,static_cast<py::ssize_t>(3)});
 }
 py::array object_voxel_indices(Points points,double size) {
@@ -1660,7 +1665,9 @@ PYBIND11_MODULE(_native, m) {
     .def("reinforce",&record_reinforce);
   m.def("collect_object_depth",&collect_object_depth,py::arg("depth"),py::arg("mask"),py::arg("origin_u"),
     py::arg("origin_v"),py::arg("mad_factor"),py::arg("min_tolerance"));
-  m.def("lift_object_depth",&lift_object_depth);
+  m.def("lift_object_depth",&lift_object_depth,py::arg("u"),py::arg("v"),py::arg("z"),py::arg("fx"),
+        py::arg("fy"),py::arg("cx"),py::arg("cy"),py::arg("k01")=0.,py::arg("k10")=0.);
+  m.attr("CALIBRATED_LIFT")=true;
   m.def("object_voxel_indices",&object_voxel_indices);
   m.def("object_has_distinct_voxels",&object_has_distinct_voxels);
   m.def("object_dominant_component",&object_dominant_component);

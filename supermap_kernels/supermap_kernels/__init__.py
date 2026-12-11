@@ -154,6 +154,11 @@ if CUDA_COMPILED:
         pass
 
 try:
+    from supermap_kernels._native import CALIBRATED_LIFT  # noqa: F401
+except ImportError:
+    CALIBRATED_LIFT = False
+
+try:
     from supermap_kernels._native import assess_body, observe_label, count_evidence  # noqa: F401
 except ImportError:
     pass

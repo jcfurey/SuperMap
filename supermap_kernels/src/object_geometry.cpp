@@ -94,11 +94,31 @@ ObjectDepthSamples collect_object_depth(const double* depth,const bool* mask,
   return out;
 }
 std::vector<double> lift_object_depth(const std::int64_t* u,const std::int64_t* v,const double* z,
-    std::size_t n,double fx,double fy,double cx,double cy) {
+    std::size_t n,double fx,double fy,double cx,double cy,double k01,double k10) {
   if((n&&(!u||!v||!z))||n>std::numeric_limits<std::size_t>::max()/3||
-     !std::isfinite(fx)||!std::isfinite(fy)||!std::isfinite(cx)||!std::isfinite(cy)||fx==0||fy==0)
+     !std::isfinite(fx)||!std::isfinite(fy)||!std::isfinite(cx)||!std::isfinite(cy)||
+     !std::isfinite(k01)||!std::isfinite(k10))
     throw std::invalid_argument("invalid object lifting arrays/intrinsics");
+  // Solve the top-left 2x2 calibration once with partial pivoting.
+  // This handles skew without forming an inverse or a potentially
+  // overflowing determinant. Preserve the rectified fast path exactly.
+  const bool swap_rows=std::abs(k10)>std::abs(fx);
+  if(swap_rows){std::swap(fx,k10);std::swap(k01,fy);}
+  if(fx==0)throw std::invalid_argument("singular camera calibration");
+  const double multiplier=k10/fx, pivot=fy-multiplier*k01;
+  if(pivot==0||!std::isfinite(pivot))throw std::invalid_argument("singular camera calibration");
   std::vector<double> out(3*n);
+  if(swap_rows||k01!=0||k10!=0) {
+    for(std::size_t i=0;i<n;++i) {
+      double a=(static_cast<double>(u[i])-cx)*z[i], b=(static_cast<double>(v[i])-cy)*z[i];
+      if(swap_rows)std::swap(a,b);
+      const double y=(b-multiplier*a)/pivot;
+      out[3*i]=(a-k01*y)/fx;
+      out[3*i+1]=y;
+      out[3*i+2]=z[i];
+    }
+    return out;
+  }
   for(std::size_t i=0;i<n;++i) {
     out[3*i]=(static_cast<double>(u[i])-cx)*z[i]/fx;
     out[3*i+1]=(static_cast<double>(v[i])-cy)*z[i]/fy;out[3*i+2]=z[i];

@@ -31,6 +31,7 @@ from semantic_mapping.geometry_utils import (
     filter_depth_range,
     fit_ground_plane,
     foreground_depth_mask,
+    lift_depth_samples,
     parse_size_limits,
     transform_points,
 )
@@ -639,7 +640,7 @@ class SemanticMappingPipeline:
 
         def world_of(rows, cols):
             z = crop[rows, cols].astype(np.float64)
-            cam = np.stack(((cols + u0 - K[0, 2]) * z / K[0, 0], (rows + v0 - K[1, 2]) * z / K[1, 1], z), axis=1)
+            cam = lift_depth_samples(K, cols + u0, rows + v0, z)
             return transform_points(T_world_from_cam, cam)
 
         sample = slice(None)
@@ -672,7 +673,8 @@ class SemanticMappingPipeline:
         if v >= (mask.shape[0] if image_height is None else image_height) - 1:
             return None  # cut off by the image: the bottom is not the ground contact
         u = float(np.mean(xs[ys == bottom] + origin[0]))
-        direction = T_world_from_cam[:3, :3] @ np.array([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], 1.0])
+        ray = lift_depth_samples(K, np.array([u]), np.array([v]), np.ones(1))[0]
+        direction = T_world_from_cam[:3, :3] @ ray
         origin = T_world_from_cam[:3, 3]
         denominator = direction[2] - plane[0] * direction[0] - plane[1] * direction[1]
         if abs(denominator) < 1e-9:
@@ -698,7 +700,7 @@ class SemanticMappingPipeline:
         vs, us = np.nonzero(empty)
         us, vs = us + origin[0], vs + origin[1]
         if plane is not None and vs.size:
-            cam = np.stack(((us - K[0, 2]) * z / K[0, 0], (vs - K[1, 2]) * z / K[1, 1], np.full(us.size, z)), axis=1)
+            cam = lift_depth_samples(K, us, vs, np.full(us.size, z))
             world = transform_points(T_world_from_cam, cam)
             above = world[:, 2] >= world[:, :2] @ plane[:2] + plane[2]
             vs, us = vs[above], us[above]
@@ -712,8 +714,7 @@ class SemanticMappingPipeline:
         if room < grid.size:
             grid = np.random.default_rng(0).choice(grid, size=max(room, 0), replace=False)
         chosen = np.concatenate((extremes, grid))[:budget]
-        us, vs = us[chosen].astype(np.float64), vs[chosen].astype(np.float64)
-        return np.stack(((us - K[0, 2]) * z / K[0, 0], (vs - K[1, 2]) * z / K[1, 1], np.full(us.size, z)), axis=1)
+        return lift_depth_samples(K, us[chosen], vs[chosen], np.full(chosen.size, z))
 
     def _detection_region(self, detection: Detection2D, image_shape: tuple[int, int]) -> tuple[int, int, int, int]:
         """Rows ``[y1, y2)`` and columns ``[x1, x2)`` of the detection's pixels (its

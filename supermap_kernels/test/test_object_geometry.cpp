@@ -12,6 +12,9 @@ int main() {
       samples.v!=std::vector<std::int64_t>{20,21,21}||samples.z!=std::vector<double>{1.,1.1,1.2})return 1;
   auto lifted=lift_object_depth(samples.u.data(),samples.v.data(),samples.z.data(),3,2.,2.,10.,20.);
   if(lifted[0]!=0.||lifted[1]!=0.||lifted[2]!=1.)return 2;
+  const std::int64_t u[]={6},v[]={5};
+  const double z0[]={2.};
+  if(lift_object_depth(u,v,z0,1,10.,10.,0.,0.,2.,0.)!=std::vector<double>{1.,1.,2.})return 21;
   const double p[]={.01,0,0,.02,0,0,.21,0,0,3.01,0,0,3.02,0,0};
   auto first=object_voxel_indices(p,5,.1);
   if(first!=std::vector<std::int64_t>{0,2,3}||!object_has_distinct_voxels(p,5,.1,3)||

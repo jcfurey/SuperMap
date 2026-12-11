@@ -17,7 +17,7 @@ ObjectDepthSamples collect_object_depth(const double* depth,const bool* mask,
     std::ptrdiff_t mask_row,std::ptrdiff_t mask_col,std::int64_t origin_u,std::int64_t origin_v,
     double mad_factor,double min_tolerance);
 std::vector<double> lift_object_depth(const std::int64_t* u,const std::int64_t* v,const double* z,
-    std::size_t n,double fx,double fy,double cx,double cy);
+    std::size_t n,double fx,double fy,double cx,double cy,double k01=0.,double k10=0.);
 
 std::vector<std::int64_t> object_voxel_indices(const double* points,std::size_t n,double voxel_size);
 bool object_has_distinct_voxels(const double* points,std::size_t n,double voxel_size,std::size_t minimum);
