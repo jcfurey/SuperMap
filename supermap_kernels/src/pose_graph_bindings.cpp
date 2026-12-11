@@ -1,5 +1,7 @@
 #include "supermap_kernels/pose_graph.hpp"
 #include "supermap_kernels/point_transform.hpp"
+#include "supermap_kernels/voxel_index.hpp"
+#include "binding_arrays.hpp"
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -13,7 +15,50 @@ namespace sk = supermap_kernels;
 
 namespace {
 
-using Doubles = py::array_t<double, py::array::c_style | py::array::forcecast>;
+using sk::bindings::Array;
+using sk::bindings::vector_array;
+using Doubles = Array<double>;
+
+py::object transform_captures(Doubles points, Array<std::int64_t> ids, const py::dict& deltas,
+                              bool fused) {
+  if (points.ndim()!=2 || points.shape(1)!=3 || ids.ndim()!=1 || ids.size()!=points.shape(0)) {
+    throw py::value_error("expected aligned points and capture IDs");
+  }
+  sk::CaptureDeltas changes;
+  changes.reserve(deltas.size());
+  for (auto entry : deltas) {
+    const auto t = entry.second.cast<Doubles>();
+    if (t.ndim()!=2 || t.shape(0)!=4 || t.shape(1)!=4) throw py::value_error("expected 4x4 delta");
+    auto& matrix = changes[entry.first.cast<std::int64_t>()];
+    std::memcpy(matrix.data(), t.data(), sizeof(matrix));
+  }
+  std::vector<double> result;
+  std::vector<std::int64_t> singletons;
+  {
+    py::gil_scoped_release release;
+    result = sk::transform_captures(points.data(), ids.data(), ids.size(), changes,
+        fused ? sk::DotMode::Fused : sk::DotMode::Separate, &singletons);
+  }
+  if (result.empty()) return py::none();
+  return py::make_tuple(vector_array(std::move(result)).reshape({ids.size(), py::ssize_t(3)}),
+                        std::move(singletons));
+}
+
+py::tuple rebin_corrected_voxels(Doubles points, Array<float> confidence, Doubles stamps,
+                                  Doubles raw, double voxel_size) {
+  if (points.ndim()!=2 || points.shape(1)!=3 || raw.ndim()!=2 || raw.shape(1)!=3 ||
+      confidence.ndim()!=1 || stamps.ndim()!=1 || points.shape(0)!=confidence.size() ||
+      points.shape(0)!=stamps.size()) throw py::value_error("unaligned corrected voxel records");
+  sk::CorrectedVoxels result;
+  {
+    py::gil_scoped_release release;
+    result = sk::rebin_corrected_voxels(points.data(), confidence.data(), stamps.data(),
+                                        stamps.size(), raw.data(), raw.shape(0), voxel_size);
+  }
+  const auto count = static_cast<py::ssize_t>(result.winners.size());
+  return py::make_tuple(vector_array(std::move(result.cells)).reshape({count, py::ssize_t(3)}),
+                        vector_array(std::move(result.winners)), vector_array(std::move(result.input_map)));
+}
 
 py::object transform_xyz(Doubles points, Doubles transform, bool fused, bool preserve_invalid,
                          bool defer_single) {
@@ -83,6 +128,8 @@ py::dict decode_corrections(const std::vector<std::pair<double, std::int64_t>>& 
 }  // namespace
 
 void bind_pose_graph(py::module_& m) {
+  m.def("transform_captures", &transform_captures);
+  m.def("rebin_corrected_voxels", &rebin_corrected_voxels);
   m.def("transform_xyz", &transform_xyz, py::arg("points"), py::arg("transform"),
         py::arg("fused"), py::arg("preserve_invalid"), py::arg("defer_single") = false);
   m.def("is_rigid_transform", [](py::array_t<double, py::array::c_style | py::array::forcecast> a) {

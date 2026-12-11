@@ -39,4 +39,15 @@ VoxelScan prepare_voxel_scan(const double* world,std::size_t count,
                              const std::int64_t* old_cells,const double* old_points,std::size_t old_count,
                              double voxel_size,bool accumulate,std::size_t capacity);
 
+struct CorrectedVoxels {
+  std::vector<std::int64_t> cells, winners, input_map;
+};
+
+// Resolve moved representatives by descending confidence, then newest
+// stamp, then original input order. Each winner identifies a complete
+// aligned record, including its semantic ID and originating capture.
+CorrectedVoxels rebin_corrected_voxels(const double* points, const float* confidence,
+                                       const double* stamps, std::size_t n,
+                                       const double* input, std::size_t count, double voxel_size);
+
 }  // namespace supermap_kernels

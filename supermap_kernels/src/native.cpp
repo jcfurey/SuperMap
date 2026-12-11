@@ -14,6 +14,7 @@
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include "binding_arrays.hpp"
 #include "supermap_kernels/mask_runs.hpp"
 #include "supermap_kernels/ground_plane.hpp"
 #include "supermap_kernels/camera_annotation.hpp"
@@ -831,16 +832,7 @@ py::tuple decode_mask_spans(const py::array& input, py::ssize_t size, py::ssize_
   return py::make_tuple(mask, py::make_tuple(bounds.x_min, bounds.y_min, bounds.x_max, bounds.y_max));
 }
 
-// Transfer vector ownership to NumPy without copying the compact projection.
-template<typename T>
-py::array_t<T> vector_array(std::vector<T>&& values) {
-  if (values.empty()) return py::array_t<T>(0);
-  auto owned = std::make_unique<std::vector<T>>(std::move(values));
-  auto* raw = owned.get();
-  py::capsule owner(raw, [](void* p) { delete static_cast<std::vector<T>*>(p); });
-  owned.release();
-  return py::array_t<T>(static_cast<py::ssize_t>(raw->size()), raw->data(), owner);
-}
+using supermap_kernels::bindings::vector_array;
 
 py::array decode_object_cloud(py::buffer data,py::ssize_t width,py::ssize_t height,
     py::ssize_t point_step,py::ssize_t row_step,Indices offsets,Indices types,bool big_endian,bool homogeneous) {

@@ -180,4 +180,41 @@ VoxelScan prepare_voxel_scan(const double* world,std::size_t count,
   return result;
 }
 
+CorrectedVoxels rebin_corrected_voxels(const double* points, const float* confidence,
+                                       const double* stamps, std::size_t n,
+                                       const double* input, std::size_t count, double voxel_size) {
+  constexpr auto limit = std::numeric_limits<std::size_t>::max()/(3*sizeof(double));
+  if ((n && (!points || !confidence || !stamps)) || (count && !input) || n > limit || count > limit ||
+      !(voxel_size > 0.) || !std::isfinite(voxel_size)) {
+    throw std::invalid_argument("invalid voxel correction inputs");
+  }
+  auto map = quantize(points, n, voxel_size);
+  CorrectedVoxels out;
+  out.winners = std::move(map.first);
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto cell = map.input[i];
+    if (cell < 0) throw std::invalid_argument("corrected geometry exceeds voxel index range");
+    if (!std::isfinite(confidence[i]) || std::isnan(stamps[i])) {
+      throw std::invalid_argument("invalid corrected voxel evidence");
+    }
+    auto& j = out.winners[cell];
+    if (confidence[i] > confidence[j] ||
+        (confidence[i] == confidence[j] && stamps[i] > stamps[j])) j = static_cast<std::int64_t>(i);
+  }
+  out.cells.reserve(3*map.cells.size());
+  for (auto c : map.cells) out.cells.insert(out.cells.end(), {c.x,c.y,c.z});
+  // A corrected raw return need not coincide with any surviving map
+  // representative. Preserve -1 for these returns and for invalid rows.
+  auto raw = quantize(input, count, voxel_size);
+  std::size_t j = 0;
+  for (std::size_t i = 0; i < raw.cells.size(); ++i) {
+    while (j < map.cells.size() && map.cells[j] < raw.cells[i]) ++j;
+    raw.first[i] = j < map.cells.size() && map.cells[j] == raw.cells[i]
+        ? static_cast<std::int64_t>(j) : -1;
+  }
+  out.input_map = std::move(raw.input);
+  for (auto& index : out.input_map) if (index >= 0) index = raw.first[index];
+  return out;
+}
+
 }  // namespace supermap_kernels

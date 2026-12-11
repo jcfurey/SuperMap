@@ -229,11 +229,22 @@ class CaptureRegistry:
         self.captures = {i: c for i, c in self.captures.items() if i in used}
 
 
-def apply_point_deltas(points, capture_ids, deltas):
+def apply_point_deltas(points, capture_ids, deltas, *, use_native=True):
     """Transform just the groups whose originating capture changed."""
     if not len(points) or len(capture_ids) != len(points) or not deltas:
         return points, False
     ids = np.asarray(capture_ids, dtype=np.int64)
+    if (use_native and hasattr(native.pose_kernels, "transform_captures") and isinstance(deltas, dict)
+            and isinstance(points, np.ndarray) and points.dtype == np.float64):
+        mode = native.dot_mode()
+        if mode is not None:
+            changed = native.pose_kernels.transform_captures(points, ids, deltas, mode)
+            if changed is None:
+                return points, False
+            result, singletons = changed
+            for i in singletons:
+                result[i] = transform_points(deltas[int(ids[i])], points[i])[0]
+            return result, True
     order = np.argsort(ids, kind="stable")
     sorted_ids = ids[order]
     starts = np.r_[0, np.flatnonzero(np.diff(sorted_ids)) + 1, len(ids)]

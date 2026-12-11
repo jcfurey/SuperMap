@@ -280,6 +280,36 @@ def prepare_voxel_scan(points, old_cells, old_points, config):
     return _prepare_voxel_scan_reference(*args)
 
 
+def rebin_corrected_voxels(points, confidence, label_stamp, raw, config):
+    """Keep one aligned evidence record for each occupied corrected cell."""
+    if (config.native_kernels and native.voxel_kernels is not None
+            and hasattr(native.pose_kernels, "rebin_corrected_voxels")
+            and confidence.dtype == np.float32):
+        return native.pose_kernels.rebin_corrected_voxels(points, confidence, label_stamp,
+                                                           raw, config.voxel_size)
+    scaled = np.floor(points / config.voxel_size)
+    finite = np.isfinite(raw).all(axis=1)
+    raw_scaled = np.floor(raw[finite] / config.voxel_size)
+    if (not np.isfinite(scaled).all() or (scaled.size and np.max(np.abs(scaled)) >= 2**62)
+            or (raw_scaled.size and np.max(np.abs(raw_scaled)) >= 2**62)):
+        raise ValueError("corrected geometry exceeds voxel index range")
+    if not np.isfinite(confidence).all() or np.isnan(label_stamp).any():
+        raise ValueError("invalid corrected voxel evidence")
+    cells, inv = _unique_cells(scaled.astype(np.int64), return_inverse=True)
+    if len(points):
+        order = np.lexsort((np.arange(len(points)), -label_stamp, -confidence, inv))
+        winners = order[np.r_[True, np.diff(inv[order]) != 0]]
+    else:
+        winners = np.empty(0, np.int64)
+    input_cells, raw_inverse = _unique_cells(raw_scaled.astype(np.int64), return_inverse=True)
+    input_old, input_new = _cell_match(input_cells, cells, use_native=config.native_kernels)
+    to_map = np.full(len(input_cells), -1, np.int64)
+    to_map[input_old] = input_new
+    input_map = np.full(len(raw), -1, np.int64)
+    input_map[finite] = to_map[raw_inverse]
+    return cells, winners, input_map
+
+
 def _kernels(config):
     """The compiled kernels when installed and enabled, else None (NumPy/SciPy)."""
     return native.kernels if config.native_kernels else None
@@ -801,37 +831,19 @@ class DenseCloudPipeline:
         No masks are re-inferred or counted as new evidence.
         """
         from semantic_mapping.pose_graph import apply_point_deltas
-        points, changed = apply_point_deltas(self.points, self.capture_ids, deltas)
+        points, changed = apply_point_deltas(self.points, self.capture_ids, deltas,
+                                             use_native=self.config.native_kernels)
         raw_delta = deltas.get(self._input_capture_id)
         if not changed and raw_delta is None:
             return False
-        raw = self._input.copy()
-        finite = np.isfinite(raw).all(axis=1)
-        if raw_delta is not None:
-            raw[finite] = raw[finite] @ raw_delta[:3, :3].T + raw_delta[:3, 3]
-        scaled = np.floor(points / self.config.voxel_size)
-        if not np.isfinite(scaled).all() or (scaled.size and np.max(np.abs(scaled)) >= 2**62):
-            raise ValueError("corrected geometry exceeds voxel index range")
-        cells, inv = _unique_cells(scaled.astype(np.int64), return_inverse=True)
-        # The inverse maps each original voxel to its corrected cell. Select
-        # the strongest direct record rather than a propagated/default label.
-        if len(points):
-            order = np.lexsort((np.arange(len(points)), -self.label_stamp, -self.confidence, inv))
-            sorted_cells = inv[order]
-            winners = order[np.r_[True, np.diff(sorted_cells) != 0]]
-        else:
-            winners = np.empty(0, np.int64)
+        raw = self._input if raw_delta is None else transform_world_points(
+            self._input, raw_delta, use_native=self.config.native_kernels)
+        cells, winners, input_map = rebin_corrected_voxels(
+            points, self.confidence, self.label_stamp, raw, self.config)
         corrected = points[winners]
         surface = build_surface_graph(corrected, self.config, accelerator=self._graph_workspace())
         components = graph_components(surface,self.config)
         regions, next_region = self._stable_regions(components, self.regions[winners])
-        input_cells, raw_inverse = _unique_cells(
-            np.floor(raw[finite] / self.config.voxel_size).astype(np.int64), return_inverse=True)
-        input_old, input_new = _cell_match(input_cells, cells, use_native=self.config.native_kernels)
-        to_map = np.full(len(input_cells), -1, np.int64)
-        to_map[input_old] = input_new
-        input_map = np.full(len(raw), -1, np.int64)
-        input_map[finite] = to_map[raw_inverse]
         captures = self.capture_ids[winners]
         semantic, confidence, label_stamp = self.semantic[winners], self.confidence[winners], self.label_stamp[winners]
         map_kernels = _map_kernels(self.config)

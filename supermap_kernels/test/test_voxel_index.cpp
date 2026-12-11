@@ -24,5 +24,11 @@ int main() {
   auto w=prepare_voxel_scan(wide,3,nullptr,nullptr,0,1.,false,2);
   if (w.cells!=std::vector<std::int64_t>{-1048578,0,0,1048576,0,0} ||
       w.input_map!=std::vector<std::int64_t>{1,0,1} || w.points[3]!=1048576.1) return 5;
+  const float score[]{.9f, .5f, .9f};
+  const double stamp[]{2., 1., 3.};
+  const double input[]{1048576., 0., 0., -1048578., 0., 0., 0., 0., 0.};
+  auto corrected=rebin_corrected_voxels(wide,score,stamp,3,input,3,1.);
+  if (corrected.cells!=w.cells || corrected.winners!=std::vector<std::int64_t>{1,2} ||
+      corrected.input_map!=std::vector<std::int64_t>{1,0,-1}) return 6;
   return 0;
 }

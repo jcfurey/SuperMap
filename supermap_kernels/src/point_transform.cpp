@@ -1,6 +1,7 @@
 #include "supermap_kernels/point_transform.hpp"
 #include "point_math.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -55,6 +56,41 @@ std::size_t transform_xyz(const double* points, std::size_t n, const Transform4d
   }
   return preserve ? apply<DotMode::Separate, true>(points, n, t.data(), out)
                   : apply<DotMode::Separate, false>(points, n, t.data(), out);
+}
+
+std::vector<double> transform_captures(const double* points, const std::int64_t* ids, std::size_t n,
+                                       const CaptureDeltas& changes, DotMode mode,
+                                       std::vector<std::int64_t>* singletons) {
+  if ((n && (!points || !ids)) || n > std::numeric_limits<std::size_t>::max()/(3*sizeof(double))) {
+    throw std::invalid_argument("invalid capture buffers");
+  }
+  std::unordered_map<std::int64_t, std::vector<std::size_t>> groups;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (changes.count(ids[i])) groups[ids[i]].push_back(i);
+  }
+  if (groups.empty()) return {};
+  std::vector<double> result(points, points + 3*n);
+  std::vector<double> scratch;
+  for (const auto& group : groups) {
+    const auto& rows = group.second;
+    const auto& delta = changes.at(group.first);
+    if (singletons && rows.size() == 1) {
+      singletons->push_back(static_cast<std::int64_t>(rows.front()));
+    } else if (rows.back() - rows.front() + 1 == rows.size()) {
+      const auto start = 3*rows.front();
+      transform_xyz(points + start, rows.size(), delta, mode, false, result.data() + start);
+    } else {
+      scratch.resize(3*rows.size());
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        std::copy_n(points + 3*rows[i], 3, scratch.data() + 3*i);
+      }
+      transform_xyz(scratch.data(), rows.size(), delta, mode, false, scratch.data());
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        std::copy_n(scratch.data() + 3*i, 3, result.data() + 3*rows[i]);
+      }
+    }
+  }
+  return result;
 }
 
 }  // namespace supermap_kernels
