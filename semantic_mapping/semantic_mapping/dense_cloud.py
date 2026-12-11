@@ -682,9 +682,8 @@ class DenseCloudPipeline:
             self.__dict__ = previous
             raise
 
-    def _stable_regions(self, components, old_region):
-        # Matching component overlaps is stateless and applies equally to
-        # a registered snapshot and an accumulated scan.
+    @staticmethod
+    def _compact_components(components):
         if len(components) and components.max() >= len(components):
             # Surface components are zero-based. A fresh registered scan
             # already has one-based region IDs, and a restored one can have
@@ -694,6 +693,12 @@ class DenseCloudPipeline:
             compact = np.full(len(components), -1, dtype=np.int32)
             compact[valid] = np.unique(components[valid], return_inverse=True)[1]
             components = compact
+        return components
+
+    def _stable_regions(self, components, old_region):
+        # Matching component overlaps is stateless and applies equally to
+        # a registered snapshot and an accumulated scan.
+        components = self._compact_components(components)
         persistent = native.persistent_kernels if self.config.native_kernels else None
         if persistent is not None and hasattr(persistent,"assign_stable_regions"):
             return persistent.assign_stable_regions(components,old_region,self._next_region)
@@ -811,7 +816,7 @@ class DenseCloudPipeline:
             label_stamp = np.full(len(all_cells), -math.inf)
             semantic[new], confidence[new], label_stamp[new] = self.semantic[old], self.confidence[old], self.label_stamp[old]
             if self.config.label_ttl_sec > 0:
-                stale = stamp-label_stamp > self.config.label_ttl_sec
+                stale = stamp > label_stamp + self.config.label_ttl_sec
                 semantic[stale], confidence[stale] = 0, 0
         # Commit only after validation, capacity checks, and segmentation succeed.
         self.cells, self.points, self.regions = all_cells, surface.points, regions

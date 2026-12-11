@@ -438,7 +438,7 @@ VoxelMetadata remap_voxel_metadata(std::size_t n,std::size_t old_n,const std::in
   VoxelMetadata out;out.captures.assign(n,-1);out.old_regions.assign(n,-1);out.semantic.assign(n,0);out.confidence.assign(n,0);
   out.label_stamp.assign(n,-std::numeric_limits<double>::infinity());
   for(std::size_t i=0;i<matches;++i){const auto a=old_index[i],b=new_index[i];out.captures[b]=captures[a];out.old_regions[b]=regions[a];
-    out.label_stamp[b]=label_stamp[a];if(!(ttl>0&&stamp-label_stamp[a]>ttl)){out.semantic[b]=semantic[a];out.confidence[b]=confidence[a];}}
+    out.label_stamp[b]=label_stamp[a];if(!(ttl>0&&stamp>label_stamp[a]+ttl)){out.semantic[b]=semantic[a];out.confidence[b]=confidence[a];}}
   for(std::size_t i=0;i<current_count;++i)out.captures[current_map[i]]=capture_id;
   return out;
 }

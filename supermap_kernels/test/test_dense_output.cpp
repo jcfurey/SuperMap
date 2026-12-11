@@ -1,4 +1,5 @@
 #include "supermap_kernels/dense_output.hpp"
+#include <cmath>
 #include <stdexcept>
 
 int main() {
@@ -19,5 +20,15 @@ int main() {
     dense_output(xyz,labels,invalid,visible,1,std::nullopt,0.,1);
     return 3;
   } catch (const std::out_of_range&) {}
+  const std::int64_t cells[]{-1,0,0, 3,0,0};
+  const std::int32_t components[]{0,1}, old_regions[]{9,8}, current_ids[]{0,1}, old_ids[]{2,3};
+  const std::int32_t vocabulary[]{0,4};
+  const VoxelLabels prior{old_regions,old_ids,confidence,stamps,2};
+  const VoxelLabels current{components,current_ids,confidence,stamps,2};
+  const auto at = reconcile_registered(cells,prior,cells,current,vocabulary,2,10,1.1,.1);
+  if (at.semantic!=std::vector<std::int32_t>{2,4} ||
+      at.regions!=std::vector<std::int32_t>{9,8} || at.next_region!=10) return 4;
+  const auto late = reconcile_registered(cells,prior,cells,current,vocabulary,2,10,std::nextafter(1.1,2.),.1);
+  if (late.semantic!=std::vector<std::int32_t>{0,4}) return 5;
   return 0;
 }

@@ -15,6 +15,19 @@ struct VoxelLabels {
   std::size_t n;
 };
 
+struct RegisteredLabels {
+  std::vector<std::int32_t> regions, semantic;
+  std::vector<float> confidence;
+  std::vector<double> stamp;
+  std::int64_t next_region;
+};
+
+// Match only identical registered cells. Current nonzero labels always
+// win. The current region input consists of compact component indices.
+RegisteredLabels reconcile_registered(const std::int64_t* previous_cells, const VoxelLabels& previous,
+    const std::int64_t* cells, const VoxelLabels& current, const std::int32_t* vocabulary,
+    std::size_t vocabulary_size, std::int64_t next_region, double stamp, double ttl);
+
 struct DenseLabels {
   std::vector<std::int32_t> semantic;
   std::vector<float> confidence;

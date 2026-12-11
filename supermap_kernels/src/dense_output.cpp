@@ -1,4 +1,6 @@
 #include "supermap_kernels/dense_output.hpp"
+#include "supermap_kernels/persistent_graph.hpp"
+#include "supermap_kernels/voxel_index.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -88,6 +90,46 @@ class RegionSeeds {
   std::unordered_map<std::int32_t,std::pair<std::size_t,std::size_t>> regions_;
 };
 }  // namespace
+
+RegisteredLabels reconcile_registered(const std::int64_t* previous_cells, const VoxelLabels& previous,
+    const std::int64_t* cells, const VoxelLabels& current, const std::int32_t* vocabulary,
+    std::size_t vocabulary_size, std::int64_t next_region, double stamp, double ttl) {
+  const auto invalid = [](const VoxelLabels& v) {
+    return v.n && (!v.regions || !v.semantic || !v.confidence || !v.stamp);
+  };
+  if (invalid(previous) || invalid(current) || !vocabulary_size || !vocabulary || vocabulary[0]!=0 ||
+      !std::isfinite(stamp) || !(ttl>=0.) || !std::isfinite(ttl)) {
+    throw std::invalid_argument("invalid registered label inputs");
+  }
+  const auto matches = match_voxel_cells(previous_cells,previous.n,cells,current.n);
+  RegisteredLabels out;
+  std::vector<std::int32_t> old_regions(current.n,-1);
+  out.semantic.resize(current.n);
+  if (current.n) {
+    out.confidence.assign(current.confidence,current.confidence+current.n);
+    out.stamp.assign(current.stamp,current.stamp+current.n);
+  }
+  for (std::size_t i=0; i<current.n; ++i) {
+    const auto label = current.semantic[i];
+    if (label<0 || static_cast<std::size_t>(label)>=vocabulary_size || vocabulary[label]<0) {
+      throw std::invalid_argument("unmapped snapshot label");
+    }
+    out.semantic[i] = vocabulary[label];
+  }
+  for (std::size_t i=0; i<matches.old_index.size(); ++i) {
+    const auto old = matches.old_index[i], row = matches.new_index[i];
+    old_regions[row] = previous.regions[old];
+    if (!out.semantic[row] && previous.semantic[old]>0 && stamp<=previous.stamp[old]+ttl) {
+      out.semantic[row] = previous.semantic[old];
+      out.confidence[row] = previous.confidence[old];
+      out.stamp[row] = previous.stamp[old];
+    }
+  }
+  auto stable = assign_stable_regions(current.regions,old_regions.data(),current.n,next_region);
+  out.regions = std::move(stable.regions);
+  out.next_region = stable.next_region;
+  return out;
+}
 
 DenseOutput dense_output(const double* xyz, const VoxelLabels& labels, const std::int64_t* input_map,
                          const bool* visible, std::size_t n, std::optional<double> camera_stamp,

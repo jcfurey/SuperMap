@@ -45,4 +45,24 @@ py::tuple dense_output(const Doubles& xyz, const Ids& regions, const Ids& semant
 
 void bind_dense_output(py::module_& m) {
   m.def("dense_output",&dense_output);
+  m.def("reconcile_registered",[](const Array<std::int64_t>& old_cells, const Ids& old_regions,
+      const Ids& old_semantic, const Array<float>& old_confidence, const Doubles& old_stamp,
+      std::int64_t next_region, const Array<std::int64_t>& cells, const Ids& components,
+      const Ids& semantic, const Array<float>& confidence, const Doubles& label_stamp,
+      const Ids& vocabulary, double stamp, double ttl) {
+    if (old_cells.ndim()!=2 || old_cells.shape(1)!=3 || cells.ndim()!=2 ||
+        cells.shape(1)!=3 || vocabulary.ndim()!=1) {
+      throw py::value_error("expected cells (N,3) and vocabulary map (L,)");
+    }
+    const auto previous = labels(old_regions,old_semantic,old_confidence,old_stamp,old_cells.shape(0));
+    const auto current = labels(components,semantic,confidence,label_stamp,cells.shape(0));
+    sk::RegisteredLabels out;
+    {
+      py::gil_scoped_release release;
+      out = sk::reconcile_registered(old_cells.data(),previous,cells.data(),current,vocabulary.data(),
+                                     vocabulary.size(),next_region,stamp,ttl);
+    }
+    return py::make_tuple(vector_array(std::move(out.regions)),vector_array(std::move(out.semantic)),
+                          vector_array(std::move(out.confidence)),vector_array(std::move(out.stamp)),out.next_region);
+  });
 }

@@ -1,7 +1,64 @@
 import numpy as np
-from semantic_mapping.dense_cloud import DenseCloudConfig
+import pytest
+
+from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline
 from semantic_mapping.registered_snapshot import RegisteredSnapshot
 from semantic_mapping.types import CameraIntrinsics, Detection2D
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_registered_snapshot_uses_absolute_deadline_and_preserves_current_hits(enabled):
+    cfg = DenseCloudConfig(voxel_size=.1, min_region_voxels=1, native_kernels=enabled)
+    history = RegisteredSnapshot(cfg, ttl_s=.1)
+    pose = np.eye(4)
+    xyz = np.array([[0., 0., 1.], [2., 0., 1.]])
+    first = history.prepare(xyz, 1., pose, pose)
+    first.labels[1] = "road"
+    first.semantic[:] = 1
+    first.confidence[:] = .9
+    first.label_stamp[:] = 1.
+    history.reconcile(first, pose, pose)
+    second = history.prepare(xyz, 1.1, pose, pose)
+    second.labels[2**31-1] = "tree"
+    second.semantic[1] = 2**31-1
+    second.confidence[1] = .4
+    second.label_stamp[1] = 1.1
+    result = history.reconcile(second, pose, pose)
+    assert result.labels == {0: "unknown", 1: "road", 2: "tree"}
+    np.testing.assert_array_equal(result.semantic_ids, [1, 2])
+    np.testing.assert_array_equal(second.label_stamp, [1., 1.1])
+    third = history.prepare(xyz, np.nextafter(1.1, 2.), pose, pose)
+    np.testing.assert_array_equal(history.reconcile(third, pose, pose).semantic_ids, [0, 2])
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_reconciliation_failure_preserves_incoming_frame_and_history(monkeypatch, enabled):
+    cfg = DenseCloudConfig(max_labels=2, min_region_voxels=1, native_kernels=enabled)
+    history = RegisteredSnapshot(cfg, ttl_s=.2)
+    pose = np.eye(4)
+    xyz = np.array([[0., 0., 1.]])
+    history.reconcile(history.prepare(xyz, 1., pose, pose), pose, pose)
+    saved = history.previous
+    pose[0, 3] = .01
+    assert history.previous_pose[0, 3] == 0.
+    scan = history.prepare(xyz, 1.1, pose, pose)
+    scan.labels.update({1: "road", 2: "tree"})
+    with pytest.raises(ValueError, match="capacity"):
+        history.reconcile(scan, pose, pose)
+    assert history.labels == {0: "unknown"} and history.previous is saved
+    del scan.labels[2]
+    before = vars(scan).copy()
+    with monkeypatch.context() as fail:
+        def fail_output(self):
+            raise RuntimeError("publication failed")
+        fail.setattr(DenseCloudPipeline, "result", fail_output)
+        with pytest.raises(RuntimeError, match="publication failed"):
+            history.reconcile(scan, pose, pose)
+    assert all(vars(scan)[name] is value for name, value in before.items())
+    assert history.previous is saved and history.previous_stamp == 1.
+    assert history.labels == {0: "unknown"}
+    history.reconcile(scan, pose, pose)
+    assert history.labels[1] == "road"
 
 
 def test_registered_isolated_voxels_reconcile_one_based_region_ids():
