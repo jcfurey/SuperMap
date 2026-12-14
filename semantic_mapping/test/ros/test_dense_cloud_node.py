@@ -374,6 +374,39 @@ def test_atomic_scan_pose_graph_revision_moves_history_and_new_scan(make_dense_n
     assert count(node, "pose_graph_rebuilds") == 1
 
 
+def test_hidden_capture_reappears_and_an_exact_flush_includes_small_pose_changes(make_dense_node):
+    from geometry_msgs.msg import Transform
+    from supermap_msgs.msg import DenseObservation
+    from .test_external_object_observation import correction_message
+
+    node = make_dense_node("-p", "observation_topic:=/external", "-p", "pose_correction_topic:=/corrections",
+                           "-p", "voxel_size:=1.0")
+    identity = Transform()
+    identity.rotation.w = 1.
+    node._on_pose_correction(correction_message(1, [0., 0.]))
+    for t, x in ((1., .99), (2., 2.3)):
+        node._on_observation(DenseObservation(cloud=cloud([[x, 0., 1.]], t),
+            world_frame="map", world_from_cloud=identity, odometry_frame="odom", world_from_odometry=identity))
+    node._on_pose_correction(correction_message(2, [0., -2.]))
+    node._apply_pose_corrections()
+    assert node.pipeline.cells[:, 0].tolist() == [0]
+    assert set(node._capture_registry.captures) == {0, 1}
+    node._on_pose_correction(correction_message(3, [0., 0.]))
+    node._apply_pose_corrections()
+    assert node.pipeline.cells[:, 0].tolist() == [0, 2]
+    node._on_pose_correction(correction_message(4, [.02, 0.]))
+    node._apply_pose_corrections()
+    assert node.pipeline.cells[:, 0].tolist() == [0, 2]
+    node._apply_pose_corrections(exact=True)
+    assert node.pipeline.cells[:, 0].tolist() == [1, 2]
+    assert node._latest_result.stats["map_voxels"] == 2
+    assert node._applied_revision == 4
+    assert count(node, "history_points") == 2
+    assert count(node, "pose_graph_rebuilds") == 3
+    node._apply_pose_corrections(exact=True)
+    assert count(node, "pose_graph_rebuilds") == 3
+
+
 def test_qualified_dense_capture_does_not_fuse_untrusted_scan_or_wrong_epoch(make_dense_node):
     from geometry_msgs.msg import Transform
     from supermap_msgs.msg import DenseObservation

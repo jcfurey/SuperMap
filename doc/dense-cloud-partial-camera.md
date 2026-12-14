@@ -152,7 +152,47 @@ The core performs geometric segmentation and optional semantic fusion. Automatic
 
 Normal and distance thresholds depend on sensor noise, density and scene scale. A surface can fragment, and touching objects can merge. Point labels inherit voxel-level evidence, so boundaries are limited by voxel resolution. Cloud-derived visibility cannot account for an occluder missing from the cloud; independent synchronized depth improves that check.
 
-Scan mode is a static accumulation path, with no free-space carving, moving-object removal, or correction of historical poses after loop closure. Use authoritative map snapshots for an upstream SLAM map that revises geometry. Changed world frames or clock rewinds require a new pipeline. Label evidence persists by exact world-voxel overlap; `label_ttl_sec` optionally expires labels without deleting geometry. Reused spatial locations can otherwise retain old labels until new evidence or a snapshot removes them.
+Scan mode accumulates observations without free-space carving or moving-object removal.
+Use authoritative snapshots when the upstream system publishes a complete revised map.
+Changed world frames or clock rewinds require a new pipeline. Label evidence persists by
+world-voxel overlap between corrections. Set `label_ttl_sec` to expire old labels while
+retaining geometry. Reused locations can otherwise retain old labels.
+
+### Corrected scan maps
+
+Set `observation_topic` and `pose_correction_topic` in scan mode to track historical poses.
+Each accepted capture retains its original double-precision XYZ rows, the recorded
+cloud and odometry transforms, and direct camera measurements. Corrections place each
+scan from its original frame on the updated trajectory. All finite source rows take
+part, including those hidden by an earlier collision. A later correction can split
+the cell again. Region IDs use the previous cells of the winning returns for overlap.
+The per-cloud output still contains just the latest input in its original order.
+
+Each camera vote attaches to one source return in the observed cell. A rebuild
+prefers direct unexpired evidence, then higher confidence, newer label time and
+earlier input order. A cell without evidence uses the first return from its newest
+contributing scan. Reprojection neither duplicates a vote onto a split cell nor
+counts propagation as a new measurement. Replaying all camera observations from
+scratch on a single final trajectory can produce different labels.
+
+The archive grows to at most `max_history_points` rows, including invalid inputs,
+and 100,000 captures. At the default 120 million rows, XYZ alone needs about
+2.68 GiB of host memory. Budget separately for measurements, the surface graph,
+the staged map and native scratch buffers. `max_map_voxels` bounds the visible
+grid even if one correction splits many cells. A failed update preserves both
+the prior generation and its archive. Snapshots and scans without correction
+anchors avoid the archive. A saved result contains the current map only.
+Reconstructing prior hidden returns requires the original observations.
+
+The C++ implementation uses full signed cell indices. With a CUDA build and
+`SUPERMAP_PERSISTENT_GEOMETRY=cuda`, radix sort and segmented reduction select
+representatives on the device. Coordinates outside the packed range use the
+full-width CPU path. A NumPy reference is available with `native_kernels: false`.
+Rebuilding visits the whole archive. The live node coalesces small changes
+using its translation and rotation tolerances. Offline callers can flush the
+remaining placements with `_apply_pose_corrections(exact=True)` before export.
+
+### Resource use
 
 Memory scales with the dense incoming cloud and the voxel graph. Neighbor searches use a bounded count, not an NxN distance matrix, on `workers` threads (default -1, every core; results are identical for any value, so lower it to leave cores for SLAM). With the compiled `supermap_kernels` package (built by colcon with the workspace; `native_kernels: false` disables it) a 1M-point snapshot (630k voxels) segments in about 1.1 s on a 4-core Xeon, and 0.9 s after a local change; on the NumPy/SciPy fallback it takes about 8 s from scratch and 2.6 s after a local change. `max_map_voxels` raises an explicit error and preserves the last map at capacity; it never truncates the input to fit. Dense snapshots are computationally heavier than scans, and geometry processing is serialized, while a separate callback group receives compressed masks concurrently so a heavy cloud cannot block camera-annotation reception. At an unsustainable input rate, ROS subscription queues may drop messages; deployment rate must be measured for the target cloud size. No real-time guarantee is made.
 

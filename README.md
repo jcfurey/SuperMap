@@ -907,3 +907,12 @@ the same timestamp can be retried. If CUDA annotation is explicitly enabled,
 the node checks backend availability during configuration.
 `colorize_voxel_map:=true` appends a packed semantic RGB field while preserving
 the region, label, confidence, and evidence fields.
+
+With `input_mode:=scan`, matched observations and a `pose_correction_topic`,
+the mapper keeps original returns so that poses can separate cells that
+previously overlapped. The limit on stored input rows (`max_history_points`,
+120,000,000 by default) is separate from the occupied grid limit
+(`max_map_voxels`). Exceeding either leaves the previous map intact.
+The diagnostics include `history_points` and `pose_graph_applied_revision`.
+See [Corrected scan maps](doc/dense-cloud-partial-camera.md#corrected-scan-maps)
+for memory costs, evidence selection and replay behavior.

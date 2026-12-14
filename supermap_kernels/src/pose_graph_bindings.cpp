@@ -1,6 +1,7 @@
 #include "supermap_kernels/pose_graph.hpp"
 #include "supermap_kernels/point_transform.hpp"
 #include "supermap_kernels/voxel_index.hpp"
+#include "supermap_kernels/scan_history.hpp"
 #include "binding_arrays.hpp"
 
 #include <pybind11/numpy.h>
@@ -18,6 +19,54 @@ namespace {
 using sk::bindings::Array;
 using sk::bindings::vector_array;
 using Doubles = Array<double>;
+
+py::tuple project_scan_history(py::list inputs, Array<std::int64_t> old, double size,
+                               std::size_t capacity, bool fused, double now, double ttl,
+                               int workers, bool cuda) {
+  if (old.ndim()!=2 || old.shape(1)!=3) throw py::value_error("expected prior Nx3 cells");
+  std::vector<sk::HistoryScan> scans;
+  py::list keep;
+  for (auto value:inputs) {
+    auto row=py::cast<py::tuple>(value);
+    if (row.size()!=8) throw py::value_error("invalid scan history record");
+    const auto xyz=row[0].cast<Doubles>();
+    const auto pose=row[1].cast<Doubles>(), previous=row[2].cast<Doubles>();
+    const auto ids=row[4].cast<Array<std::int64_t>>();
+    const auto labels=row[5].cast<Array<std::int32_t>>();
+    const auto scores=row[6].cast<Array<float>>();
+    const auto stamps=row[7].cast<Doubles>();
+    if (xyz.ndim()!=2 || xyz.shape(1)!=3 || pose.ndim()!=2 || pose.shape(0)!=4 || pose.shape(1)!=4 ||
+        previous.ndim()!=2 || previous.shape(0)!=4 || previous.shape(1)!=4 || ids.ndim()!=1 ||
+        labels.ndim()!=1 || scores.ndim()!=1 || stamps.ndim()!=1 || labels.size()!=ids.size() ||
+        scores.size()!=ids.size() || stamps.size()!=ids.size())
+      throw py::value_error("expected archived Nx3 cloud, 4x4 poses and aligned measurement arrays");
+    keep.append(py::make_tuple(xyz,ids,labels,scores,stamps));
+    sk::HistoryScan scan{xyz.data(),static_cast<std::size_t>(xyz.shape(0)),{},{},
+                         row[3].cast<std::int64_t>(),ids.data(),labels.data(),scores.data(),
+                         stamps.data(),static_cast<std::size_t>(ids.size())};
+    std::memcpy(scan.pose.data(),pose.data(),sizeof(scan.pose));
+    std::memcpy(scan.previous.data(),previous.data(),sizeof(scan.previous));
+    scans.push_back(scan);
+  }
+  sk::HistorySelector select=nullptr;
+#ifdef SUPERMAP_HAS_CUDA
+  if (cuda) select=sk::cuda_select_history;
+#else
+  if (cuda) throw py::value_error("CUDA scan history projection unavailable");
+#endif
+  sk::HistoryProjection result;
+  {
+    py::gil_scoped_release release;
+    result=sk::project_history(scans,old.data(),old.shape(0),size,capacity,
+                              fused ? sk::DotMode::Fused : sk::DotMode::Separate,now,ttl,workers,select);
+  }
+  const auto n=static_cast<py::ssize_t>(result.captures.size());
+  return py::make_tuple(vector_array(std::move(result.cells)).reshape({n,py::ssize_t(3)}),
+                        vector_array(std::move(result.xyz)).reshape({n,py::ssize_t(3)}),
+                        vector_array(std::move(result.captures)),vector_array(std::move(result.labels)),
+                        vector_array(std::move(result.confidence)),vector_array(std::move(result.stamps)),
+                        vector_array(std::move(result.prior)),vector_array(std::move(result.input)));
+}
 
 py::object transform_captures(Doubles points, Array<std::int64_t> ids, const py::dict& deltas,
                               bool fused) {
@@ -128,6 +177,7 @@ py::dict decode_corrections(const std::vector<std::pair<double, std::int64_t>>& 
 }  // namespace
 
 void bind_pose_graph(py::module_& m) {
+  m.def("project_scan_history", &project_scan_history);
   m.def("transform_captures", &transform_captures);
   m.def("rebin_corrected_voxels", &rebin_corrected_voxels);
   m.def("transform_xyz", &transform_xyz, py::arg("points"), py::arg("transform"),

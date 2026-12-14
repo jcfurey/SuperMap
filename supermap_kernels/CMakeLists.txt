@@ -19,7 +19,7 @@ find_package(OpenMP COMPONENTS CXX)
 # share implementations instead of translating the same loops twice.
 add_library(supermap_kernel_core STATIC
   src/mask_runs.cpp src/pinhole_projection.cpp src/camera_annotation.cpp src/mask_evidence.cpp
-  src/voxel_index.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp
+  src/voxel_index.cpp src/scan_history.cpp src/persistent_graph.cpp src/persistent_map.cpp src/region_summary.cpp
   src/object_geometry.cpp src/object_depth.cpp src/object_records.cpp src/object_obb.cpp
   src/pose_graph.cpp src/ground_plane.cpp src/point_transform.cpp src/tracking.cpp
   src/scene_graph.cpp src/object_lifecycle.cpp src/image_association.cpp src/object_registry.cpp
@@ -58,7 +58,8 @@ if(NOT SUPERMAP_CUDA_MODE STREQUAL "OFF")
   endif()
 endif()
 if(SUPERMAP_HAS_CUDA)
-  add_library(supermap_cuda_projection STATIC src/cuda_projection.cu src/cuda_annotation.cu src/cuda_surface_graph.cu src/cuda_object_depth.cu)
+  add_library(supermap_cuda_projection STATIC src/cuda_projection.cu src/cuda_annotation.cu src/cuda_surface_graph.cu
+    src/cuda_scan_history.cu src/cuda_object_depth.cu)
   set_target_properties(supermap_cuda_projection PROPERTIES
     POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_link_libraries(supermap_cuda_projection PUBLIC supermap_kernel_core CUDA::cudart)
@@ -121,6 +122,9 @@ else()
     add_executable(test_pose_graph test/test_pose_graph.cpp)
     target_link_libraries(test_pose_graph PRIVATE supermap_kernel_core)
     add_test(NAME native_pose_graph COMMAND test_pose_graph)
+    add_executable(test_scan_history test/test_scan_history.cpp)
+    target_link_libraries(test_scan_history PRIVATE supermap_kernel_core)
+    add_test(NAME native_scan_history COMMAND test_scan_history)
     add_executable(test_mask_runs test/test_mask_runs.cpp)
     target_link_libraries(test_mask_runs PRIVATE supermap_kernel_core)
     add_test(NAME native_mask_runs COMMAND test_mask_runs)
@@ -155,6 +159,11 @@ else()
     target_link_libraries(test_object_depth PRIVATE supermap_kernel_core)
     add_test(NAME native_object_depth COMMAND test_object_depth)
     if(SUPERMAP_HAS_CUDA)
+      add_executable(test_cuda_scan_history test/test_scan_history.cpp)
+      target_compile_definitions(test_cuda_scan_history PRIVATE TEST_CUDA=1)
+      target_link_libraries(test_cuda_scan_history PRIVATE supermap_cuda_projection)
+      add_test(NAME cuda_scan_history COMMAND test_cuda_scan_history)
+      set_tests_properties(cuda_scan_history PROPERTIES SKIP_RETURN_CODE 77)
       add_executable(test_cuda_object_depth test/test_cuda_object_depth.cpp)
       target_link_libraries(test_cuda_object_depth PRIVATE supermap_cuda_projection)
       add_test(NAME cuda_object_depth COMMAND test_cuda_object_depth)

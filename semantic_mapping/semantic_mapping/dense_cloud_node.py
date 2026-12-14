@@ -43,6 +43,7 @@ import tf2_ros
 
 from semantic_mapping import native
 from semantic_mapping.dense_cloud import DenseCloudConfig, DenseCloudPipeline, rigid_transform
+from semantic_mapping.geometry_utils import invert_se3
 from semantic_mapping.multi_camera import annotate_cameras
 from semantic_mapping.pose_graph import (
     CorrectionField, CaptureRegistry, CaptureNotPlaced, explicit_transform, matched_transform,
@@ -71,6 +72,7 @@ _CONFIG_DOCS: dict[str, tuple[str, tuple[float, float] | None]] = {
     "plane_tolerance": ("Max point-to-plane offset between connected voxels (m)", (1e-4, 10.0)),
     "min_region_voxels": ("Smaller surface components stay unsegmented", (1, 1_000_000)),
     "max_map_voxels": ("Capacity; beyond it a cloud is rejected, never cropped", (1, 100_000_000)),
+    "max_history_points": ("Maximum source returns retained for corrected scan maps", (1, 2**31 - 1)),
     "chunk_size": ("KD-tree query batch size", (1, 1_000_000)),
     "workers": ("Threads for neighbour searches and the surface graph; -1 = all cores (results do not depend on it)",
                 (-1, 1024)),
@@ -458,17 +460,22 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         except Exception as exc:
             self.get_logger().warning(f"Pose graph correction rejected: {exc}", throttle_duration_sec=_THROTTLE)
 
-    def _stage_corrections(self):
+    def _stage_corrections(self, *, exact=False):
         """Stage registrations and any pending correction inside a geometry transaction."""
         registry = self._capture_registry.copy()
         field = self._correction_field
-        if field is None or field.revision <= self._applied_revision:
+        if field is None or (not exact and field.revision <= self._applied_revision):
             return registry, 0
         delta, replacements = registry.plan(
             field, self.pipeline.used_captures(),
-            translation_tol=float(self._param("pose_correction_translation_tol")),
-            rotation_tol=float(self._param("pose_correction_rotation_tol")))
-        moved = self.pipeline.apply_pose_corrections(delta)
+            translation_tol=0. if exact else float(self._param("pose_correction_translation_tol")),
+            rotation_tol=0. if exact else float(self._param("pose_correction_rotation_tol")))
+        if exact:
+            # Multiplying a rotation by its transpose may introduce roundoff
+            # even when the absolute poses are identical.
+            delta = {k: d for k, d in delta.items()
+                     if not np.array_equal(registry.captures[k].applied, replacements[k].applied)}
+        moved = self.pipeline.apply_pose_corrections(delta, placements=replacements)
         registry.commit(replacements, self.pipeline.used_captures())
         return registry, len(delta) if moved else 0
 
@@ -477,16 +484,18 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
         self._capture_registry = registry
         if self._correction_field is not None:
             self._applied_revision = self._correction_field.revision
+            self._stats.set("pose_graph_applied_revision", self._applied_revision)
+            self._stats.set("history_points", self.pipeline.history_points)
         if corrected:
             self._stats.add("pose_graph_rebuilds")
             self._stats.add("pose_graph_corrected_captures", corrected)
 
-    def _apply_pose_corrections(self):
-        """Apply corrections between scans when the publish timer runs first."""
-        if self._correction_field is None or self._correction_field.revision <= self._applied_revision:
+    def _apply_pose_corrections(self, *, exact=False):
+        """Apply pending corrections. At export also flush sub-tolerance changes."""
+        if self._correction_field is None or (not exact and self._correction_field.revision <= self._applied_revision):
             return
         with self.pipeline.geometry_transaction():
-            registry, corrected = self._stage_corrections()
+            registry, corrected = self._stage_corrections(exact=exact)
             result = self.pipeline.result() if corrected and self._last_cloud is not None else None
         self._commit_captures(registry, corrected)
         if result is not None:
@@ -517,14 +526,16 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                 transform = self._explicit_pose(observation.world_from_cloud)
                 correction = np.eye(4)
                 capture = None
+                origin = None
                 if self._correction_topic:
                     if self._pose_graph_blocked:
                         raise CaptureNotPlaced("waiting for the matching pose graph")
+                    recorded_pose = explicit_transform(observation.world_from_odometry)
                     session, applied, correction = matched_transform(
-                        self._correction_field, stamp, observation.odometry_frame,
-                        explicit_transform(observation.world_from_odometry))
+                        self._correction_field, stamp, observation.odometry_frame, recorded_pose)
                     validate_capture_session(observation, self._correction_field, session,
                                              [stamp_to_seconds(m.header.stamp) for m in observation.cameras])
+                    origin = (invert_se3(recorded_pose), transform)
                     transform = correction @ transform
                     capture = (stamp, session, applied)
                 if len(observation.cameras) != len(observation.camera_weights) or len(observation.cameras) > 8:
@@ -562,10 +573,12 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
                 with self.pipeline.geometry_transaction():
                     registry, corrected = self._stage_corrections()
                     capture_id = registry.register(*capture) if capture is not None else -1
-                    self.pipeline.update(xyz, stamp, transform, return_result=False, capture_id=capture_id)
+                    self.pipeline.update(xyz, stamp, transform, return_result=False, capture_id=capture_id,
+                                         capture_origin=origin)
                     registry.commit({}, self.pipeline.used_captures())
                     annotation_start = time.perf_counter()
-                    annotate_cameras(self.pipeline, cameras, preserve_previous=True, return_evidence=False)
+                    _, sources = annotate_cameras(self.pipeline, cameras, preserve_previous=True, return_evidence=False)
+                    self.pipeline.record_direct_evidence(sources)
                     result_start = time.perf_counter()
                     result = self.pipeline.result()
                 self._dense_phase_ms = {"geometry_ms":(annotation_start-geometry_start)*1000,

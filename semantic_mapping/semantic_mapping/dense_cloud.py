@@ -80,6 +80,9 @@ class DenseCloudConfig:
     # Re-segment only voxels near changed geometry (P2); falls back to a full
     # pass when most of the map changed.
     incremental_segmentation: bool = True
+    # Independent bound on original returns used for corrected scan maps.
+    # Snapshot maps and ordinary unanchored accumulators retain no archive.
+    max_history_points: int = 120_000_000
 
     def __post_init__(self):
         for name in ("allow_yoloe_labels", "incremental_segmentation", "ground_exclusion", "native_kernels"):
@@ -97,10 +100,12 @@ class DenseCloudConfig:
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
         for name in ("max_neighbors", "min_region_voxels", "max_map_voxels", "chunk_size",
-                     "camera_max_splat_pixels", "mask_min_layer_points", "max_labels"):
+                     "camera_max_splat_pixels", "mask_min_layer_points", "max_labels", "max_history_points"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        if self.max_history_points >= 2**31:
+            raise ValueError("max_history_points must fit signed 32-bit row indices")
         if not isinstance(self.workers, int) or isinstance(self.workers, bool) \
                 or not (self.workers == -1 or self.workers >= 1):
             raise ValueError("workers must be -1 (all cores) or a positive integer")
@@ -653,6 +658,7 @@ class DenseCloudPipeline:
         self.points = np.empty((0, 3), np.float64)
         self.capture_ids = np.empty(0, np.int64)
         self._input_capture_id = -1
+        self._history = None
         self.regions = np.empty(0, np.int32)
         self.semantic = np.empty(0, np.int32)
         self.confidence = np.empty(0, np.float32)
@@ -784,16 +790,23 @@ class DenseCloudPipeline:
         self._input, self._visible, self._last_camera = points, visible, None
         return True
 
-    def update(self, xyz: np.ndarray, stamp: float, T_world_from_cloud=None, *, return_result=True, capture_id=-1) -> CloudResult | None:
+    def update(self, xyz: np.ndarray, stamp: float, T_world_from_cloud=None, *, return_result=True,
+               capture_id=-1, capture_origin=None) -> CloudResult | None:
         if not math.isfinite(stamp) or stamp < self.stamp:
             raise ValueError("cloud timestamps must be finite and nondecreasing; reset after a clock jump")
         xyz = np.asarray(xyz, dtype=np.float64)
         if xyz.ndim != 2 or xyz.shape[1] != 3:
             raise ValueError("cloud must have shape (N, 3)")
         transform = rigid_transform(np.eye(4) if T_world_from_cloud is None else T_world_from_cloud)
+        history = self._history
+        if self.config.input_mode == "scan" and (capture_id >= 0 or history is not None):
+            from semantic_mapping.scan_history import ScanHistory
+            history = (history or ScanHistory()).append(self, xyz, transform, capture_id, capture_origin)
         points = transform_world_points(xyz, transform, use_native=self.config.native_kernels)
         map_kernels = _map_kernels(self.config)
         if map_kernels is not None and self._advance_native_map(map_kernels, points, stamp, capture_id):
+            if history is not None:
+                self._history = history.watch(self)
             return self.result() if return_result else None
         all_cells, new_points, old, new, map_cell, input_map = prepare_voxel_scan(
             points, self.cells, self.points, self.config)
@@ -837,36 +850,60 @@ class DenseCloudPipeline:
         self._input, self._input_map = points, input_map
         self._visible = np.zeros(len(points), dtype=bool)
         self._last_camera = None
+        if history is not None:
+            self._history = history.watch(self)
         return self.result() if return_result else None
 
+    @property
+    def history_points(self):
+        return self._history.points if self._history is not None else 0
+
+    def record_direct_evidence(self, sources):
+        """Record only camera winners from this atomic observation."""
+        if self._history is not None:
+            self._history = self._history.observe(self, sources)
+
     def used_captures(self):
-        """Captures backing the current voxel representatives and latest input."""
+        """Include hidden returns. Their captures can reappear after a correction."""
+        if self._history is not None:
+            return np.unique(np.fromiter((s.capture for s in self._history.scans), dtype=np.int64))
         return np.unique(np.r_[self.capture_ids, self._input_capture_id])
 
-    def apply_pose_corrections(self, deltas) -> bool:
-        """Move historical voxel representatives in their own acquisition frame.
+    def apply_pose_corrections(self, deltas, *, placements=None) -> bool:
+        """Reproject source returns in their own acquisition frames.
 
         Rebuild the surface graph in the corrected map grid and retain direct
         labels, confidence and capture provenance. If corrected representatives
         collide, choose the best direct evidence, then newest label stamp.
         No masks are re-inferred or counted as new evidence.
         """
-        from semantic_mapping.pose_graph import apply_point_deltas
-        points, changed = apply_point_deltas(self.points, self.capture_ids, deltas,
-                                             use_native=self.config.native_kernels)
-        raw_delta = deltas.get(self._input_capture_id)
-        if not changed and raw_delta is None:
+        if not deltas:
             return False
-        raw = self._input if raw_delta is None else transform_world_points(
-            self._input, raw_delta, use_native=self.config.native_kernels)
-        cells, winners, input_map = rebin_corrected_voxels(
-            points, self.confidence, self.label_stamp, raw, self.config)
-        corrected = points[winners]
+        history = self._history
+        if history is not None:
+            if not any(scan.capture in deltas for scan in history.scans):
+                return False
+            history, arrays, raw = history.project(self, deltas, placements or {})
+            cells, corrected, captures, semantic, confidence, label_stamp, prior, input_map = arrays
+            if np.any(prior < 0):
+                raise ValueError("a source return has no prior voxel")
+        else:
+            from semantic_mapping.pose_graph import apply_point_deltas
+            points, changed = apply_point_deltas(self.points, self.capture_ids, deltas,
+                                                 use_native=self.config.native_kernels)
+            raw_delta = deltas.get(self._input_capture_id)
+            if not changed and raw_delta is None:
+                return False
+            raw = self._input if raw_delta is None else transform_world_points(
+                self._input, raw_delta, use_native=self.config.native_kernels)
+            cells, prior, input_map = rebin_corrected_voxels(
+                points, self.confidence, self.label_stamp, raw, self.config)
+            corrected = points[prior]
+            captures = self.capture_ids[prior]
+            semantic, confidence, label_stamp = self.semantic[prior], self.confidence[prior], self.label_stamp[prior]
         surface = build_surface_graph(corrected, self.config, accelerator=self._graph_workspace())
         components = graph_components(surface,self.config)
-        regions, next_region = self._stable_regions(components, self.regions[winners])
-        captures = self.capture_ids[winners]
-        semantic, confidence, label_stamp = self.semantic[winners], self.confidence[winners], self.label_stamp[winners]
+        regions, next_region = self._stable_regions(components, self.regions[prior])
         map_kernels = _map_kernels(self.config)
         if map_kernels is not None and surface.owner is not None:
             state = map_kernels.adopt_persistent_map(surface.owner, cells, captures, regions,
@@ -882,6 +919,8 @@ class DenseCloudPipeline:
             self._input_map, self._native_map, self._native_arrays = input_map, None, None
         self.last_segmentation = {"incremental": False, "dirty_voxels": len(corrected)}
         self._input = raw
+        if history is not None:
+            self._history = history.watch(self)
         return True
 
     def _cuda_projections(self, cameras):
