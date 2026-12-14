@@ -51,6 +51,19 @@ def test_registry_is_idempotent_and_captures_actual_previous_correction():
     np.testing.assert_allclose(d[b], pose(-2.))
 
 
+def test_zero_tolerances_compare_absolute_placements_including_tiny_grid_crossing():
+    reg = CaptureRegistry()
+    graph = field(2, pose(-1.e-180), pose(2., yaw=33.))
+    a = reg.register(1., 0, pose())
+    b = reg.register(3., 0, graph.at(3.))
+    options = dict(translation_tol=0., rotation_tol=0.)
+    delta, changes = reg.plan(graph, [a, b], **options)
+    assert set(delta) == {a}
+    assert np.floor(changes[a].applied[0, 3]) == -1
+    reg.commit(changes, [a, b])
+    assert reg.plan(graph, [a, b], **options) == ({}, {})
+
+
 def test_dense_voxels_rebin_labels_and_provenance_without_new_evidence():
     p = DenseCloudPipeline(DenseCloudConfig(voxel_size=.1, input_mode="scan", min_region_voxels=1))
     p.update(np.array([[0.03, 0., 1.], [.23, 0., 1.]]), 1., capture_id=10)

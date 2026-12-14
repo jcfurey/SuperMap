@@ -149,3 +149,60 @@ def test_ordinary_and_snapshot_modes_do_not_accumulate_unneeded_history():
         assert p.history_points == 0
     with pytest.raises(ValueError, match="max_history_points"):
         DenseCloudConfig(max_history_points=0)
+
+
+@pytest.mark.parametrize("invalid_rows", [0, 2])
+def test_one_finite_row_on_a_boundary_matches_initial_transform(pipeline, invalid_rows):
+    p = pipeline()
+    # A one-row product may use GEMV while the batched kernel models GEMM.
+    # On the boundary, a one-ulp difference can select the adjacent cell.
+    xyz = np.full((1 + invalid_rows, 3), np.nan)
+    xyz[-1] = [-3.005626986262695, 3.435439648379708, 3.6352683736028606]
+    target = np.eye(4)
+    target[:3, :3] = [
+        [-.06314242435488199, .37823661030255973, -.9235529767552146],
+        [-.4631861578654701, .8085906411849628, .362821937250099],
+        [.8840088333316654, .4506864116155717, .12413758889501464]]
+    target[:3, 3] = -(xyz[-1:] @ target[:3, :3].T)[0]
+    expected = transform_world_points(xyz, target, use_native=False)
+    p.update(xyz, 1., capture_id=1)
+    label(p, 0, 2, .75, 1.)
+    p.apply_pose_corrections({1: target})
+    np.testing.assert_array_equal(p.points, expected[-1:])
+    np.testing.assert_array_equal(p.cells, np.floor(expected[-1:]))
+    np.testing.assert_array_equal(p._input_map, [-1] * invalid_rows + [0])
+    p.apply_pose_corrections({1: pose(2.)})
+    np.testing.assert_array_equal(p.semantic, [2])
+
+
+@pytest.mark.parametrize("insert", [False, True])
+def test_lengthening_ttl_does_not_restore_expired_measurements(pipeline, insert):
+    from dataclasses import replace
+
+    p = pipeline(label_ttl_sec=2.)
+    p.update([[.2, 0, 1]], 1., capture_id=1)
+    label(p, 0, 1, .9, 1.)
+    p.update([[2.2, 0, 1]], 4., capture_id=2)
+    label(p, 1, 2, .7, 4.)
+    np.testing.assert_array_equal(p.semantic, [0, 2])
+    p.config = replace(p.config, label_ttl_sec=0.)
+    if insert:
+        p.update(np.empty((0, 3)), 5., capture_id=3)
+    p.apply_pose_corrections({1: pose(1.)})
+    np.testing.assert_array_equal(p.semantic, [0, 2])
+
+
+def test_chunked_projection_keeps_earliest_direct_tie_and_newest_unknown(monkeypatch):
+    from semantic_mapping import scan_history
+
+    monkeypatch.setattr(scan_history, "_BATCH_ROWS", 2)
+    p = DenseCloudPipeline(DenseCloudConfig(
+        input_mode="scan", native_kernels=False, voxel_size=1., min_region_voxels=1))
+    p.labels.update({1: "road", 2: "tree"})
+    for k in range(7):
+        p.update([[k * 3 + .1, 0., 1.], [k * 3 + 1.2, 0., 1.]], 1., capture_id=k)
+        label(p, 2 * k, 1 if k == 0 else 2, .7, 1.)
+    p.apply_pose_corrections({k: pose(-k * 3.) for k in range(7)})
+    np.testing.assert_array_equal(p.capture_ids, [0, 6])
+    np.testing.assert_array_equal(p.semantic, [1, 0])
+    np.testing.assert_array_equal(p._input_map, [0, 1])

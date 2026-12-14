@@ -213,8 +213,14 @@ class CaptureRegistry:
             old = np.array([c.applied for _, c in captures])
             rotation = now[:, :3, :3] @ old[:, :3, :3].transpose(0, 2, 1)
             translation = now[:, :3, 3] - np.einsum("nij,nj->ni", rotation, old[:, :3, 3])
-            changed = ((np.linalg.norm(translation, axis=1) > translation_tol)
-                       | (np.linalg.norm(rotation - np.eye(3), axis=(1, 2)) > rotation_tol))
+            if translation_tol == 0 and rotation_tol == 0:
+                # Exact placement compares the stored poses directly. Forming
+                # R @ R.T can introduce roundoff for an unchanged rotation,
+                # and squaring a tiny displacement can underflow to zero.
+                changed = np.any(now != old, axis=(1, 2))
+            else:
+                changed = ((np.linalg.norm(translation, axis=1) > translation_tol)
+                           | (np.linalg.norm(rotation - np.eye(3), axis=(1, 2)) > rotation_tol))
             for i in np.flatnonzero(changed):
                 ident, capture = captures[i]
                 change = np.eye(4)

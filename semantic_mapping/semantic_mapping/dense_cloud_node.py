@@ -470,11 +470,6 @@ class DenseCloudMappingNode(AutostartLifecycleNode):
             field, self.pipeline.used_captures(),
             translation_tol=0. if exact else float(self._param("pose_correction_translation_tol")),
             rotation_tol=0. if exact else float(self._param("pose_correction_rotation_tol")))
-        if exact:
-            # Multiplying a rotation by its transpose may introduce roundoff
-            # even when the absolute poses are identical.
-            delta = {k: d for k, d in delta.items()
-                     if not np.array_equal(registry.captures[k].applied, replacements[k].applied)}
         moved = self.pipeline.apply_pose_corrections(delta, placements=replacements)
         registry.commit(replacements, self.pipeline.used_captures())
         return registry, len(delta) if moved else 0

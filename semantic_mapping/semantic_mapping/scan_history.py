@@ -15,6 +15,7 @@ from semantic_mapping.dense_cloud import _cell_keys, rigid_transform, transform_
 
 
 _EMPTY = tuple(np.empty(0, dtype=t) for t in (np.int64, np.int32, np.float32, np.float64))
+_BATCH_ROWS = 262_144
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,32 @@ class Scan:
     # Original odom_from_world and world_from_cloud, in recorded order.
     origin: tuple | None
     evidence: tuple = _EMPTY
+    single_row: int | None = None
+
+    def kernel_input(self, previous):
+        if self.single_row is None:
+            return self.xyz, self.pose, previous, self.capture, *self.evidence
+        # Match transform_world_points for a single finite row. The local
+        # BLAS may round GEMV differently from the native batch dot product.
+        # Encode both exact results as translations of zero, preserving the
+        # original row index, invalid rows and the native path for other scans.
+        row = self.single_row
+        point = self.xyz[row:row+1]
+        xyz = self.xyz.copy()
+        xyz[row] = 0.
+
+        def translation(transform):
+            result = np.eye(4)
+            result[:3, 3] = transform_world_points(point, transform, use_native=False)[0]
+            return result
+
+        return xyz, translation(self.pose), translation(previous), self.capture, *self.evidence
+
+    def expire(self, now, ttl):
+        live = now <= self.evidence[3] + ttl
+        if live.all():
+            return self
+        return replace(self, evidence=tuple(col[live] for col in self.evidence))
 
     def move(self, delta, applied):
         if self.origin is not None and applied is not None:
@@ -60,10 +87,24 @@ def _lookup(cells, points, size):
     return result
 
 
+def _reduce_reference(parts, capacity):
+    """Keep the same winner for each cell regardless of batch boundaries."""
+    columns = tuple(np.concatenate(c) for c in zip(*parts))
+    cells, _, _, _, labels, scores, stamps, frames = columns
+    # Stable sorting leaves exact ties in original scan and return order.
+    keys = _cell_keys(cells)
+    order = np.lexsort((np.where(labels == 0, -frames, 0), -stamps, -scores, labels == 0, keys))
+    winners = order[np.r_[True, keys[order[1:]] != keys[order[:-1]]]] if len(order) else order
+    if len(winners) > capacity:
+        raise ValueError(f"map needs {len(winners)} voxels; max_map_voxels={capacity}")
+    return tuple(col[winners] for col in columns)
+
+
 def _project_reference(scans, old, config, now):
     """Portable oracle for the native sort and reduction."""
     size = config.voxel_size
-    parts = []
+    parts, batches = [], []
+    pending = 0
     for k, (scan, before) in enumerate(zip(scans, old._history.scans)):
         points = transform_world_points(scan.xyz, scan.pose, use_native=False)
         rows = np.flatnonzero(np.isfinite(scan.xyz).all(axis=1))
@@ -80,27 +121,33 @@ def _project_reference(scans, old, config, now):
         parts.append((scaled.astype(np.int64), points[rows], previous[rows],
                       np.full(len(rows), scan.capture, np.int64), semantic[rows],
                       confidence[rows], stamp[rows], np.full(len(rows), k, np.int64)))
-    cells, xyz, prior, owners, labels, scores, stamps, frames = (np.concatenate(c) for c in zip(*parts))
-    # Priority is direct evidence, confidence, recency and then original
-    # order. An unknown cell uses the newest scan and its first raw return.
-    keys = _cell_keys(cells)
-    order = np.lexsort((np.where(labels == 0, -frames, 0), -stamps, -scores, labels == 0, keys))
-    winners = order[np.r_[True, keys[order[1:]] != keys[order[:-1]]]] if len(order) else order
-    if len(winners) > config.max_map_voxels:
-        raise ValueError(f"map needs {len(winners)} voxels; max_map_voxels={config.max_map_voxels}")
-    cells = cells[winners]
-    previous = _lookup(old.cells, prior[winners], size)
+        pending += n
+        if pending >= _BATCH_ROWS or k + 1 == len(scans):
+            # Merge runs of equal size like a binary counter. Avoid building
+            # full per-return label and coordinate arrays for the entire route.
+            winners = _reduce_reference(parts, config.max_map_voxels)
+            parts.clear()
+            pending = level = 0
+            while batches and batches[-1][0] == level:
+                winners = _reduce_reference((batches.pop()[1], winners), config.max_map_voxels)
+                level += 1
+            batches.append((level, winners))
+    while len(batches) > 1:
+        later = batches.pop()[1]
+        batches[-1] = (0, _reduce_reference((batches[-1][1], later), config.max_map_voxels))
+    cells, xyz, prior, owners, labels, scores, stamps, _ = batches[0][1]
+    previous = _lookup(old.cells, prior, size)
     raw = np.isfinite(points).all(axis=1)
     mapping = np.full(len(raw), -1, np.int64)
     mapping[raw] = _lookup(cells, points[raw], size)
-    return (cells, xyz[winners], owners[winners], labels[winners],
-            scores[winners], stamps[winners], previous, mapping)
+    return cells, xyz, owners, labels, scores, stamps, previous, mapping
 
 
 @dataclass(frozen=True)
 class ScanHistory:
     scans: tuple = ()
     points: int = 0
+    ttl: float = 0.
     # Low-level callers can edit public label arrays directly. In ROS the
     # compact camera vote supplies the actual changed rows without a map copy.
     baseline: tuple | None = None
@@ -140,8 +187,17 @@ class ScanHistory:
             raise ValueError("edited voxel has no archived source return")
         return tuple(scans)
 
-    def append(self, pipeline, xyz, pose, capture, origin):
+    def _current(self, pipeline):
         scans = self._edits(pipeline)
+        ttl = pipeline.config.label_ttl_sec
+        # TTL is runtime-configurable. Before relaxing it, permanently
+        # discard observations already expired at the last committed stamp.
+        if self.ttl and (not ttl or ttl > self.ttl):
+            scans = tuple(s.expire(pipeline.stamp, self.ttl) for s in scans)
+        return scans
+
+    def append(self, pipeline, xyz, pose, capture, origin):
+        scans = self._current(pipeline)
         count = self.points + len(xyz)
         if not scans and len(pipeline.cells):
             # A low-level caller may seed static, unanchored cells first.
@@ -155,8 +211,11 @@ class ScanHistory:
             raise ValueError("capture provenance capacity exceeded")
         if origin is not None:
             origin = tuple(rigid_transform(t).copy() for t in origin)
-        scan = Scan(int(capture), np.array(xyz, dtype=np.float64, order="C", copy=True), pose.copy(), origin)
-        return ScanHistory(scans + (scan,), count)
+        finite = np.isfinite(xyz).all(axis=1)
+        single = int(finite.argmax()) if np.count_nonzero(finite) == 1 else None
+        scan = Scan(int(capture), np.array(xyz, dtype=np.float64, order="C", copy=True),
+                    pose.copy(), origin, single_row=single)
+        return ScanHistory(scans + (scan,), count, pipeline.config.label_ttl_sec)
 
     def observe(self, pipeline, sources):
         if not self.scans:
@@ -170,7 +229,7 @@ class ScanHistory:
         return replace(self, scans=self.scans[:-1] + (scan,))
 
     def project(self, pipeline, deltas, placements):
-        original = self._edits(pipeline)
+        original = self._current(pipeline)
         scans = tuple(s.move(deltas[s.capture], placements[s.capture].applied if s.capture in placements else None)
                       if s.capture in deltas else s for s in original)
         cfg = pipeline.config
@@ -178,11 +237,11 @@ class ScanHistory:
         mode = native.dot_mode() if kernels is not None else None
         if (mode is not None and hasattr(kernels, "project_scan_history")
                 and native.voxel_kernels is not None):
-            inputs = [(s.xyz, s.pose, old.pose, s.capture, *s.evidence) for s, old in zip(scans, original)]
+            inputs = [s.kernel_input(old.pose) for s, old in zip(scans, original)]
             arrays = kernels.project_scan_history(inputs, pipeline.cells, cfg.voxel_size, cfg.max_map_voxels,
                                                   mode, pipeline.stamp, cfg.label_ttl_sec, cfg.workers,
                                                   native.persistent_geometry == "cuda")
         else:
             arrays = _project_reference(scans, pipeline, cfg, pipeline.stamp)
         raw = transform_world_points(scans[-1].xyz, scans[-1].pose, use_native=cfg.native_kernels)
-        return ScanHistory(scans, self.points), arrays, raw
+        return ScanHistory(scans, self.points, cfg.label_ttl_sec), arrays, raw
